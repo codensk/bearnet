@@ -85,13 +85,13 @@ git commit -m "feat: specify BearNet v1 wire protocol"
 
 **Files:**
 - Create: `crates/protocol/src/frame.rs`, `crates/protocol/src/replay.rs`
-- Modify: `crates/protocol/src/lib.rs`
+- Modify: `crates/protocol/src/lib.rs`, `docs/protocol/bearnet-v1.md`
 - Test: `crates/protocol/tests/frame.rs`, `crates/protocol/tests/replay.rs`
 
 **Interfaces:**
 - Consumes: `SessionId`, codec `Error` from Task 1.
 - Produces: `DataFrame { session_id: SessionId, counter: u64, ciphertext: Vec<u8> }`, `DataFrame::{encode,decode}`.
-- Produces: `ReplayWindow::new(window_size: NonZeroU32) -> Self`, `ReplayWindow::check_and_mark(u64) -> Result<(), ReplayError>`, `ReplayError::{Duplicate,TooOld,CounterExhausted}`.
+- Produces: `ReplayWindow::new(window_size: NonZeroU32) -> Self`, `ReplayWindow::check(&self, u64) -> Result<(), ReplayError>` for non-mutating pre-authentication rejection, `ReplayWindow::check_and_mark(&mut self, u64) -> Result<(), ReplayError>` for use only after successful authentication, and `ReplayError::{Duplicate,TooOld,CounterExhausted}`.
 
 - [ ] **Step 1: Write failing replay and frame tests**
 
@@ -103,6 +103,7 @@ git commit -m "feat: specify BearNet v1 wire protocol"
     assert_eq!(w.check_and_mark(99), Err(ReplayError::Duplicate));
 }
 #[test] fn counter_zero_and_exhaustion_follow_the_spec() { /* exact boundary assertions */ }
+#[test] fn non_mutating_check_cannot_poison_the_window() { /* far-future check leaves valid counters acceptable */ }
 #[test] fn data_frame_rejects_ciphertext_over_65_535_and_truncation() { /* exact errors */ }
 ```
 
@@ -113,7 +114,7 @@ Expected: FAIL because `ReplayWindow` and `DataFrame` are missing.
 
 - [ ] **Step 3: Implement fixed-header data frames and bitmap replay window**
 
-Use an 8-byte session ID, 8-byte big-endian counter and bounded ciphertext. Document counter start and exhaustion behavior. Implement a constant-size sliding bitmap that advances only on a valid new maximum and rejects duplicates before authentication work is retried.
+Use an 8-byte session ID, 8-byte big-endian counter and bounded ciphertext. Document counter start and exhaustion behavior. Implement a constant-size sliding bitmap that advances only on a valid new maximum. `check` may reject known duplicates before AEAD but must never mutate state; `check_and_mark` advances/marks only after successful authentication so unauthenticated counters cannot poison the window.
 
 - [ ] **Step 4: Run tests and clippy**
 
@@ -188,7 +189,7 @@ Expected: FAIL because session and pacing types are missing.
 
 - [ ] **Step 3: Implement the session and document exact thresholds**
 
-Use separate directional keys and counters. Encode optional padding inside the AEAD-protected payload with an explicit bounded length, authenticate it and strip it before returning the inner IP packet. Choose and record exact rekey, old-key grace, idle timeout, padding limits and initial congestion parameters in `bearnet-v1.md`; expose them in a `SessionLimits` test configuration rather than scattered constants. Do not retransmit inner IP packets.
+Use separate directional keys and counters. In `open_data`, use non-mutating `ReplayWindow::check` only as a pre-AEAD rejection hint and call `check_and_mark` only after successful authentication. Encode optional padding inside the AEAD-protected payload with an explicit bounded length, authenticate it and strip it before returning the inner IP packet. Choose and record exact rekey, old-key grace, idle timeout, padding limits and initial congestion parameters in `bearnet-v1.md`; expose them in a `SessionLimits` test configuration rather than scattered constants. Do not retransmit inner IP packets.
 
 - [ ] **Step 4: Run deterministic tests and miri-compatible pure-state checks**
 
