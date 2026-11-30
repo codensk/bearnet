@@ -1,10 +1,14 @@
 mod codec;
 mod error;
+mod frame;
 mod ids;
+mod replay;
 
 pub use codec::{ClientHello, ServerHello};
 pub use error::{Error, Result};
+pub use frame::DataFrame;
 pub use ids::{ProfileId, SessionId};
+pub use replay::{ReplayError, ReplayWindow};
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const CIPHER_SUITE: u8 = 1;

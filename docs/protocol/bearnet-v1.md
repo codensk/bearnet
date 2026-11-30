@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document fixes the ClientHello and ServerHello binary formats implemented by `bearnet-protocol`. Noise handshake processing, cookie generation and verification, replay protection, and session state are separate layers. The codec treats Noise messages as opaque bytes; it does not implement cryptography.
+This document fixes the ClientHello, ServerHello, and data-frame binary formats and the replay-window rules implemented by `bearnet-protocol`. Noise handshake processing, cookie generation and verification, AEAD, and session state are separate layers. The codecs treat Noise messages and ciphertext as opaque bytes; they do not implement cryptography.
 
 BearNet v1 uses `PROTOCOL_VERSION = 1`, `CIPHER_SUITE = 1`, and the Noise name `Noise_IK_25519_ChaChaPoly_BLAKE2s`. There is no ASCII protocol magic. All multibyte integers are unsigned and big-endian. Fields are not padded or aligned beyond their encoded order.
 
@@ -49,6 +49,31 @@ Decoders apply these rules before allocating storage for a variable-length field
 7. The empty-Noise rules above are enforced by both encoding and decoding.
 
 Encoders apply the same field and size rules. They validate before modifying the caller's output buffer. Decode failures never produce an application response by themselves; transport policy determines whether a packet is silently discarded or is eligible for a cookie challenge.
+
+## Data frames
+
+A data frame has no message-type, version, cipher-suite, or ciphertext-length field. Its complete encoding is the following fixed header followed by ciphertext:
+
+| Field | Size | Encoding and meaning |
+| --- | ---: | --- |
+| `session_id` | 8 bytes | Big-endian `u64`; identifies the authenticated session without revealing profile identity |
+| `counter` | 8 bytes | Big-endian `u64`; the per-session, per-direction transport counter |
+| `ciphertext` | 0 to 65,535 bytes | Opaque AEAD ciphertext through the end of the datagram |
+
+The fixed header is 16 bytes and the maximum complete frame size is 65,551 bytes, excluding UDP and IP headers. Because ciphertext consumes the remaining datagram, there are no trailing bytes distinct from ciphertext. The session layer must authenticate the complete 16-byte header as AEAD additional authenticated data. The frame codec does not authenticate the header or ciphertext and does not apply AEAD-specific ciphertext-length rules.
+
+Decoding fewer than 16 bytes returns `Truncated`. Encoding more than 65,535 ciphertext bytes or decoding a frame larger than 65,551 bytes returns `Oversized`. An encoding error leaves the caller's output buffer unchanged. Decoding copies ciphertext only after both bounds have been checked.
+
+## Counters and replay protection
+
+Counters start at **0** for each direction of a new session and increase monotonically. Values from `0` through `u64::MAX - 1` are usable. `u64::MAX` is reserved: both replay-window operations return `CounterExhausted` for it without changing state. A session must rekey or be replaced before its counter space is exhausted; a counter must never wrap to 0 or otherwise be reused with the same key.
+
+`ReplayWindow` allocates a bitmap of the configured nonzero window size at construction and never grows it. After the highest authenticated counter `N`, only counters in the inclusive range `N - window_size + 1` through `N` are eligible for replay checks, truncated at counter 0. An unmarked counter in that range is acceptable, a marked counter is `Duplicate`, and a counter below the range is `TooOld`. A counter above `N` is acceptable and advances the window only when it is marked; advancing expires bits outside the new range.
+
+Replay validation has two phases:
+
+1. Before authentication, `check` may return `Duplicate`, `TooOld`, or `CounterExhausted` as a rejection hint. It never mutates the bitmap or highest counter, so unauthenticated duplicate, old, or far-future probes cannot poison the window. `Ok` is not proof of authenticity and does not reserve the counter.
+2. Only after successful AEAD authentication, `check_and_mark` repeats the validation and marks the counter. It advances the window only for a valid new maximum. Any error leaves the window unchanged. A packet is accepted only after this post-authentication call succeeds.
 
 ## Compatibility vectors
 
