@@ -1,9 +1,10 @@
 use bearnet_client_core::{ClientError, UdpClient};
-use std::{future::Future, io, time::Duration};
+use std::{collections::VecDeque, future::Future, io, time::Duration};
 use tokio::time::{sleep, Instant};
 
 const MAX_IP_PACKET_LEN: usize = 65_535;
 const BACKPRESSURE_RETRY: Duration = Duration::from_millis(1);
+const INBOUND_QUEUE_CAPACITY: usize = 64;
 
 pub trait TunnelDevice: Send + Sync + 'static {
     fn read_packet<'a>(
@@ -69,7 +70,7 @@ where
 {
     let mut shutdown = Box::pin(shutdown);
     let mut outbound = None;
-    let mut inbound: Option<Vec<u8>> = None;
+    let mut inbound = VecDeque::with_capacity(INBOUND_QUEUE_CAPACITY);
     let mut buffer = vec![0; MAX_IP_PACKET_LEN];
     let retry = sleep(Duration::ZERO);
     tokio::pin!(retry);
@@ -84,18 +85,18 @@ where
                 retry.as_mut().reset(Instant::now());
                 retry_armed = true;
             }
-            received = client.recv_ip(), if inbound.is_none() => {
-                inbound = Some(received?);
+            received = client.recv_ip(), if inbound.len() < INBOUND_QUEUE_CAPACITY => {
+                inbound.push_back(received?);
             }
-            written = device.write_packet(inbound.as_deref().unwrap_or(&[])), if inbound.is_some() => {
-                let expected = inbound.as_ref().expect("inbound packet exists").len();
+            written = device.write_packet(inbound.front().map_or(&[], Vec::as_slice)), if !inbound.is_empty() => {
+                let expected = inbound.front().expect("inbound packet exists").len();
                 if written? != expected {
                     return Err(DriveError::Io(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "short TUN write",
                     )));
                 }
-                inbound = None;
+                inbound.pop_front();
             }
             _ = &mut retry, if retry_armed => {
                 retry_armed = false;

@@ -330,6 +330,7 @@ mod cancellation_tests {
     struct FakeClient {
         incoming: mpsc::Receiver<Vec<u8>>,
         attempts: Arc<Mutex<Vec<Vec<u8>>>>,
+        received: Arc<Mutex<Vec<Vec<u8>>>>,
         backpressure: bool,
     }
 
@@ -352,7 +353,10 @@ mod cancellation_tests {
         fn recv_ip(&mut self) -> impl Future<Output = Result<Vec<u8>, ClientError>> + Send + '_ {
             async move {
                 match self.incoming.recv().await {
-                    Some(packet) => Ok(packet),
+                    Some(packet) => {
+                        self.received.lock().await.push(packet.clone());
+                        Ok(packet)
+                    }
                     None => pending().await,
                 }
             }
@@ -370,6 +374,7 @@ mod cancellation_tests {
         let mut client = FakeClient {
             incoming,
             attempts: Arc::clone(&attempts),
+            received: Arc::new(Mutex::new(Vec::new())),
             backpressure: true,
         };
 
@@ -397,6 +402,7 @@ mod cancellation_tests {
         let mut client = FakeClient {
             incoming,
             attempts: Arc::new(Mutex::new(Vec::new())),
+            received: Arc::new(Mutex::new(Vec::new())),
             backpressure: false,
         };
 
@@ -409,5 +415,35 @@ mod cancellation_tests {
         .await
         .expect("non-writable TUN prevented shutdown")
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocked_tun_write_still_receives_a_second_inbound_packet() {
+        let first = vec![0x60, 1, 1, 1];
+        let second = vec![0x60, 2, 2, 2];
+        let (incoming_tx, incoming) = mpsc::channel(2);
+        incoming_tx.send(first.clone()).await.unwrap();
+        incoming_tx.send(second.clone()).await.unwrap();
+        let device = FakeDevice::new(None, true);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut client = FakeClient {
+            incoming,
+            attempts: Arc::new(Mutex::new(Vec::new())),
+            received: Arc::clone(&received),
+            backpressure: false,
+        };
+
+        timeout(
+            Duration::from_secs(1),
+            drive_tunnel(&device, &mut client, async {
+                sleep(Duration::from_millis(100)).await;
+            }),
+        )
+        .await
+        .expect("blocked TUN write prevented shutdown")
+        .unwrap();
+
+        assert_eq!(*received.lock().await, vec![first, second]);
+        assert!(device.written.lock().await.is_empty());
     }
 }
