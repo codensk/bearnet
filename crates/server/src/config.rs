@@ -17,6 +17,8 @@ const CONFIG_VERSION: u32 = 1;
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
 const DEFAULT_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_SHARD_COUNT: usize = 4;
+pub const MAX_QUEUE_CAPACITY: usize = 4096;
+pub const MAX_SHARD_COUNT: usize = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticProfile {
@@ -115,6 +117,10 @@ impl ServerConfig {
         if raw.version != CONFIG_VERSION {
             return Err(ConfigError::UnsupportedVersion);
         }
+        validate_resource_values(
+            raw.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY),
+            raw.shard_count.unwrap_or(DEFAULT_SHARD_COUNT),
+        )?;
         validate_tun_name(&raw.tun_name)?;
         let identity = IdentityKeyPair::from_private(decode_key(
             &raw.server.identity_private_key,
@@ -169,6 +175,10 @@ impl ServerConfig {
             identity: Arc::new(identity),
             public: Arc::new(PublicConfig::new(profiles)?),
         })
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_resource_values(self.queue_capacity.get(), self.shard_count.get())
     }
 
     pub fn server_public_key(&self) -> PublicKey {
@@ -246,8 +256,17 @@ impl fmt::Display for ConfigError {
             Self::UnsupportedVersion => formatter.write_str("unsupported configuration version"),
             Self::InvalidKey(field) => write!(formatter, "{field} is not a 32-byte hex key"),
             Self::InvalidTunName => formatter.write_str("TUN name is invalid"),
+            Self::InvalidRuntimeOption("queue_capacity") => {
+                write!(
+                    formatter,
+                    "queue_capacity must be in 1..={MAX_QUEUE_CAPACITY}"
+                )
+            }
+            Self::InvalidRuntimeOption("shard_count") => {
+                write!(formatter, "shard_count must be in 1..={MAX_SHARD_COUNT}")
+            }
             Self::InvalidRuntimeOption(option) => {
-                write!(formatter, "{option} must be greater than zero")
+                write!(formatter, "{option} has an invalid value")
             }
             Self::DuplicateProfileId => formatter.write_str("duplicate profile identifier"),
             Self::DuplicateProfileKey => formatter.write_str("duplicate profile public key"),
@@ -321,6 +340,16 @@ fn decode_key(value: &str, field: &'static str) -> Result<[u8; 32], ConfigError>
     decoded
         .try_into()
         .map_err(|_| ConfigError::InvalidKey(field))
+}
+
+fn validate_resource_values(queue: usize, shards: usize) -> Result<(), ConfigError> {
+    if !(1..=MAX_QUEUE_CAPACITY).contains(&queue) {
+        return Err(ConfigError::InvalidRuntimeOption("queue_capacity"));
+    }
+    if !(1..=MAX_SHARD_COUNT).contains(&shards) {
+        return Err(ConfigError::InvalidRuntimeOption("shard_count"));
+    }
+    Ok(())
 }
 
 fn validate_tun_name(name: &str) -> Result<(), ConfigError> {

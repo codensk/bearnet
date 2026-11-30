@@ -1,7 +1,8 @@
 use bearnet_client_core::{ClientConfig, ClientProfile, TransportMode, UdpClient};
 use bearnet_protocol::{
-    CongestionConfig, HandshakeActivation, HandshakeOutput, IdentityKeyPair, ProfileId, Session,
-    SessionEvent, SessionId, SessionLimits,
+    ClientHandshake, ClientHello, CongestionConfig, DataFrame, HandshakeActivation,
+    HandshakeOutput, IdentityKeyPair, ProfileId, PublicKey, ServerHello, Session, SessionEvent,
+    SessionId, SessionLimits,
 };
 use bearnet_server::{
     run_with_device, run_with_socket, Forwarder, IpDevice, PublicConfig, ServerConfig,
@@ -12,11 +13,15 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
     net::UdpSocket,
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Mutex, Notify},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -83,6 +88,64 @@ impl IpDevice for MockIpDevice {
     }
 }
 
+struct BlockingWriterDevice {
+    incoming: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    block_write: AtomicBool,
+    write_started: Arc<Notify>,
+}
+
+impl BlockingWriterDevice {
+    fn new() -> (Self, mpsc::UnboundedSender<Vec<u8>>, Arc<Notify>) {
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let write_started = Arc::new(Notify::new());
+        (
+            Self {
+                incoming: Mutex::new(incoming_rx),
+                block_write: AtomicBool::new(true),
+                write_started: Arc::clone(&write_started),
+            },
+            incoming_tx,
+            write_started,
+        )
+    }
+}
+
+#[allow(clippy::manual_async_fn)]
+impl IpDevice for BlockingWriterDevice {
+    fn read_packet<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
+        async move {
+            let packet =
+                self.incoming.lock().await.recv().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "mock TUN closed")
+                })?;
+            if packet.len() > buffer.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "packet too large",
+                ));
+            }
+            buffer[..packet.len()].copy_from_slice(&packet);
+            Ok(packet.len())
+        }
+    }
+
+    fn write_packet<'a>(
+        &'a self,
+        packet: &'a [u8],
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
+        async move {
+            if self.block_write.swap(false, Ordering::SeqCst) {
+                self.write_started.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(packet.len())
+        }
+    }
+}
+
 fn profile(index: u8, tunnel_ips: Vec<IpAddr>) -> (StaticProfile, IdentityKeyPair) {
     let identity = IdentityKeyPair::generate().unwrap();
     (
@@ -125,6 +188,46 @@ fn outputs(session_id: u64, profile_id: ProfileId, now: Instant) -> (Session, Ha
             activation: HandshakeActivation::ServerPendingTransportProof,
         },
     )
+}
+
+async fn manual_handshake(
+    server_addr: SocketAddr,
+    server_public: PublicKey,
+    identity: IdentityKeyPair,
+    shard: usize,
+) -> (UdpSocket, Session) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (handshake, mut request) = loop {
+        let (handshake, request) = ClientHandshake::start(server_public, identity.clone()).unwrap();
+        let session_id = ClientHello::decode(&request).unwrap().session_id;
+        if session_id.0 as usize % 2 == shard {
+            break (handshake, request);
+        }
+    };
+    socket.send_to(&request, server_addr).await.unwrap();
+    let mut buffer = vec![0; 65_551];
+    let output = loop {
+        let (len, source) = timeout(TEST_TIMEOUT, socket.recv_from(&mut buffer))
+            .await
+            .expect("manual handshake timed out")
+            .unwrap();
+        assert_eq!(source, server_addr);
+        let hello = ServerHello::decode(&buffer[..len]).unwrap();
+        if hello.noise_message.is_empty() {
+            request = handshake.retry(&buffer[..len]).unwrap();
+            socket.send_to(&request, server_addr).await.unwrap();
+            continue;
+        }
+        break handshake.finish(&buffer[..len]).unwrap();
+    };
+    (socket, Session::new(output, Instant::now()))
+}
+
+fn encode_ip(session: &mut Session, packet: &[u8]) -> Vec<u8> {
+    let frame = session.seal_ip(packet, Instant::now()).unwrap();
+    let mut encoded = Vec::new();
+    frame.encode(&mut encoded).unwrap();
+    encoded
 }
 
 fn ipv4(source: Ipv4Addr, destination: Ipv4Addr) -> Vec<u8> {
@@ -172,7 +275,7 @@ async fn valid_ipv4_and_ipv6_packets_are_decrypted_and_forwarded() {
     let (v4_profile, _) = profile(0, vec![client_v4.into()]);
     let (v6_profile, _) = profile(1, vec![client_v6.into()]);
     let (forwarder, mut tun_rx, _udp_rx) =
-        Forwarder::new(config(vec![v4_profile.clone(), v6_profile.clone()]));
+        Forwarder::new(config(vec![v4_profile.clone(), v6_profile.clone()])).unwrap();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let now = Instant::now();
     let (mut v4_client, v4_server) = outputs(0, v4_profile.id, now);
@@ -210,10 +313,48 @@ async fn valid_ipv4_and_ipv6_packets_are_decrypted_and_forwarded() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn key_only_profile_cannot_inject_arbitrary_source_addresses() {
+    let (registered, _) = profile(0, Vec::new());
+    let (forwarder, mut tun_rx, _udp_rx) =
+        Forwarder::new(config(vec![registered.clone()])).unwrap();
+    let now = Instant::now();
+    let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
+    let (mut client, server) = outputs(0, registered.id, now);
+    forwarder.accept_handshake(server, peer, now).await.unwrap();
+    let packet = ipv4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(10, 0, 0, 254));
+    let frame = client.seal_ip(&packet, now).unwrap();
+
+    forwarder.handle_frame(peer, &frame, now).await;
+
+    assert!(tun_rx.try_recv().is_err());
+    assert_eq!(forwarder.metrics().invalid_frames, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn key_only_profile_cannot_spoof_another_profiles_address() {
+    let (key_only, _) = profile(0, Vec::new());
+    let (victim, _) = profile(1, vec![Ipv4Addr::new(10, 0, 0, 3).into()]);
+    let (forwarder, mut tun_rx, _udp_rx) =
+        Forwarder::new(config(vec![key_only.clone(), victim])).unwrap();
+    let now = Instant::now();
+    let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
+    let (mut client, server) = outputs(0, key_only.id, now);
+    forwarder.accept_handshake(server, peer, now).await.unwrap();
+    let packet = ipv4(Ipv4Addr::new(10, 0, 0, 3), Ipv4Addr::new(10, 0, 0, 254));
+    let frame = client.seal_ip(&packet, now).unwrap();
+
+    forwarder.handle_frame(peer, &frame, now).await;
+
+    assert!(tun_rx.try_recv().is_err());
+    assert_eq!(forwarder.metrics().invalid_frames, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn malformed_authenticated_inner_packet_is_dropped_and_counted() {
     let client_ip = Ipv4Addr::new(10, 0, 0, 2);
     let (registered, _) = profile(0, vec![client_ip.into()]);
-    let (forwarder, mut tun_rx, _udp_rx) = Forwarder::new(config(vec![registered.clone()]));
+    let (forwarder, mut tun_rx, _udp_rx) =
+        Forwarder::new(config(vec![registered.clone()])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let (mut client, server) = outputs(0, registered.id, now);
@@ -228,7 +369,7 @@ async fn malformed_authenticated_inner_packet_is_dropped_and_counted() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_tun_packet_is_dropped_and_counted() {
-    let (forwarder, _tun_rx, _udp_rx) = Forwarder::new(config(Vec::new()));
+    let (forwarder, _tun_rx, _udp_rx) = Forwarder::new(config(Vec::new())).unwrap();
 
     forwarder
         .handle_tun_packet(&[0x45, 0, 0], Instant::now())
@@ -244,7 +385,7 @@ async fn slow_tun_reader_cannot_grow_the_queue_without_bound() {
     let (registered, _) = profile(0, vec![client_ip.into()]);
     let mut config = config(vec![registered.clone()]);
     config.queue_capacity = NonZeroUsize::new(1).unwrap();
-    let (forwarder, mut tun_rx, _udp_rx) = Forwarder::new(config);
+    let (forwarder, mut tun_rx, _udp_rx) = Forwarder::new(config).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let (mut client, server) = outputs(0, registered.id, now);
@@ -266,7 +407,8 @@ async fn slow_tun_reader_cannot_grow_the_queue_without_bound() {
 async fn authenticated_keepalive_is_not_written_to_tun() {
     let client_ip = Ipv4Addr::new(10, 0, 0, 2);
     let (registered, _) = profile(0, vec![client_ip.into()]);
-    let (forwarder, mut tun_rx, _udp_rx) = Forwarder::new(config(vec![registered.clone()]));
+    let (forwarder, mut tun_rx, _udp_rx) =
+        Forwarder::new(config(vec![registered.clone()])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let (mut client, server) = outputs(0, registered.id, now);
@@ -295,7 +437,7 @@ async fn revoked_profile_is_removed_without_stopping_another_session() {
     let (first, _) = profile(0, vec![first_ip.into()]);
     let (second, _) = profile(1, vec![second_ip.into()]);
     let (forwarder, mut tun_rx, _udp_rx) =
-        Forwarder::new(config(vec![first.clone(), second.clone()]));
+        Forwarder::new(config(vec![first.clone(), second.clone()])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let (mut first_client, first_server) = outputs(0, first.id, now);
@@ -357,7 +499,7 @@ async fn tun_egress_reserves_session_pacing_credit() {
         maximum_rate_bytes_per_second: 100,
         burst_bytes: 64,
     };
-    let (forwarder, mut tun_rx, mut udp_rx) = Forwarder::new(config);
+    let (forwarder, mut tun_rx, mut udp_rx) = Forwarder::new(config).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let (mut client, server) = outputs(0, registered.id, now);
@@ -426,6 +568,117 @@ async fn udp_client_and_mock_tun_forward_in_both_directions() {
     assert!(timeout(TEST_TIMEOUT, server)
         .await
         .unwrap()
+        .unwrap()
+        .is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_tun_writer_does_not_delay_graceful_cancellation() {
+    let client_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let (registered, client_identity) = profile(0, vec![client_ip.into()]);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = socket.local_addr().unwrap();
+    let mut server_config = config(vec![registered]);
+    server_config.listen_addr = server_addr;
+    server_config.shard_count = NonZeroUsize::new(2).unwrap();
+    let server_public = server_config.server_public_key();
+    let (device, _tun_tx, write_started) = BlockingWriterDevice::new();
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(run_with_socket(
+        server_config,
+        socket,
+        device,
+        shutdown.clone(),
+    ));
+    let (client_socket, mut client) =
+        manual_handshake(server_addr, server_public, client_identity, 0).await;
+    let request = ipv4(client_ip, Ipv4Addr::new(10, 0, 0, 1));
+    client_socket
+        .send_to(&encode_ip(&mut client, &request), server_addr)
+        .await
+        .unwrap();
+    timeout(TEST_TIMEOUT, write_started.notified())
+        .await
+        .expect("TUN writer did not block");
+
+    shutdown.cancel();
+
+    assert!(timeout(Duration::from_millis(250), server)
+        .await
+        .expect("blocked TUN writer delayed cancellation")
+        .unwrap()
+        .is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_writer_allows_handshake_and_unrelated_shard_progress() {
+    let first_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let second_ip = Ipv4Addr::new(10, 0, 0, 3);
+    let (first, first_identity) = profile(0, vec![first_ip.into()]);
+    let (second, second_identity) = profile(1, vec![second_ip.into()]);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = socket.local_addr().unwrap();
+    let mut server_config = config(vec![first, second]);
+    server_config.listen_addr = server_addr;
+    server_config.shard_count = NonZeroUsize::new(2).unwrap();
+    let server_public = server_config.server_public_key();
+    let (device, tun_tx, write_started) = BlockingWriterDevice::new();
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(run_with_socket(
+        server_config,
+        socket,
+        device,
+        shutdown.clone(),
+    ));
+    let (first_socket, mut first_client) =
+        manual_handshake(server_addr, server_public, first_identity, 0).await;
+    let first_request = ipv4(first_ip, Ipv4Addr::new(10, 0, 0, 1));
+    first_socket
+        .send_to(&encode_ip(&mut first_client, &first_request), server_addr)
+        .await
+        .unwrap();
+    timeout(TEST_TIMEOUT, write_started.notified())
+        .await
+        .expect("TUN writer did not block");
+
+    let (second_socket, mut second_client) =
+        manual_handshake(server_addr, server_public, second_identity, 1).await;
+    let second_request = ipv4(second_ip, Ipv4Addr::new(10, 0, 0, 1));
+    second_socket
+        .send_to(&encode_ip(&mut second_client, &second_request), server_addr)
+        .await
+        .unwrap();
+    let response = ipv4(Ipv4Addr::new(10, 0, 0, 1), second_ip);
+    let mut buffer = vec![0; 65_551];
+    let mut forwarded = false;
+    for _ in 0..20 {
+        tun_tx.send(response.clone()).unwrap();
+        if let Ok(Ok((len, source))) = timeout(
+            Duration::from_millis(100),
+            second_socket.recv_from(&mut buffer),
+        )
+        .await
+        {
+            assert_eq!(source, server_addr);
+            let frame = DataFrame::decode(&buffer[..len]).unwrap();
+            if let Ok(SessionEvent::IpPacket(packet)) =
+                second_client.open_data(&frame, Instant::now())
+            {
+                assert_eq!(packet, response);
+                forwarded = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        forwarded,
+        "unrelated shard stalled behind the blocked TUN writer"
+    );
+
+    shutdown.cancel();
+    assert!(timeout(Duration::from_millis(250), server)
+        .await
+        .expect("blocked TUN writer delayed cancellation")
         .unwrap()
         .is_ok());
 }

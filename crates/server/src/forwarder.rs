@@ -4,7 +4,7 @@ use crate::{
     session_table::{SessionTable, SessionTableError},
 };
 use bearnet_protocol::{
-    CookiePolicy, DataFrame, HandshakeOutput, IdentityKeyPair, SessionEvent, SessionId,
+    CookiePolicy, DataFrame, HandshakeOutput, IdentityKeyPair, ProfileId, SessionEvent, SessionId,
     SessionLimits,
 };
 use std::{
@@ -17,16 +17,17 @@ use tokio::{
     time::Instant as TokioInstant,
 };
 
+#[derive(Clone)]
 pub struct Forwarder {
     table: SessionTable,
     metrics: Arc<Metrics>,
-    public: RwLock<Arc<PublicConfig>>,
+    public: Arc<RwLock<Arc<PublicConfig>>>,
     identity: Arc<IdentityKeyPair>,
     cookie_policy: CookiePolicy,
     session_limits: SessionLimits,
     tun_sink: mpsc::Sender<Vec<u8>>,
     udp_sink: mpsc::Sender<OutboundDatagram>,
-    control: Mutex<()>,
+    control: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,29 +37,30 @@ pub struct OutboundDatagram {
     pub not_before: Option<TokioInstant>,
 }
 
+pub type ForwarderParts = (
+    Forwarder,
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<OutboundDatagram>,
+);
+
 impl Forwarder {
-    pub fn new(
-        config: ServerConfig,
-    ) -> (
-        Self,
-        mpsc::Receiver<Vec<u8>>,
-        mpsc::Receiver<OutboundDatagram>,
-    ) {
+    pub fn new(config: ServerConfig) -> Result<ForwarderParts, ConfigError> {
+        config.validate()?;
         let (tun_sink, tun_rx) = mpsc::channel(config.queue_capacity.get());
         let (udp_sink, udp_rx) = mpsc::channel(config.queue_capacity.get());
         let table = SessionTable::new(config.shard_count);
         let forwarder = Self {
             metrics: Arc::new(Metrics::new(config.shard_count.get())),
-            public: RwLock::new(Arc::clone(&config.public)),
+            public: Arc::new(RwLock::new(Arc::clone(&config.public))),
             identity: Arc::clone(&config.identity),
             cookie_policy: config.cookie_policy,
             session_limits: config.session_limits,
             table,
             tun_sink,
             udp_sink,
-            control: Mutex::new(()),
+            control: Arc::new(Mutex::new(())),
         };
-        (forwarder, tun_rx, udp_rx)
+        Ok((forwarder, tun_rx, udp_rx))
     }
 
     pub fn table(&self) -> &SessionTable {
@@ -88,6 +90,38 @@ impl Forwarder {
 
     pub(crate) fn cookie_policy(&self) -> CookiePolicy {
         self.cookie_policy
+    }
+
+    pub(crate) async fn frame_shard(&self, session_id: SessionId) -> usize {
+        self.table
+            .lookup(session_id)
+            .await
+            .map(|entry| entry.home_shard)
+            .unwrap_or_else(|| self.table.shard_index(session_id))
+    }
+
+    pub(crate) fn handshake_shard(&self, profile_id: ProfileId, session_id: SessionId) -> usize {
+        self.table
+            .profile_shard(profile_id)
+            .unwrap_or_else(|| self.table.shard_index(session_id))
+    }
+
+    pub(crate) async fn tun_shard(&self, packet: &[u8]) -> usize {
+        let Some(info) = ip_packet_info(packet) else {
+            return 0;
+        };
+        self.table
+            .route(info.destination)
+            .await
+            .map(|entry| entry.home_shard)
+            .unwrap_or_else(|| self.table.address_shard_index(info.destination))
+    }
+
+    pub(crate) fn record_queue_drop(&self, shard: usize) {
+        self.metrics
+            .shard(shard)
+            .queue_drops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn accept_handshake(
@@ -183,7 +217,7 @@ impl Forwarder {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return;
                 };
-                if !state.tunnel_ips.is_empty() && !state.tunnel_ips.contains(&info.source) {
+                if state.tunnel_ips.is_empty() || !state.tunnel_ips.contains(&info.source) {
                     counters
                         .invalid_frames
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -265,8 +299,13 @@ impl Forwarder {
         }
     }
 
-    pub(crate) async fn maintenance(&self, now: Instant) {
-        for entry in self.table.entries() {
+    pub(crate) async fn maintenance_shard(&self, shard: usize, now: Instant) {
+        for entry in self
+            .table
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.home_shard == shard)
+        {
             let mut state = entry.state.lock().await;
             if state.revoked {
                 continue;

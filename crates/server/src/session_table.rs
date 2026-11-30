@@ -29,6 +29,7 @@ struct Shard {
 }
 
 pub struct SessionEntry {
+    pub(crate) home_shard: usize,
     pub(crate) state: Mutex<SessionState>,
 }
 
@@ -165,6 +166,7 @@ impl SessionTable {
 
         let session = Session::with_limits(output, limits, now)?;
         let entry = Arc::new(SessionEntry {
+            home_shard: self.shard_index(session_id),
             state: Mutex::new(SessionState {
                 session,
                 peer,
@@ -192,6 +194,15 @@ impl SessionTable {
             .expect("profile registry lock poisoned")
             .insert(profile_id, entry);
         Ok(session_id)
+    }
+
+    pub(crate) fn profile_shard(&self, profile_id: ProfileId) -> Option<usize> {
+        self.inner
+            .profiles
+            .read()
+            .expect("profile registry lock poisoned")
+            .get(&profile_id)
+            .map(|entry| entry.home_shard)
     }
 
     pub async fn lookup(&self, session_id: SessionId) -> Option<Arc<SessionEntry>> {

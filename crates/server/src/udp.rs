@@ -1,14 +1,19 @@
 use crate::{
-    config::{RegistryView, ServerConfig},
+    config::{ConfigError, RegistryView, ServerConfig},
     forwarder::{Forwarder, OutboundDatagram},
     tun::{IpDevice, TunDevice},
 };
 use bearnet_protocol::{
-    ClientHello, CookieIssuer, DataFrame, HandshakeStep, ServerHandshake, ServerHello,
+    ClientHello, CookieIssuer, DataFrame, HandshakeOutput, HandshakeStep, IdentityKeyPair,
+    ServerHandshake, ServerHello,
 };
-use std::{cmp::Ordering, collections::BinaryHeap, fmt, io, net::SocketAddr, time::Duration};
+use std::{
+    cmp::Ordering, collections::BinaryHeap, fmt, io, net::SocketAddr, sync::Arc, time::Duration,
+};
 use tokio::{
     net::UdpSocket,
+    sync::mpsc,
+    task::JoinSet,
     time::{Instant as TokioInstant, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
@@ -48,15 +53,44 @@ impl PartialOrd for ScheduledOutbound {
     }
 }
 
+struct UdpContext {
+    socket: Arc<UdpSocket>,
+    forwarder: Forwarder,
+    identity: Arc<IdentityKeyPair>,
+    shards: Arc<Vec<mpsc::Sender<ShardCommand>>>,
+}
+
+enum ShardCommand {
+    Udp {
+        source: SocketAddr,
+        frame: DataFrame,
+        received_at: std::time::Instant,
+    },
+    Tun {
+        packet: Vec<u8>,
+        received_at: std::time::Instant,
+    },
+    Handshake {
+        output: HandshakeOutput,
+        peer: SocketAddr,
+        response: Vec<u8>,
+        request_len: usize,
+    },
+}
+
 #[derive(Debug)]
 pub enum ServerError {
     Io(io::Error),
+    Config(ConfigError),
+    Worker,
 }
 
 impl fmt::Display for ServerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "server I/O failed: {error}"),
+            Self::Config(error) => write!(formatter, "server configuration is invalid: {error}"),
+            Self::Worker => formatter.write_str("server worker stopped unexpectedly"),
         }
     }
 }
@@ -65,6 +99,8 @@ impl std::error::Error for ServerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Config(error) => Some(error),
+            Self::Worker => None,
         }
     }
 }
@@ -72,6 +108,12 @@ impl std::error::Error for ServerError {
 impl From<io::Error> for ServerError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<ConfigError> for ServerError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
     }
 }
 
@@ -98,101 +140,202 @@ pub async fn run_with_socket<D: IpDevice>(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let queue_capacity = config.queue_capacity.get();
-    let (forwarder, mut tun_packets, mut udp_packets) = Forwarder::new(config);
-    let mut handshake = ServerHandshake::new(forwarder.cookie_policy());
-    let mut cookies = CookieIssuer::new(COOKIE_LIFETIME);
-    let identity = forwarder.identity();
-    let mut maintenance = tokio::time::interval(MAINTENANCE_INTERVAL);
-    maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut metrics = tokio::time::interval(METRICS_INTERVAL);
-    metrics.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut udp_buffer = vec![0; MAX_DATAGRAM_LEN];
-    let mut tun_buffer = vec![0; MAX_IP_PACKET_LEN];
-    let mut scheduled = BinaryHeap::new();
-    let mut sequence = 0u64;
+    let shard_count = config.shard_count.get();
+    let (forwarder, tun_packets, udp_packets) = Forwarder::new(config)?;
+    let socket = Arc::new(socket);
+    let device = Arc::new(device);
+    let worker_shutdown = shutdown.child_token();
+    let (shard_senders, shard_receivers): (Vec<_>, Vec<_>) = (0..shard_count)
+        .map(|_| mpsc::channel(queue_capacity))
+        .unzip();
+    let shard_senders = Arc::new(shard_senders);
+    let mut workers = JoinSet::new();
 
-    let result = loop {
-        let next_udp_deadline = scheduled.peek().map(|scheduled: &ScheduledOutbound| {
-            scheduled
-                .outbound
-                .not_before
-                .unwrap_or_else(TokioInstant::now)
-        });
-        let udp_wait = async move {
-            match next_udp_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
+    for (shard, commands) in shard_receivers.into_iter().enumerate() {
+        workers.spawn(run_shard_worker(
+            shard,
+            commands,
+            forwarder.clone(),
+            Arc::clone(&socket),
+            worker_shutdown.clone(),
+        ));
+    }
+    workers.spawn(run_udp_worker(
+        Arc::clone(&socket),
+        forwarder.clone(),
+        Arc::clone(&shard_senders),
+        worker_shutdown.clone(),
+    ));
+    workers.spawn(run_tun_reader(
+        Arc::clone(&device),
+        forwarder.clone(),
+        Arc::clone(&shard_senders),
+        worker_shutdown.clone(),
+    ));
+    workers.spawn(run_tun_writer(
+        Arc::clone(&device),
+        tun_packets,
+        worker_shutdown.clone(),
+    ));
+    workers.spawn(run_scheduler(
+        Arc::clone(&socket),
+        udp_packets,
+        queue_capacity,
+        worker_shutdown.clone(),
+    ));
+    workers.spawn(run_metrics_worker(
+        forwarder.clone(),
+        worker_shutdown.clone(),
+    ));
+
+    let mut result = Ok(());
+    tokio::select! {
+        _ = shutdown.cancelled() => {}
+        completed = workers.join_next() => {
+            if let Some(completed) = completed {
+                record_worker_result(&mut result, completed);
             }
-        };
-        tokio::select! {
-            _ = shutdown.cancelled() => break Ok(()),
-            received = socket.recv_from(&mut udp_buffer) => {
-                let (len, source) = match received {
-                    Ok(received) => received,
-                    Err(error) => break Err(ServerError::Io(error)),
-                };
-                let message = &udp_buffer[..len];
-                if ClientHello::decode(message).is_ok() {
-                    handle_handshake(
-                        &socket,
-                        &forwarder,
-                        &identity,
-                        &mut handshake,
-                        &mut cookies,
-                        source,
-                        message,
-                    ).await;
-                } else if let Ok(frame) = DataFrame::decode(message) {
-                    forwarder.handle_frame(source, &frame, now()).await;
-                }
-            }
-            received = device.read_packet(&mut tun_buffer) => {
-                let len = match received {
-                    Ok(0) => continue,
-                    Ok(len) => len,
-                    Err(error) => break Err(ServerError::Io(error)),
-                };
-                forwarder.handle_tun_packet(&tun_buffer[..len], now()).await;
-            }
-            () = udp_wait, if next_udp_deadline.is_some() => {
-                let scheduled = scheduled.pop().expect("scheduled UDP datagram exists");
-                let _ = socket.send_to(&scheduled.outbound.bytes, scheduled.outbound.peer).await;
-            }
-            outbound = udp_packets.recv(), if scheduled.len() < queue_capacity => {
-                let Some(outbound) = outbound else {
-                    break Ok(());
-                };
-                scheduled.push(ScheduledOutbound {
-                    outbound,
-                    sequence,
-                });
-                sequence = sequence.wrapping_add(1);
-            }
-            packet = tun_packets.recv() => {
-                let Some(packet) = packet else {
-                    break Ok(());
-                };
-                match device.write_packet(&packet).await {
-                    Ok(written) if written == packet.len() => {}
-                    Ok(_) => break Err(ServerError::Io(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "partial TUN packet write",
-                    ))),
-                    Err(error) => break Err(ServerError::Io(error)),
-                }
-            }
-            _ = maintenance.tick() => forwarder.maintenance(now()).await,
-            _ = metrics.tick() => forwarder.aggregate_metrics(),
         }
-    };
+    }
+    worker_shutdown.cancel();
+    while let Some(completed) = workers.join_next().await {
+        record_worker_result(&mut result, completed);
+    }
     forwarder.close().await;
     result
 }
 
+fn record_worker_result(
+    result: &mut Result<()>,
+    completed: std::result::Result<Result<()>, tokio::task::JoinError>,
+) {
+    match completed {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) if result.is_err() => {}
+        Ok(Err(error)) => *result = Err(error),
+        Err(_) if result.is_err() => {}
+        Err(_) => *result = Err(ServerError::Worker),
+    }
+}
+
+async fn run_shard_worker(
+    shard: usize,
+    mut commands: mpsc::Receiver<ShardCommand>,
+    forwarder: Forwarder,
+    socket: Arc<UdpSocket>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let mut maintenance = tokio::time::interval(MAINTENANCE_INTERVAL);
+    maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    break Ok(());
+                };
+                tokio::select! {
+                    _ = shutdown.cancelled() => break Ok(()),
+                    _ = handle_shard_command(command, &forwarder, &socket) => {}
+                }
+            }
+            _ = maintenance.tick() => {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break Ok(()),
+                    _ = forwarder.maintenance_shard(shard, now()) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn handle_shard_command(command: ShardCommand, forwarder: &Forwarder, socket: &UdpSocket) {
+    match command {
+        ShardCommand::Udp {
+            source,
+            frame,
+            received_at,
+        } => forwarder.handle_frame(source, &frame, received_at).await,
+        ShardCommand::Tun {
+            packet,
+            received_at,
+        } => forwarder.handle_tun_packet(&packet, received_at).await,
+        ShardCommand::Handshake {
+            output,
+            peer,
+            response,
+            request_len,
+        } => {
+            if forwarder
+                .accept_handshake(output, peer, now())
+                .await
+                .is_ok()
+                && response.len() <= request_len
+            {
+                let _ = socket.send_to(&response, peer).await;
+            }
+        }
+    }
+}
+
+async fn run_udp_worker(
+    socket: Arc<UdpSocket>,
+    forwarder: Forwarder,
+    shards: Arc<Vec<mpsc::Sender<ShardCommand>>>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let mut handshake = ServerHandshake::new(forwarder.cookie_policy());
+    let mut cookies = CookieIssuer::new(COOKIE_LIFETIME);
+    let identity = forwarder.identity();
+    let context = UdpContext {
+        socket,
+        forwarder,
+        identity,
+        shards,
+    };
+    let mut buffer = vec![0; MAX_DATAGRAM_LEN];
+    loop {
+        let (len, source) = tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            received = context.socket.recv_from(&mut buffer) => received?,
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            _ = handle_datagram(
+                &context,
+                &mut handshake,
+                &mut cookies,
+                source,
+                &buffer[..len],
+            ) => {}
+        }
+    }
+}
+
+async fn handle_datagram(
+    context: &UdpContext,
+    handshake: &mut ServerHandshake,
+    cookies: &mut CookieIssuer,
+    source: SocketAddr,
+    message: &[u8],
+) {
+    if ClientHello::decode(message).is_ok() {
+        handle_handshake(context, handshake, cookies, source, message).await;
+    } else if let Ok(frame) = DataFrame::decode(message) {
+        let shard = context.forwarder.frame_shard(frame.session_id).await;
+        let command = ShardCommand::Udp {
+            source,
+            frame,
+            received_at: now(),
+        };
+        if context.shards[shard].try_send(command).is_err() {
+            context.forwarder.record_queue_drop(shard);
+        }
+    }
+}
+
 async fn handle_handshake(
-    socket: &UdpSocket,
-    forwarder: &Forwarder,
-    identity: &bearnet_protocol::IdentityKeyPair,
+    context: &UdpContext,
     handshake: &mut ServerHandshake,
     cookies: &mut CookieIssuer,
     source: SocketAddr,
@@ -216,9 +359,9 @@ async fn handle_handshake(
         }
         None => None,
     };
-    let public = forwarder.public_config();
+    let public = context.forwarder.public_config();
     let registry = RegistryView {
-        identity,
+        identity: &context.identity,
         public: &public,
     };
     let step = match handshake.accept_from(source, message, &registry, verified) {
@@ -246,19 +389,137 @@ async fn handle_handshake(
             };
             let mut response = Vec::new();
             if challenge.encode(&mut response).is_ok() && response.len() <= message.len() {
-                let _ = socket.send_to(&response, source).await;
+                let _ = context.socket.send_to(&response, source).await;
             }
         }
         HandshakeStep::Complete { response, output } => {
-            if forwarder
-                .accept_handshake(output, source, now())
-                .await
-                .is_err()
-                || response.len() > message.len()
-            {
+            if response.len() > message.len() {
                 return;
             }
-            let _ = socket.send_to(&response, source).await;
+            let shard = context
+                .forwarder
+                .handshake_shard(output.profile_id, output.session_id);
+            let command = ShardCommand::Handshake {
+                output,
+                peer: source,
+                response,
+                request_len: message.len(),
+            };
+            if context.shards[shard].try_send(command).is_err() {
+                context.forwarder.record_queue_drop(shard);
+            }
+        }
+    }
+}
+
+async fn run_tun_reader<D: IpDevice>(
+    device: Arc<D>,
+    forwarder: Forwarder,
+    shards: Arc<Vec<mpsc::Sender<ShardCommand>>>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let mut buffer = vec![0; MAX_IP_PACKET_LEN];
+    loop {
+        let len = tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            received = device.read_packet(&mut buffer) => match received? {
+                0 => continue,
+                len => len,
+            },
+        };
+        let packet = buffer[..len].to_vec();
+        let shard = tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            shard = forwarder.tun_shard(&packet) => shard,
+        };
+        let command = ShardCommand::Tun {
+            packet,
+            received_at: now(),
+        };
+        if shards[shard].try_send(command).is_err() {
+            forwarder.record_queue_drop(shard);
+        }
+    }
+}
+
+async fn run_tun_writer<D: IpDevice>(
+    device: Arc<D>,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    loop {
+        let packet = tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            packet = packets.recv() => match packet {
+                Some(packet) => packet,
+                None => break Ok(()),
+            },
+        };
+        let written = tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            written = device.write_packet(&packet) => written?,
+        };
+        if written != packet.len() {
+            return Err(ServerError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial TUN packet write",
+            )));
+        }
+    }
+}
+
+async fn run_scheduler(
+    socket: Arc<UdpSocket>,
+    mut packets: mpsc::Receiver<OutboundDatagram>,
+    queue_capacity: usize,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let mut scheduled = BinaryHeap::new();
+    let mut sequence = 0u64;
+    loop {
+        let next_deadline = scheduled.peek().map(|scheduled: &ScheduledOutbound| {
+            scheduled
+                .outbound
+                .not_before
+                .unwrap_or_else(TokioInstant::now)
+        });
+        let wait = async move {
+            match next_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            () = wait, if next_deadline.is_some() => {
+                let scheduled = scheduled.pop().expect("scheduled UDP datagram exists");
+                let send = socket.send_to(&scheduled.outbound.bytes, scheduled.outbound.peer);
+                tokio::select! {
+                    _ = shutdown.cancelled() => break Ok(()),
+                    _ = send => {}
+                }
+            }
+            packet = packets.recv(), if scheduled.len() < queue_capacity => {
+                let Some(outbound) = packet else {
+                    break Ok(());
+                };
+                scheduled.push(ScheduledOutbound {
+                    outbound,
+                    sequence,
+                });
+                sequence = sequence.wrapping_add(1);
+            }
+        }
+    }
+}
+
+async fn run_metrics_worker(forwarder: Forwarder, shutdown: CancellationToken) -> Result<()> {
+    let mut interval = tokio::time::interval(METRICS_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            _ = interval.tick() => forwarder.aggregate_metrics(),
         }
     }
 }

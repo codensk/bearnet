@@ -184,7 +184,7 @@ async fn two_pending_sessions_use_distinct_shards() {
 async fn old_handshake_cannot_displace_an_active_session_before_transport_proof() {
     let registered = profile(0);
     let config = config(vec![registered.clone()]);
-    let (forwarder, _tun_rx, _udp_rx) = Forwarder::new(config);
+    let (forwarder, _tun_rx, _udp_rx) = Forwarder::new(config).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let (mut first_client, first_server) = outputs(10, registered.id);
@@ -231,6 +231,40 @@ async fn old_handshake_cannot_displace_an_active_session_before_transport_proof(
     );
     assert_eq!(forwarder.table().active_count().await, 1);
     assert_eq!(forwarder.table().pending_count().await, 0);
+}
+
+#[test]
+fn toml_resource_limits_reject_values_outside_documented_ranges() {
+    for (shards, queue) in [(65, 1), (1, 4097), (usize::MAX, usize::MAX)] {
+        let path = temp_config(&format!(
+            r#"
+version = 1
+listen_addr = "127.0.0.1:51820"
+tun_name = "bearnet0"
+queue_capacity = {queue}
+shard_count = {shards}
+[server]
+identity_private_key = "{}"
+"#,
+            hex::encode([0x11; 32]),
+        ));
+        let result = ServerConfig::load(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            result.is_err(),
+            "accepted shard_count={shards}, queue_capacity={queue}"
+        );
+    }
+}
+
+#[test]
+fn server_allocation_rejects_programmatic_resource_overruns() {
+    for (shards, queue) in [(65, 1), (1, 4097), (usize::MAX, usize::MAX)] {
+        let mut config = config(Vec::new());
+        config.shard_count = NonZeroUsize::new(shards).unwrap();
+        config.queue_capacity = NonZeroUsize::new(queue).unwrap();
+        assert!(Forwarder::new(config).is_err());
+    }
 }
 
 #[test]
