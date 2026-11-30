@@ -65,7 +65,7 @@ preflight() {
     local command_name
     require_root "$EUID"
     require_capabilities "$(effective_capabilities)"
-    for command_name in ip iptables ip6tables tcpdump ping curl python3 iperf3 openssl sysctl ss timeout; do
+    for command_name in ip iptables ip6tables tcpdump ping curl python3 iperf3 openssl sysctl ss timeout ps awk; do
         if ! command -v "$command_name" >/dev/null 2>&1; then
             netns_error "required command is missing: $command_name"
             return 1

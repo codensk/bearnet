@@ -265,3 +265,149 @@ fn namespace_preflight_rejects_ipv6_disabled_hosts() {
 
     assert_redacted_failure(&output, &private_key, "IPv6 is disabled");
 }
+
+#[cfg(test)]
+mod cancellation_tests {
+    use bearnet_cli::{drive_tunnel, TunnelClient, TunnelDevice};
+    use bearnet_client_core::ClientError;
+    use std::{
+        future::{pending, Future},
+        io,
+        sync::Arc,
+        time::Duration,
+    };
+    use tokio::{
+        sync::{mpsc, Mutex},
+        time::{sleep, timeout},
+    };
+
+    struct FakeDevice {
+        read: Mutex<Option<Vec<u8>>>,
+        written: Mutex<Vec<Vec<u8>>>,
+        block_write: bool,
+    }
+
+    impl FakeDevice {
+        fn new(read: Option<Vec<u8>>, block_write: bool) -> Self {
+            Self {
+                read: Mutex::new(read),
+                written: Mutex::new(Vec::new()),
+                block_write,
+            }
+        }
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    impl TunnelDevice for FakeDevice {
+        fn read_packet<'a>(
+            &'a self,
+            buffer: &'a mut [u8],
+        ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
+            async move {
+                if let Some(packet) = self.read.lock().await.take() {
+                    buffer[..packet.len()].copy_from_slice(&packet);
+                    return Ok(packet.len());
+                }
+                pending().await
+            }
+        }
+
+        fn write_packet<'a>(
+            &'a self,
+            packet: &'a [u8],
+        ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
+            async move {
+                if self.block_write {
+                    pending().await
+                } else {
+                    self.written.lock().await.push(packet.to_vec());
+                    Ok(packet.len())
+                }
+            }
+        }
+    }
+
+    struct FakeClient {
+        incoming: mpsc::Receiver<Vec<u8>>,
+        attempts: Arc<Mutex<Vec<Vec<u8>>>>,
+        backpressure: bool,
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    impl TunnelClient for FakeClient {
+        fn send_ip<'a>(
+            &'a mut self,
+            packet: &'a [u8],
+        ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a {
+            async move {
+                self.attempts.lock().await.push(packet.to_vec());
+                if self.backpressure {
+                    Err(ClientError::Backpressure)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn recv_ip(&mut self) -> impl Future<Output = Result<Vec<u8>, ClientError>> + Send + '_ {
+            async move {
+                match self.incoming.recv().await {
+                    Some(packet) => Ok(packet),
+                    None => pending().await,
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn backpressure_retains_packet_and_allows_inbound_and_shutdown() {
+        let outbound = vec![0x45, 1, 2, 3];
+        let inbound = vec![0x60, 4, 5, 6];
+        let (incoming_tx, incoming) = mpsc::channel(2);
+        incoming_tx.send(inbound.clone()).await.unwrap();
+        let device = FakeDevice::new(Some(outbound.clone()), false);
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let mut client = FakeClient {
+            incoming,
+            attempts: Arc::clone(&attempts),
+            backpressure: true,
+        };
+
+        timeout(
+            Duration::from_secs(1),
+            drive_tunnel(&device, &mut client, async {
+                sleep(Duration::from_millis(100)).await;
+            }),
+        )
+        .await
+        .expect("backpressure prevented cancellable shutdown")
+        .unwrap();
+
+        assert_eq!(*device.written.lock().await, vec![inbound]);
+        let attempts = attempts.lock().await;
+        assert!(!attempts.is_empty());
+        assert!(attempts.iter().all(|packet| packet == &outbound));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn non_writable_tun_does_not_delay_shutdown() {
+        let (incoming_tx, incoming) = mpsc::channel(1);
+        incoming_tx.send(vec![0x60, 7, 8, 9]).await.unwrap();
+        let device = FakeDevice::new(None, true);
+        let mut client = FakeClient {
+            incoming,
+            attempts: Arc::new(Mutex::new(Vec::new())),
+            backpressure: false,
+        };
+
+        timeout(
+            Duration::from_secs(1),
+            drive_tunnel(&device, &mut client, async {
+                sleep(Duration::from_millis(50)).await;
+            }),
+        )
+        .await
+        .expect("non-writable TUN prevented shutdown")
+        .unwrap();
+    }
+}

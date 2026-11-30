@@ -8,17 +8,19 @@ The harness creates only three namespaces: a test client, the BearNet server, an
 
 The test performs the following checks:
 
-- IPv4 and IPv6 ping and TCP HTTP requests reach the Internet namespace through the tunnel.
-- An outer-interface packet capture contains BearNet UDP datagrams, no non-BearNet IPv4 packets during the tunnel phase, and no cleartext inner HTTP request or response.
-- A direct-routed IPv4 iperf3 baseline is recorded before tunnel startup. Its temporary `/32` route is deleted before any tunnel traffic.
+- IPv4 and IPv6 ping and TCP HTTP requests reach the Internet namespace through the tunnel. Each marked HTTP exchange must increase both directional BearNet datagram counts in a live outer capture.
+- Every tcpdump starts with a five-second readiness deadline and is checked for unexpected exit and missing/nonzero drop diagnostics. Binary pcap parsing validates outer IPv4/UDP/51820 framing and BearNet hello/data sizes; direct outer IPv6 and non-BearNet IPv4 are rejected.
+- Cleartext detection rejects HTTP request/response markers in captured payloads. A marked negative control must produce the dedicated detection status, and detector/read failures never count as a pass.
+- A short, rate-limited direct iperf3 run proves that the exact leak filter sees direct client packets before any zero-leak assertion. A separate direct-routed 10-second IPv4 baseline is then recorded, and its temporary `/32` route is removed before tunnel traffic.
 - The harness sources `tests/e2e/.runtime/env` and runs `iperf3 -c "$BEARNET_TEST_ENDPOINT" -t 10` in the client namespace, then repeats it with `--reverse`.
-- After the server is killed, both protected routes still select TUN, no default route exists, ping and HTTP fail, and the leak capture contains zero direct client-to-Internet packets.
+- A fresh, ready leak capture is established before killing the server. Both protected routes still select TUN, no default route exists, ping and HTTP fail, and the capture contains zero direct client-to-Internet packets. Failed `ip` or capture commands always fail the test.
+- Predictable private DER/config/profile URLs must return HTTP 404; the document root contains only `index.html`.
 
 The baseline and tunnel numbers describe only this disposable namespace topology. They are not a production throughput result and do not verify the later 100-profile, 1 Gbit/s, 15-minute target.
 
 ## Native Linux
 
-Use a disposable Linux machine or VM, not a host whose routes or firewall matter. Root must have `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_SYS_ADMIN`; `/dev/net/tun` must exist and IPv6 must be enabled. The script also requires `ip`, `iptables`, `ip6tables`, `sysctl`, `tcpdump`, `ping`, `curl`, `python3`, `iperf3`, `openssl`, `ss`, and `timeout`.
+Use a disposable Linux machine or VM, not a host whose routes or firewall matter. Root must have `CAP_NET_ADMIN`, `CAP_NET_RAW`, and `CAP_SYS_ADMIN`; `/dev/net/tun` must exist and IPv6 must be enabled. The script also requires `ip`, `iptables`, `ip6tables`, `sysctl`, `tcpdump`, `ping`, `curl`, `python3`, `iperf3`, `openssl`, `ss`, `timeout`, `ps`, and `awk`.
 
 On Debian/Ubuntu, the package prerequisites are:
 
@@ -31,6 +33,8 @@ apt-get install -y --no-install-recommends \
 Build and run from the repository root:
 
 ```bash
+cargo test -p bearnet-cli
+bash tests/e2e/lib/capture_tests.sh
 cargo build --workspace
 sudo tests/e2e/udp-vpn.sh
 ```
@@ -70,7 +74,9 @@ Docker Desktop can mount `/proc/sys` read-only. Remount it read-write only insid
 ```bash
 docker exec "$container" mount -o remount,rw /proc/sys
 docker exec "$container" sh -c 'cd /src && \
-  shellcheck tests/e2e/udp-vpn.sh tests/e2e/lib/netns.sh && \
+  shellcheck tests/e2e/udp-vpn.sh tests/e2e/lib/netns.sh \
+    tests/e2e/lib/capture.sh tests/e2e/lib/capture_tests.sh && \
+  cargo test -p bearnet-cli && bash tests/e2e/lib/capture_tests.sh && \
   cargo build --workspace && tests/e2e/udp-vpn.sh'
 ```
 
@@ -78,4 +84,8 @@ docker exec "$container" sh -c 'cd /src && \
 
 The script writes `BEARNET_TEST_ENDPOINT=10.200.0.2` to the git-ignored `tests/e2e/.runtime/env`. The file is non-secret and user-readable so the subsequent harness command can source it. The exact command is executed by `ip netns exec` in the client namespace; running iperf3 directly on the host after namespace cleanup is not supported.
 
-Other `.runtime` files contain iperf3 output, packet captures, and process logs. Generated X25519 identities and the client/server configuration live only in a mode-0700 `.runtime/work-<pid>` directory. An `EXIT`/`INT`/`TERM` trap stops tracked processes, deletes all three namespaces and any partially created veth, and removes that private work directory. The script never changes the macOS host default route or any host default route; its only direct client route is the temporary, test-specific baseline `/32` described above.
+Other `.runtime` files contain iperf3 output, packet captures, and process logs. Generated X25519 identities and the client/server configuration live only in a mode-0700 `.runtime/work-<pid>` directory. Python serves a separate `.runtime/http-<pid>` directory containing only `index.html`; both directories are removed on exit.
+
+Process stopping uses a two-second TERM deadline, escalates to KILL, and still continues namespace and secret cleanup on failure. The CLI keeps its retained outbound packet, inbound reception, TUN writes, and Ctrl-C selectable during backpressure and blocked TUN writes. `tests/e2e/lib/capture_tests.sh` provides focused negative controls for capture/readiness failures, route inspection, cleartext detection, frame shapes, and TERM→KILL behavior; Rust integration tests use fake devices to exercise cancellation and inbound draining.
+
+The script never changes the macOS host default route or any host default route; its only direct client route is the temporary, test-specific baseline `/32` described above.

@@ -5,6 +5,8 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 # shellcheck source=tests/e2e/lib/netns.sh
 source "$SCRIPT_DIR/lib/netns.sh"
+# shellcheck source=tests/e2e/lib/capture.sh
+source "$SCRIPT_DIR/lib/capture.sh"
 
 CLIENT_NS=bn7-client-$$
 SERVER_NS=bn7-server-$$
@@ -33,6 +35,8 @@ CLI_BIN=${BEARNET_CLI_BIN:-$ROOT_DIR/target/debug/bearnet-cli}
 SERVER_BIN=${BEARNET_SERVER_BIN:-$ROOT_DIR/target/debug/bearnet-server}
 RUNTIME_DIR=$SCRIPT_DIR/.runtime
 WORK_DIR=$RUNTIME_DIR/work-$$
+HTTP_ROOT=$RUNTIME_DIR/http-$$
+LEAK_FILTER=$(direct_leak_filter)
 PIDS=()
 ROOT_LINKS=()
 
@@ -51,12 +55,7 @@ cleanup() {
     local pid namespace link
     trap - EXIT INT TERM
     for pid in "${PIDS[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-        fi
-    done
-    for pid in "${PIDS[@]}"; do
-        wait "$pid" 2>/dev/null || true
+        stop_process "$pid" TERM || true
     done
     for namespace in "$CLIENT_NS" "$SERVER_NS" "$INTERNET_NS"; do
         ip netns del "$namespace" 2>/dev/null || true
@@ -66,6 +65,9 @@ cleanup() {
     done
     if [[ -n $WORK_DIR && $WORK_DIR == "$RUNTIME_DIR"/work-* ]]; then
         rm -rf -- "$WORK_DIR"
+    fi
+    if [[ -n $HTTP_ROOT && $HTTP_ROOT == "$RUNTIME_DIR"/http-* ]]; then
+        rm -rf -- "$HTTP_ROOT"
     fi
     exit "$status"
 }
@@ -114,15 +116,6 @@ wait_for_iperf() {
     return 1
 }
 
-stop_process() {
-    local pid=$1
-    local signal=${2:-TERM}
-    if kill -0 "$pid" 2>/dev/null; then
-        kill "-$signal" "$pid" 2>/dev/null || true
-    fi
-    wait "$pid" 2>/dev/null || true
-}
-
 raw_key() {
     local der_file=$1
     tail -c 32 "$der_file" | od -An -tx1 -v | tr -d ' \n'
@@ -140,20 +133,12 @@ assert_tunnel_route() {
     local family=$1
     local destination=$2
     local route
-    route=$(in_ns "$CLIENT_NS" ip "$family" route get "$destination")
+    if ! route=$(in_ns "$CLIENT_NS" ip "$family" route get "$destination" 2>&1); then
+        netns_error "cannot inspect route to $destination: $route"
+        return 1
+    fi
     if [[ $route != *"dev $CLIENT_TUN"* ]]; then
         netns_error "route to $destination does not use $CLIENT_TUN: $route"
-        return 1
-    fi
-}
-
-assert_no_default_route() {
-    if in_ns "$CLIENT_NS" ip route show default | grep -q .; then
-        netns_error "client namespace unexpectedly has an IPv4 default route"
-        return 1
-    fi
-    if in_ns "$CLIENT_NS" ip -6 route show default | grep -q .; then
-        netns_error "client namespace unexpectedly has an IPv6 default route"
         return 1
     fi
 }
@@ -167,6 +152,58 @@ assert_http() {
         netns_error "unexpected HTTP response through tunnel"
         return 1
     fi
+}
+
+assert_no_direct_test_route() {
+    local route
+    if ! route=$(in_ns "$CLIENT_NS" ip route show exact "$INTERNET_IPV4/32" 2>&1); then
+        netns_error "cannot verify direct baseline route removal: $route"
+        return 1
+    fi
+    if [[ -n $route ]]; then
+        netns_error "direct test route remained after baseline cleanup"
+        return 1
+    fi
+}
+
+assert_http_exchange() {
+    local url=$1
+    local before after before_client before_server after_client after_server
+    if ! before=$(bearnet_capture_counts "$RUNTIME_DIR/outer.pcap" \
+        "$CLIENT_OUTER_IPV4" "$SERVER_OUTER_IPV4" --live); then
+        return 1
+    fi
+    assert_http "$url" || return 1
+    read -r before_client before_server <<<"$before"
+    for _ in {1..20}; do
+        if ! after=$(bearnet_capture_counts "$RUNTIME_DIR/outer.pcap" \
+            "$CLIENT_OUTER_IPV4" "$SERVER_OUTER_IPV4" --live); then
+            return 1
+        fi
+        read -r after_client after_server <<<"$after"
+        if ((after_client > before_client && after_server > before_server)); then
+            return 0
+        fi
+        sleep 0.05
+    done
+    netns_error "HTTP exchange did not grow both BearNet datagram directions: $url ($before -> $after)"
+    return 1
+}
+
+assert_private_material_not_served() {
+    local name code
+    for name in server-private.der client-private.der server.toml client.bearnet; do
+        if ! code=$(in_ns "$CLIENT_NS" curl --noproxy '*' --silent --output /dev/null \
+            --write-out '%{http_code}' --max-time 5 \
+            "http://$INTERNET_IPV4:$HTTP_PORT/$name"); then
+            netns_error "private-material HTTP negative control failed to execute"
+            return 1
+        fi
+        if [[ $code != 404 ]]; then
+            netns_error "private material is downloadable at /$name"
+            return 1
+        fi
+    done
 }
 
 run_iperf() {
@@ -189,9 +226,9 @@ if [[ $IPERF_DURATION == *[!0-9]* || $IPERF_DURATION -lt 1 ]]; then
     exit 1
 fi
 umask 077
-mkdir -p "$WORK_DIR"
-chmod 0755 "$RUNTIME_DIR"
-printf 'bearnet-tunnel-ok\n' >"$WORK_DIR/index.html"
+mkdir -p "$WORK_DIR" "$HTTP_ROOT"
+chmod 0755 "$RUNTIME_DIR" "$HTTP_ROOT"
+printf 'bearnet-tunnel-ok\n' >"$HTTP_ROOT/index.html"
 
 log "creating isolated client, server, and Internet namespaces"
 ip netns add "$CLIENT_NS"
@@ -234,7 +271,7 @@ in_ns "$INTERNET_NS" ip -6 addr add "$INTERNET_IPV6/64" dev "$INTERNET_INNER" no
 in_ns "$INTERNET_NS" ip link set dev "$INTERNET_INNER" up
 
 ip netns exec "$INTERNET_NS" python3 -m http.server "$HTTP_PORT" --bind :: \
-    --directory "$WORK_DIR" >"$RUNTIME_DIR/http.log" 2>&1 &
+    --directory "$HTTP_ROOT" >"$RUNTIME_DIR/http.log" 2>&1 &
 PIDS+=("$!")
 ip netns exec "$INTERNET_NS" iperf3 -s --bind "$INTERNET_IPV4" >"$RUNTIME_DIR/iperf3-server.log" 2>&1 &
 PIDS+=("$!")
@@ -246,15 +283,23 @@ chmod 0644 "$RUNTIME_DIR/env"
 # shellcheck disable=SC1091
 source "$RUNTIME_DIR/env"
 
-log "recording direct-routed IPv4 iperf3 baseline"
+log "proving the exact leak filter with a direct-routed positive control"
 in_ns "$CLIENT_NS" ip route add "$INTERNET_IPV4/32" via "$SERVER_OUTER_IPV4"
+start_capture "$CLIENT_NS" "$CLIENT_OUTER" "$RUNTIME_DIR/direct-control.pcap" \
+    "$RUNTIME_DIR/tcpdump-direct-control.log" "$LEAK_FILTER"
+DIRECT_CONTROL_PID=$CAPTURE_PID
+PIDS+=("$DIRECT_CONTROL_PID")
+timeout --signal=TERM --kill-after=5 35 ip netns exec "$CLIENT_NS" \
+    iperf3 -c "$BEARNET_TEST_ENDPOINT" -t 1 -b 1M \
+    >"$RUNTIME_DIR/iperf3-direct-control.log" 2>&1
+stop_capture "$DIRECT_CONTROL_PID" "$RUNTIME_DIR/tcpdump-direct-control.log"
+assert_capture_has_packet "$RUNTIME_DIR/direct-control.pcap" "$LEAK_FILTER"
+
+log "recording direct-routed IPv4 iperf3 baseline"
 run_iperf "$RUNTIME_DIR/iperf3-baseline.log"
 in_ns "$CLIENT_NS" ip route del "$INTERNET_IPV4/32"
-assert_no_default_route
-if in_ns "$CLIENT_NS" ip route get "$INTERNET_IPV4" >/dev/null 2>&1; then
-    netns_error "direct test route remained after baseline cleanup"
-    exit 1
-fi
+assert_no_default_route "$CLIENT_NS"
+assert_no_direct_test_route
 
 generate_identity server
 generate_identity client
@@ -295,9 +340,9 @@ ensure_tun_name_available "$SERVER_TUN" "$SERVER_NS"
 ensure_tun_name_available "$CLIENT_TUN" "$CLIENT_NS"
 
 log "starting BearNet with only $INTERNET_IPV4 and $INTERNET_IPV6 routed through TUN"
-ip netns exec "$CLIENT_NS" tcpdump -i "$CLIENT_OUTER" -nn -s0 -w "$RUNTIME_DIR/outer.pcap" \
-    'ip' >"$RUNTIME_DIR/tcpdump-outer.log" 2>&1 &
-OUTER_CAPTURE_PID=$!
+start_capture "$CLIENT_NS" "$CLIENT_OUTER" "$RUNTIME_DIR/outer.pcap" \
+    "$RUNTIME_DIR/tcpdump-outer.log" 'ip or ip6'
+OUTER_CAPTURE_PID=$CAPTURE_PID
 PIDS+=("$OUTER_CAPTURE_PID")
 ip netns exec "$SERVER_NS" "$SERVER_BIN" run --config "$SERVER_CONFIG" \
     >"$RUNTIME_DIR/server.log" 2>&1 &
@@ -322,47 +367,66 @@ in_ns "$CLIENT_NS" ip route add "$INTERNET_IPV4/32" dev "$CLIENT_TUN"
 in_ns "$CLIENT_NS" ip -6 route add "$INTERNET_IPV6/128" dev "$CLIENT_TUN"
 assert_tunnel_route -4 "$INTERNET_IPV4"
 assert_tunnel_route -6 "$INTERNET_IPV6"
-assert_no_default_route
+assert_no_default_route "$CLIENT_NS"
 
-log "verifying IPv4 and IPv6 ping and TCP HTTP through the tunnel"
+log "verifying IPv4 and IPv6 ping and marked TCP HTTP through the tunnel"
 timeout 10 ip netns exec "$CLIENT_NS" ping -4 -c 2 -W 2 "$INTERNET_IPV4"
 timeout 10 ip netns exec "$CLIENT_NS" ping -6 -c 2 -W 2 "$INTERNET_IPV6"
-assert_http "http://$INTERNET_IPV4:$HTTP_PORT/"
-assert_http "http://[$INTERNET_IPV6]:$HTTP_PORT/"
-stop_process "$OUTER_CAPTURE_PID" INT
-tcpdump -nn -XX -r "$RUNTIME_DIR/outer.pcap" 'ip' >"$RUNTIME_DIR/outer.txt" 2>/dev/null
-if grep -E -q 'GET /|bearnet-tunnel-ok|HTTP/1\.[01]' "$RUNTIME_DIR/outer.txt"; then
-    netns_error "cleartext inner HTTP data appeared on the outer interface"
+assert_http_exchange "http://$INTERNET_IPV4:$HTTP_PORT/"
+assert_http_exchange "http://[$INTERNET_IPV6]:$HTTP_PORT/"
+assert_private_material_not_served
+stop_capture "$OUTER_CAPTURE_PID" "$RUNTIME_DIR/tcpdump-outer.log"
+printf 'GET / HTTP/1.1\n' >"$RUNTIME_DIR/cleartext-negative-control.txt"
+if assert_no_cleartext "$RUNTIME_DIR/cleartext-negative-control.txt" \
+    2>"$RUNTIME_DIR/cleartext-negative-control.log"; then
+    netns_error "cleartext negative control was not detected"
     exit 1
+else
+    CONTROL_STATUS=$?
+    if [[ $CONTROL_STATUS -ne 2 ]]; then
+        netns_error "cleartext negative control failed with status $CONTROL_STATUS"
+        exit 1
+    fi
 fi
-OUTER_NON_UDP=$(tcpdump -nn -r "$RUNTIME_DIR/outer.pcap" \
-    'ip and not (udp and port 51820)' 2>/dev/null | wc -l)
+rm -f "$RUNTIME_DIR/cleartext-negative-control.txt"
+log "cleartext negative control rejected marked input"
+tcpdump -nn -XX -r "$RUNTIME_DIR/outer.pcap" 'ip or ip6' >"$RUNTIME_DIR/outer.txt" 2>/dev/null
+assert_no_cleartext "$RUNTIME_DIR/outer.txt"
+OUTER_NON_UDP=$(count_capture_packets "$RUNTIME_DIR/outer.pcap" \
+    'ip and not (udp and port 51820)')
 if [[ $OUTER_NON_UDP -ne 0 ]]; then
     netns_error "non-BearNet IPv4 packets appeared on the tunnel-phase outer interface"
     exit 1
 fi
-OUTER_UDP=$(tcpdump -nn -r "$RUNTIME_DIR/outer.pcap" \
-    'ip and udp and port 51820' 2>/dev/null | wc -l)
+OUTER_DIRECT_IPV6=$(count_capture_packets "$RUNTIME_DIR/outer.pcap" \
+    "ip6 and (src host $INTERNET_IPV6 or dst host $INTERNET_IPV6)")
+if [[ $OUTER_DIRECT_IPV6 -ne 0 ]]; then
+    netns_error "direct outer IPv6 test traffic bypassed the tunnel"
+    exit 1
+fi
+OUTER_UDP=$(count_capture_packets "$RUNTIME_DIR/outer.pcap" \
+    'ip and udp and port 51820')
 if [[ $OUTER_UDP -lt 4 ]]; then
     netns_error "outer capture does not contain enough BearNet datagrams"
     exit 1
 fi
-log "outer capture contains $OUTER_UDP encrypted UDP datagrams and no inner HTTP cleartext"
+FINAL_COUNTS=$(bearnet_capture_counts "$RUNTIME_DIR/outer.pcap" \
+    "$CLIENT_OUTER_IPV4" "$SERVER_OUTER_IPV4")
+log "outer capture validated $OUTER_UDP encrypted UDP datagrams in both directions ($FINAL_COUNTS)"
 
 log "running required iperf3 command through the live harness"
 run_iperf "$RUNTIME_DIR/iperf3-tunnel.log"
 run_iperf "$RUNTIME_DIR/iperf3-tunnel-reverse.log" --reverse
 
 log "killing the server and checking that test traffic cannot bypass the tunnel"
-ip netns exec "$CLIENT_NS" tcpdump -i "$CLIENT_OUTER" -nn -s0 -w "$RUNTIME_DIR/leak.pcap" \
-    "(ip and src host $CLIENT_OUTER_IPV4 and dst host $INTERNET_IPV4) or (ip6 and src host fd00:100::1 and dst host $INTERNET_IPV6)" \
-    >"$RUNTIME_DIR/tcpdump-leak.log" 2>&1 &
-LEAK_CAPTURE_PID=$!
+start_capture "$CLIENT_NS" "$CLIENT_OUTER" "$RUNTIME_DIR/leak.pcap" \
+    "$RUNTIME_DIR/tcpdump-leak.log" "$LEAK_FILTER"
+LEAK_CAPTURE_PID=$CAPTURE_PID
 PIDS+=("$LEAK_CAPTURE_PID")
 stop_process "$SERVER_PID"
 assert_tunnel_route -4 "$INTERNET_IPV4"
 assert_tunnel_route -6 "$INTERNET_IPV6"
-assert_no_default_route
+assert_no_default_route "$CLIENT_NS"
 if timeout 5 ip netns exec "$CLIENT_NS" ping -4 -c 1 -W 1 "$INTERNET_IPV4" >/dev/null 2>&1; then
     netns_error "IPv4 test traffic succeeded after the server died"
     exit 1
@@ -376,8 +440,8 @@ if in_ns "$CLIENT_NS" curl --noproxy '*' --fail --silent --max-time 2 \
     netns_error "HTTP test traffic succeeded after the server died"
     exit 1
 fi
-stop_process "$LEAK_CAPTURE_PID" INT
-LEAK_PACKETS=$(tcpdump -nn -r "$RUNTIME_DIR/leak.pcap" 2>/dev/null | wc -l)
+stop_capture "$LEAK_CAPTURE_PID" "$RUNTIME_DIR/tcpdump-leak.log"
+LEAK_PACKETS=$(count_capture_packets "$RUNTIME_DIR/leak.pcap" "$LEAK_FILTER")
 if [[ $LEAK_PACKETS -ne 0 ]]; then
     netns_error "direct client-to-Internet packets appeared after server failure"
     exit 1

@@ -1,3 +1,4 @@
+use bearnet_cli::{drive_tunnel, DriveError};
 use bearnet_client_core::{ClientConfig, ClientError, ClientProfile, TransportMode, UdpClient};
 use bearnet_protocol::{IdentityKeyPair, PublicKey, SessionLimits};
 use serde::Deserialize;
@@ -8,7 +9,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
 };
 use uuid::Uuid;
 
@@ -16,7 +16,6 @@ const PROFILE_VERSION: u32 = 1;
 const MAX_PROFILE_SIZE: u64 = 1024 * 1024;
 const MIN_MTU: u32 = 1280;
 const MAX_MTU: u32 = 65_517;
-const MAX_IP_PACKET_LEN: usize = 65_535;
 const USAGE: &str = "usage: bearnet-cli connect --profile <path> --tun <name>";
 
 #[derive(Deserialize)]
@@ -86,6 +85,15 @@ impl From<io::Error> for CliError {
 impl From<ClientError> for CliError {
     fn from(error: ClientError) -> Self {
         Self::Client(error)
+    }
+}
+
+impl From<DriveError> for CliError {
+    fn from(error: DriveError) -> Self {
+        match error {
+            DriveError::Io(error) => Self::Tun(error),
+            DriveError::Client(error) => Self::Client(error),
+        }
     }
 }
 
@@ -297,39 +305,31 @@ impl TunDevice {
     }
 }
 
+impl bearnet_cli::TunnelDevice for TunDevice {
+    fn read_packet<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> impl std::future::Future<Output = io::Result<usize>> + Send + 'a {
+        TunDevice::read_packet(self, buffer)
+    }
+
+    fn write_packet<'a>(
+        &'a self,
+        packet: &'a [u8],
+    ) -> impl std::future::Future<Output = io::Result<usize>> + Send + 'a {
+        TunDevice::write_packet(self, packet)
+    }
+}
+
 async fn connect(options: ConnectOptions) -> Result<(), CliError> {
     let (config, mtu) = load_profile(&options.profile)?;
     let device = TunDevice::open(&options.tun, mtu)?;
     let mut client = UdpClient::connect(config).await?;
-    let shutdown = tokio::signal::ctrl_c();
-    tokio::pin!(shutdown);
-    let mut buffer = vec![0; MAX_IP_PACKET_LEN];
-    let result = loop {
-        tokio::select! {
-            _ = &mut shutdown => break Ok(()),
-            received = device.read_packet(&mut buffer) => {
-                let length = received?;
-                loop {
-                    match client.send_ip(&buffer[..length]).await {
-                        Ok(()) => break,
-                        Err(ClientError::Backpressure) => {
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-            incoming = client.recv_ip() => {
-                let packet = incoming?;
-                if device.write_packet(&packet).await? != packet.len() {
-                    return Err(CliError::Tun(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "short TUN write",
-                    )));
-                }
-            }
-        }
-    };
+    let result = drive_tunnel(&device, &mut client, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .map_err(CliError::from);
     client.close().await;
     result
 }
