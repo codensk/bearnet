@@ -17,6 +17,7 @@ name = "bearnet-protocol"
 version = "0.1.0"
 dependencies = [
  "blake2",
+ "chacha20poly1305",
  "hex",
  "rand",
  "serde_json",

@@ -152,6 +152,40 @@ Replay validation has two phases:
 1. Before authentication, `check` may return `Duplicate`, `TooOld`, or `CounterExhausted` as a rejection hint. It never mutates the bitmap or highest counter, so unauthenticated duplicate, old, or far-future probes cannot poison the window. `Ok` is not proof of authenticity and does not reserve the counter.
 2. Only after successful AEAD authentication, `check_and_mark` repeats the validation and marks the counter. It advances the window only for a valid new maximum. Any error leaves the window unchanged. A packet is accepted only after this post-authentication call succeeds.
 
+## Secure session state
+
+The session layer consumes the raw directional keys from a completed Noise handshake and uses maintained ChaCha20-Poly1305 AEAD directly. It defines no additional KDF or cryptographic scheme. For each data frame, the 12-byte nonce follows the Noise ChaChaPoly convention: four zero bytes followed by the unsigned 64-bit frame counter in little-endian order. The complete 16-byte data-frame header is the AEAD additional authenticated data. A successful seal increments that direction's counter; `u64::MAX` is never sealed or accepted.
+
+`ClientReady` output starts an active session. `ServerPendingTransportProof` output starts with only a pending key state: it cannot seal IP packets or emit keepalives, and only the first fully valid data frame authenticated by that pending receive key activates it. Authentication failure, replay rejection, an unknown session ID, and invalid authenticated padding do not activate it. Replay-window `check` is only a pre-AEAD rejection hint; `check_and_mark` runs after successful AEAD authentication and before padding/IP acceptance, exactly as required by the two-phase replay rules above.
+
+### Rekey and old-key grace
+
+The default rekey thresholds are **900 seconds** from activation of the current key state, **1 GiB (1,073,741,824 bytes)** of inner IP packets passed to `seal_ip`, or exhaustion of the send-counter space. A rotation consumes a fresh authenticated `HandshakeOutput` for the same profile. Its session ID may differ; the frame session ID selects the active, pending, or retained old receive generation. Every generation starts with independent counters and replay state.
+
+A `ClientReady` rotation immediately promotes the new generation. A `ServerPendingTransportProof` rotation is staged without displacing the active generation or an already pending generation, and is promoted only by valid data under that pending key. Thus a replayed old ClientHello cannot replace active session state. Promotion resets the time/byte rekey accounting. At most one pending generation is retained.
+
+Promotion retains only the immediately previous receive generation for a default grace of **5 seconds**, measured from promotion. Its send key is erased immediately and its replay window remains independent. Old receive traffic expires at the exact grace boundary and is rejected thereafter; `open_data` erases the retained key when it observes that expiry, and `close` always erases it. At most one old receive generation is retained. `Rekey` reports acceptance of a rotation; for a pending server generation it does not assert transport activation.
+
+### Keepalive, idle close, and key erasure
+
+With no outbound packet for **25 seconds**, `next_keepalive` seals an empty inner IP packet and returns it as `Keepalive`. This is an ordinary authenticated data frame with no retransmission semantics. If no authenticated inbound data has arrived for **120 seconds**, the session instead returns `Closed` and erases its keys; outbound traffic and keepalives do not reset this inbound idle timeout. An empty inbound packet is valid authenticated data and updates liveness.
+
+Closing a session erases active, pending, and old receive keys through `Zeroizing`. Consuming a `HandshakeOutput` also moves copies into zeroizing storage and overwrites the output's original key arrays. These are Rust/library memory-erasure semantics, not a claim of physical erasure beyond what those libraries provide.
+
+### Protected padding
+
+Every AEAD plaintext has this order: a **2-byte big-endian padding length**, the unchanged inner IP packet, then exactly that many padding bytes. `Disabled` is the default and writes a zero length. `Randomized { max_padding }` chooses a length uniformly from zero through the configured maximum and fills those bytes from the operating-system-backed RNG. The configured maximum is at most **1,024 bytes**; the actual length is additionally capped to fit the frame limit. Both peers must use compatible padding policies.
+
+The encrypted overhead is exactly **2 + padding_length + 16 bytes**. Disabled traffic therefore has 18 bytes of overhead, and randomized traffic never exceeds `18 + max_padding`. The largest disabled inner packet is 65,517 bytes. Modifying padding or its length without a valid AEAD tag fails authentication. After authentication, a declared length that exceeds policy, is truncated, or otherwise does not exactly account for the plaintext suffix is `InvalidPadding` and yields no IP packet. BearNet never retransmits the inner IP packet.
+
+### Congestion control and pacing
+
+The deterministic controller uses a byte token bucket and monotonic caller-supplied timestamps. Defaults are an initial rate of **4 MiB/s**, a minimum of **64 KiB/s**, a maximum of **128 MiB/s**, and a maximum burst of **128 KiB**, large enough for any legal data frame. Tokens refill at the current rate with sub-byte credit preserved and never exceed the configured burst; `on_sent` consumes bytes, and `next_send_time` calculates the deadline without sleeping. Custom configurations must size the burst for their largest datagram.
+
+An explicit `on_loss` halves the rate, subject to the minimum. A valid path sample with loss greater than **0.05** counts toward sustained loss; two or more consecutive lossy samples halve the rate on each sample from the second onward. Samples with loss at most 0.05 reset that sequence.
+
+The first valid RTT establishes the delay baseline. An RTT greater than **1.5 times** the baseline counts toward sustained delay; two or more consecutive such samples multiply the rate by **0.8** on each sample from the second onward. A non-delayed, non-lossy sample resets the delay sequence, lowers the baseline when a smaller RTT is observed, and adds **one tenth of the initial rate** (at least 1 byte/s), capped at the maximum. The first baseline-establishing good sample does not increase an untouched initial rate, but it can apply this recovery if loss already reduced the rate. Zero RTT, non-finite loss, and loss outside `[0, 1]` are ignored. No inner packet is retransmitted on loss.
+
 ## Compatibility vectors
 
 The normative wire examples are `crates/protocol/tests/vectors/client-hello.json` and `crates/protocol/tests/vectors/server-hello.json`. Each hello vector specifies decoded fields independently and the exact complete wire encoding in hexadecimal. `crates/protocol/tests/vectors/cookie.json` fixes a test-only secret, source, session ID, nonce, issue/expiry times, complete MAC input, and expected 32-byte cookie. These values are public compatibility fixtures, never production credentials. The handshake size vectors above are normative for the fixed IK payloads. Implementations must reproduce those bytes and sizes exactly and reject mutations covered by the codec, handshake, and cookie tests.

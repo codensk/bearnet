@@ -4,8 +4,11 @@ mod error;
 mod frame;
 mod ids;
 mod noise;
+mod pacing;
+mod padding;
 mod rate_limit;
 mod replay;
+mod session;
 
 pub use codec::{ClientHello, ServerHello};
 pub use cookie::{Cookie, CookieIssuer};
@@ -17,8 +20,11 @@ pub use noise::{
     IdentityKeyPair, ProfileRegistry, PublicKey, ServerHandshake, DEFAULT_HANDSHAKE_STATE_CAPACITY,
     NOISE_PROTOCOL_NAME,
 };
+pub use pacing::{CongestionConfig, CongestionController, CongestionError, PathSample};
+pub use padding::PaddingPolicy;
 pub use rate_limit::HandshakeRateLimiter;
 pub use replay::{ReplayError, ReplayWindow};
+pub use session::{Session, SessionError, SessionEvent, SessionLimits};
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const CIPHER_SUITE: u8 = 1;
