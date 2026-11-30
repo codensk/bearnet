@@ -417,3 +417,31 @@ fn deterministic_random_invalid_packets_are_silent() {
     }
     assert_eq!(server.state_len(), 0);
 }
+
+#[test]
+fn imported_static_identities_complete_a_noise_handshake() {
+    let server_identity = IdentityKeyPair::from_private(vec![0x11; 32]).unwrap();
+    let client_identity = IdentityKeyPair::from_private(vec![0x22; 32]).unwrap();
+    let client_public = client_identity.public_key();
+    let decoded_public = PublicKey::from_bytes(*client_public.as_bytes());
+    assert_eq!(decoded_public, client_public);
+    let profile_id = ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff));
+    let registry = Registry {
+        server: server_identity,
+        profiles: HashMap::from([(decoded_public, profile_id)]),
+    };
+    let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
+    let (client_handshake, request) =
+        ClientHandshake::start(registry.server.public_key(), client_identity).unwrap();
+
+    let (response, server_output) = complete(
+        server
+            .accept_from(test_source(), &request, &registry, None)
+            .unwrap(),
+    );
+    let client_output = client_handshake.finish(&response).unwrap();
+
+    assert_eq!(client_output.profile_id, profile_id);
+    assert!(client_output.send_key == server_output.receive_key);
+    assert!(client_output.receive_key == server_output.send_key);
+}

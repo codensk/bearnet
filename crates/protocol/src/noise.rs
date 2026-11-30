@@ -3,7 +3,11 @@ use crate::{
     CIPHER_SUITE, CLIENT_NONCE_LEN, MAX_NOISE_MESSAGE_LEN, PROTOCOL_VERSION,
 };
 use rand::{rngs::OsRng, TryRngCore};
-use snow::{params::NoiseParams, Builder, HandshakeState};
+use snow::{
+    params::{DHChoice, NoiseParams},
+    resolvers::{CryptoResolver, DefaultResolver},
+    Builder, HandshakeState,
+};
 use std::{
     collections::{HashSet, VecDeque},
     fmt,
@@ -50,6 +54,22 @@ impl IdentityKeyPair {
         })
     }
 
+    pub fn from_private(private: impl Into<Vec<u8>>) -> Result<Self> {
+        let private = private.into();
+        if private.len() != 32 {
+            return Err(Error::Handshake);
+        }
+        let mut dh = DefaultResolver
+            .resolve_dh(&DHChoice::Curve25519)
+            .ok_or(Error::Handshake)?;
+        dh.set(&private);
+        let public = PublicKey::from_slice(dh.pubkey())?;
+        Ok(Self {
+            private: Zeroizing::new(private),
+            public,
+        })
+    }
+
     pub fn public_key(&self) -> PublicKey {
         self.public
     }
@@ -59,6 +79,10 @@ impl IdentityKeyPair {
 pub struct PublicKey([u8; 32]);
 
 impl PublicKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
