@@ -176,13 +176,13 @@ git commit -m "feat: add authenticated BearNet handshake"
 
 **Interfaces:**
 - Consumes: `HandshakeOutput`, `DataFrame`, `ReplayWindow` from Tasks 2–3.
-- Produces: `Session::{seal_ip,open_data,rekey_due,rotate,next_keepalive}` and `SessionEvent::{IpPacket,Rekey,Keepalive,Closed}`.
+- Produces: `Session::{seal_ip,open_data,rekey_due,rotate,next_keepalive}` and `SessionEvent::{IpPacket,Rekey,Keepalive,Closed}`. Public `seal_ip` rejects empty application IP; authenticated empty control payloads return inbound `SessionEvent::Keepalive`, never `IpPacket`.
 - Produces: `PaddingPolicy::{Disabled,Randomized{max_padding:u16}}`; encrypted padding is added and removed inside `seal_ip`/`open_data`, defaults to `Disabled`, and never changes the inner IP packet.
 - Produces: `CongestionController::{on_sent,on_ack_sample,on_loss,next_send_time}`, `PathSample { rtt: Duration, loss: f64, now: Instant }`.
 
 - [ ] **Step 1: Write failing session-transition tests**
 
-Cover seal/open in both directions, wrong session ID, wrong key, duplicate counter, counter exhaustion, time/byte rekey thresholds, bounded old-key grace, keepalive idle timeout, and zeroization on close. A server handshake in `ServerPendingTransportProof` must remain inactive through invalid/replayed data and become active only after the first valid AEAD data frame; an old replayed ClientHello must not displace that active session. Padding tests cover disabled/default behavior, randomized round-trip, exact overhead cap, truncated padding and authentication failure when padding is modified. Pacing tests use a deterministic virtual clock and assert rate reduction on sustained loss/RTT growth and bounded recovery without exceeding configured burst.
+Cover seal/open in both directions, wrong session ID, wrong key, duplicate counter, counter exhaustion, time/byte rekey thresholds, bounded old-key grace, keepalive idle timeout, and zeroization on close. A server handshake in `ServerPendingTransportProof` must remain inactive through invalid/replayed data and become active only after the first valid AEAD data frame; an old replayed ClientHello must not displace that active session. Padding tests cover disabled/default behavior, randomized round-trip, exact overhead cap, truncated padding and authentication failure when padding is modified. Keepalive tests assert empty application IP is rejected and inbound authenticated keepalive returns `SessionEvent::Keepalive`, never `IpPacket`. Pacing tests use a deterministic virtual clock and assert rate reduction on sustained loss/RTT growth and bounded recovery without exceeding configured burst. A drained-bucket backward-timestamp regression proves older ACK/loss/send inputs cannot move the refill baseline backward or mint credit.
 
 - [ ] **Step 2: Run tests to verify failure**
 
@@ -191,7 +191,7 @@ Expected: FAIL because session and pacing types are missing.
 
 - [ ] **Step 3: Implement the session and document exact thresholds**
 
-Use separate directional keys and counters. Do not insert a pending server handshake into the active session table; only the first successfully authenticated data frame may promote `ServerPendingTransportProof` to active. In `open_data`, use non-mutating `ReplayWindow::check` only as a pre-AEAD rejection hint and call `check_and_mark` only after successful authentication. Encode optional padding inside the AEAD-protected payload with an explicit bounded length, authenticate it and strip it before returning the inner IP packet. Choose and record exact rekey, old-key grace, idle timeout, padding limits and initial congestion parameters in `bearnet-v1.md`; expose them in a `SessionLimits` test configuration rather than scattered constants. Do not retransmit inner IP packets.
+Use separate directional keys and counters. Do not insert a pending server handshake into the active session table; only the first successfully authenticated data frame may promote `ServerPendingTransportProof` to active. In `open_data`, use non-mutating `ReplayWindow::check` only as a pre-AEAD rejection hint and call `check_and_mark` only after successful authentication. Encode optional padding inside the AEAD-protected payload with an explicit bounded length, authenticate it and strip it before returning the inner IP packet. Choose and record exact rekey, old-key grace, idle timeout, padding limits and initial congestion parameters in `bearnet-v1.md`; expose them in a `SessionLimits` test configuration rather than scattered constants. Do not retransmit inner IP packets. Keepalive uses a private empty-control sealing path distinct from public IP input and is consumed as `SessionEvent::Keepalive` on receipt. Congestion refill and deadlines are monotonic: backward samples are ignored and `last_refill` never moves backward.
 
 - [ ] **Step 4: Run deterministic tests and miri-compatible pure-state checks**
 
