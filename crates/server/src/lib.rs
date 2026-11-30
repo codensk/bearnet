@@ -10,4 +10,7 @@ pub use forwarder::{Forwarder, OutboundDatagram};
 pub use metrics::ServerMetrics;
 pub use session_table::{SessionTable, SessionTableError};
 pub use tun::{IpDevice, TunDevice};
-pub use udp::{run, run_with_device, run_with_socket, Result, ServerError};
+pub use udp::{
+    run, run_with_device, run_with_socket, run_with_socket_and_sender, DatagramSender, Result,
+    ServerError,
+};

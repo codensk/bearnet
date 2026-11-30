@@ -5,8 +5,8 @@ use bearnet_protocol::{
     SessionId, SessionLimits,
 };
 use bearnet_server::{
-    run_with_device, run_with_socket, Forwarder, IpDevice, PublicConfig, ServerConfig,
-    StaticProfile,
+    run_with_device, run_with_socket, run_with_socket_and_sender, DatagramSender, Forwarder,
+    IpDevice, PublicConfig, ServerConfig, StaticProfile,
 };
 use std::{
     future::Future,
@@ -142,6 +142,29 @@ impl IpDevice for BlockingWriterDevice {
                 return std::future::pending().await;
             }
             Ok(packet.len())
+        }
+    }
+}
+
+struct BlockingDatagramSender {
+    socket: Arc<UdpSocket>,
+    block_write: AtomicBool,
+    write_started: Arc<Notify>,
+}
+
+#[allow(clippy::manual_async_fn)]
+impl DatagramSender for BlockingDatagramSender {
+    fn send_to<'a>(
+        &'a self,
+        packet: &'a [u8],
+        peer: SocketAddr,
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
+        async move {
+            if self.block_write.swap(false, Ordering::SeqCst) {
+                self.write_started.notify_one();
+                return std::future::pending().await;
+            }
+            UdpSocket::send_to(&self.socket, packet, peer).await
         }
     }
 }
@@ -681,6 +704,77 @@ async fn blocked_writer_allows_handshake_and_unrelated_shard_progress() {
         .expect("blocked TUN writer delayed cancellation")
         .unwrap()
         .is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_handshake_response_does_not_stall_receive_dispatch_or_cancellation() {
+    let first_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let second_ip = Ipv4Addr::new(10, 0, 0, 3);
+    let (first, first_identity) = profile(0, vec![first_ip.into()]);
+    let (second, second_identity) = profile(1, vec![second_ip.into()]);
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let server_addr = socket.local_addr().unwrap();
+    let mut server_config = config(vec![first, second]);
+    server_config.listen_addr = server_addr;
+    server_config.shard_count = NonZeroUsize::new(2).unwrap();
+    let server_public = server_config.server_public_key();
+    let write_started = Arc::new(Notify::new());
+    let response_sender = Arc::new(BlockingDatagramSender {
+        socket: Arc::clone(&socket),
+        block_write: AtomicBool::new(false),
+        write_started: Arc::clone(&write_started),
+    });
+    let (device, _tun_tx, mut tun_rx) = MockIpDevice::new();
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(run_with_socket_and_sender(
+        server_config,
+        Arc::clone(&socket),
+        device,
+        Arc::clone(&response_sender),
+        shutdown.clone(),
+    ));
+    let (first_socket, mut first_client) =
+        manual_handshake(server_addr, server_public, first_identity, 0).await;
+    let first_request = ipv4(first_ip, Ipv4Addr::new(10, 0, 0, 1));
+    first_socket
+        .send_to(&encode_ip(&mut first_client, &first_request), server_addr)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(TEST_TIMEOUT, tun_rx.recv()).await.unwrap().unwrap(),
+        first_request
+    );
+
+    response_sender.block_write.store(true, Ordering::SeqCst);
+    let second_handshake = tokio::spawn(manual_handshake(
+        server_addr,
+        server_public,
+        second_identity,
+        1,
+    ));
+    timeout(TEST_TIMEOUT, write_started.notified())
+        .await
+        .expect("handshake response writer did not block");
+    let next_request = ipv4(first_ip, Ipv4Addr::new(10, 0, 0, 1));
+    first_socket
+        .send_to(&encode_ip(&mut first_client, &next_request), server_addr)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        timeout(Duration::from_millis(250), tun_rx.recv())
+            .await
+            .expect("UDP ingress stalled behind a handshake response")
+            .unwrap(),
+        next_request
+    );
+    shutdown.cancel();
+    assert!(timeout(Duration::from_millis(250), server)
+        .await
+        .expect("blocked handshake response delayed cancellation")
+        .unwrap()
+        .is_ok());
+    second_handshake.abort();
 }
 
 #[tokio::test(flavor = "current_thread")]

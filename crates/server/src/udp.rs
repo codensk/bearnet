@@ -8,7 +8,8 @@ use bearnet_protocol::{
     ServerHandshake, ServerHello,
 };
 use std::{
-    cmp::Ordering, collections::BinaryHeap, fmt, io, net::SocketAddr, sync::Arc, time::Duration,
+    cmp::Ordering, collections::BinaryHeap, fmt, future::Future, io, net::SocketAddr, sync::Arc,
+    time::Duration,
 };
 use tokio::{
     net::UdpSocket,
@@ -23,6 +24,25 @@ const MAX_IP_PACKET_LEN: usize = 65_535;
 const COOKIE_LIFETIME: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(50);
 const METRICS_INTERVAL: Duration = Duration::from_secs(1);
+
+pub trait DatagramSender: Send + Sync + 'static {
+    fn send_to<'a>(
+        &'a self,
+        packet: &'a [u8],
+        peer: SocketAddr,
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a;
+}
+
+#[allow(clippy::manual_async_fn)]
+impl DatagramSender for UdpSocket {
+    fn send_to<'a>(
+        &'a self,
+        packet: &'a [u8],
+        peer: SocketAddr,
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
+        async move { UdpSocket::send_to(self, packet, peer).await }
+    }
+}
 
 struct ScheduledOutbound {
     outbound: OutboundDatagram,
@@ -139,10 +159,20 @@ pub async fn run_with_socket<D: IpDevice>(
     device: D,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let socket = Arc::new(socket);
+    run_with_socket_and_sender(config, Arc::clone(&socket), device, socket, shutdown).await
+}
+
+pub async fn run_with_socket_and_sender<D: IpDevice, S: DatagramSender>(
+    config: ServerConfig,
+    socket: Arc<UdpSocket>,
+    device: D,
+    sender: Arc<S>,
+    shutdown: CancellationToken,
+) -> Result<()> {
     let queue_capacity = config.queue_capacity.get();
     let shard_count = config.shard_count.get();
     let (forwarder, tun_packets, udp_packets) = Forwarder::new(config)?;
-    let socket = Arc::new(socket);
     let device = Arc::new(device);
     let worker_shutdown = shutdown.child_token();
     let (shard_senders, shard_receivers): (Vec<_>, Vec<_>) = (0..shard_count)
@@ -156,7 +186,6 @@ pub async fn run_with_socket<D: IpDevice>(
             shard,
             commands,
             forwarder.clone(),
-            Arc::clone(&socket),
             worker_shutdown.clone(),
         ));
     }
@@ -178,7 +207,7 @@ pub async fn run_with_socket<D: IpDevice>(
         worker_shutdown.clone(),
     ));
     workers.spawn(run_scheduler(
-        Arc::clone(&socket),
+        Arc::clone(&sender),
         udp_packets,
         queue_capacity,
         worker_shutdown.clone(),
@@ -222,7 +251,6 @@ async fn run_shard_worker(
     shard: usize,
     mut commands: mpsc::Receiver<ShardCommand>,
     forwarder: Forwarder,
-    socket: Arc<UdpSocket>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let mut maintenance = tokio::time::interval(MAINTENANCE_INTERVAL);
@@ -236,7 +264,7 @@ async fn run_shard_worker(
                 };
                 tokio::select! {
                     _ = shutdown.cancelled() => break Ok(()),
-                    _ = handle_shard_command(command, &forwarder, &socket) => {}
+                    _ = handle_shard_command(shard, command, &forwarder) => {}
                 }
             }
             _ = maintenance.tick() => {
@@ -249,7 +277,7 @@ async fn run_shard_worker(
     }
 }
 
-async fn handle_shard_command(command: ShardCommand, forwarder: &Forwarder, socket: &UdpSocket) {
+async fn handle_shard_command(shard: usize, command: ShardCommand, forwarder: &Forwarder) {
     match command {
         ShardCommand::Udp {
             source,
@@ -272,7 +300,7 @@ async fn handle_shard_command(command: ShardCommand, forwarder: &Forwarder, sock
                 .is_ok()
                 && response.len() <= request_len
             {
-                let _ = socket.send_to(&response, peer).await;
+                forwarder.queue_response(shard, peer, response);
             }
         }
     }
@@ -320,7 +348,7 @@ async fn handle_datagram(
     message: &[u8],
 ) {
     if ClientHello::decode(message).is_ok() {
-        handle_handshake(context, handshake, cookies, source, message).await;
+        handle_handshake(context, handshake, cookies, source, message);
     } else if let Ok(frame) = DataFrame::decode(message) {
         let shard = context.forwarder.frame_shard(frame.session_id).await;
         let command = ShardCommand::Udp {
@@ -334,7 +362,7 @@ async fn handle_datagram(
     }
 }
 
-async fn handle_handshake(
+fn handle_handshake(
     context: &UdpContext,
     handshake: &mut ServerHandshake,
     cookies: &mut CookieIssuer,
@@ -389,7 +417,8 @@ async fn handle_handshake(
             };
             let mut response = Vec::new();
             if challenge.encode(&mut response).is_ok() && response.len() <= message.len() {
-                let _ = context.socket.send_to(&response, source).await;
+                let shard = context.forwarder.table().shard_index(session_id);
+                context.forwarder.queue_response(shard, source, response);
             }
         }
         HandshakeStep::Complete { response, output } => {
@@ -468,8 +497,8 @@ async fn run_tun_writer<D: IpDevice>(
     }
 }
 
-async fn run_scheduler(
-    socket: Arc<UdpSocket>,
+async fn run_scheduler<S: DatagramSender>(
+    socket: Arc<S>,
     mut packets: mpsc::Receiver<OutboundDatagram>,
     queue_capacity: usize,
     shutdown: CancellationToken,

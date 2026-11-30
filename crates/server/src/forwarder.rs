@@ -124,6 +124,17 @@ impl Forwarder {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub(crate) fn queue_response(&self, shard: usize, peer: SocketAddr, bytes: Vec<u8>) {
+        let response = OutboundDatagram {
+            peer,
+            bytes,
+            not_before: None,
+        };
+        if self.udp_sink.try_send(response).is_err() {
+            self.record_queue_drop(shard);
+        }
+    }
+
     pub async fn accept_handshake(
         &self,
         output: HandshakeOutput,
