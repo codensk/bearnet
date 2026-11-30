@@ -256,7 +256,7 @@ git commit -m "feat: add asynchronous BearNet UDP client"
 
 - [ ] **Step 1: Write failing forwarding and shard tests**
 
-Test IPv4/IPv6 packet validation, malformed inner packet drop with counter, two sessions making concurrent progress on independent shard workers without a global packet lock, revoked-profile removal, bounded queues under a slow TUN reader, and graceful cancellation. Add key-only and cross-profile source-spoofing rejection, out-of-range `shard_count`/`queue_capacity` rejection before allocation, blocked-writer/handshake cancellation, and unrelated-shard progress during a blocked writer. No test may require production private keys.
+Test IPv4/IPv6 packet validation, malformed inner packet drop with counter, two sessions making concurrent progress on independent shard workers without a global packet lock, revoked-profile removal, bounded queues under a slow TUN reader, and graceful cancellation. Add key-only and cross-profile source-spoofing rejection, out-of-range `shard_count`/`queue_capacity` rejection before allocation, blocked-writer/handshake cancellation, unrelated-shard progress during a blocked writer, and continued receive/dispatch while a handshake-response writer is blocked. No test may require production private keys.
 
 - [ ] **Step 2: Run server tests to verify failure**
 
@@ -265,7 +265,7 @@ Expected: FAIL because server modules are missing.
 
 - [ ] **Step 3: Implement Tokio server and minimal-privilege TUN setup**
 
-Use bounded dedicated UDP/handshake, shard-affine, TUN and scheduler workers on the multithreaded Tokio runtime; race shutdown against every potentially blocking path so one writer cannot stall unrelated shards or cancellation. Use `SO_REUSEPORT` and batched UDP I/O only behind runtime capability checks. Start with one correct TUN implementation, then enable multi-queue after the integration test passes. Apply revocations by immutable configuration snapshots; put metrics in shard-local counters with periodic aggregation. Reject forwarding from profiles without assigned tunnel IPs instead of accepting arbitrary source addresses.
+Use bounded dedicated UDP/handshake, shard-affine, TUN, scheduler and handshake-response workers on the multithreaded Tokio runtime; race shutdown against every potentially blocking path so one writer cannot stall unrelated shards or cancellation. UDP ingress never awaits socket writes: cookie/final handshake responses use a bounded response writer and failed admission is counted/dropped without stalling receive or dispatch. Use `SO_REUSEPORT` and batched UDP I/O only behind runtime capability checks. Start with one correct TUN implementation, then enable multi-queue after the integration test passes. Apply revocations by immutable configuration snapshots; put metrics in shard-local counters with periodic aggregation. Reject forwarding from profiles without assigned tunnel IPs instead of accepting arbitrary source addresses.
 
 - [ ] **Step 4: Run unit and unsafe-code checks**
 
