@@ -283,16 +283,16 @@ git commit -m "feat: add Linux BearNet UDP server"
 
 **Files:**
 - Create: `crates/cli/Cargo.toml`, `crates/cli/src/main.rs`
-- Create: `tests/e2e/udp-vpn.sh`, `tests/e2e/lib/netns.sh`, `docs/testing/linux-e2e.md`
+- Create: `tests/e2e/udp-vpn.sh`, `tests/e2e/lib/netns.sh`, `tests/e2e/lib/capture.sh`, `tests/e2e/lib/capture_tests.sh`, `docs/testing/linux-e2e.md`
 - Test: `crates/cli/tests/config.rs`
 
 **Interfaces:**
 - Consumes: `UdpClient` and `ServerConfig` from Tasks 5–6.
-- Produces: `bearnet-cli connect --profile <path> --tun <name>` and `bearnet-server run --config <path>` with nonzero exit and redacted diagnostics on failure.
+- Produces: `bearnet-cli connect --profile <path> --tun <name>` and `bearnet-server run --config <path>` with nonzero exit and redacted diagnostics on failure. Backpressure retention, inbound reception, TUN writes and Ctrl-C remain selectable, and process stopping uses a bounded 2-second TERM deadline followed by KILL without skipping namespace/secret cleanup.
 
 - [ ] **Step 1: Add failing CLI parsing and namespace preflight tests**
 
-Test missing/unreadable profile, invalid endpoint, invalid MTU, missing root/capabilities, occupied TUN name and IPv6-disabled host. Assert error output contains no private-key text.
+Test missing/unreadable profile, invalid endpoint, invalid MTU, missing root/capabilities, occupied TUN name and IPv6-disabled host. Assert error output contains no private-key text. Add shell negative controls for cleartext detection, failed `ip route show`, capture startup/readiness/read errors, direct-leak positive control, non-writable TUN/backpressure cancellation, bounded TERM→KILL cleanup, and proof that private material is outside the HTTP document root.
 
 - [ ] **Step 2: Run preflight tests to verify failure**
 
@@ -301,12 +301,12 @@ Expected: cargo tests FAIL; shell syntax must already pass ShellCheck.
 
 - [ ] **Step 3: Implement CLI and isolated namespace topology**
 
-Create server/client namespaces, TUN interfaces, NAT and a third namespace representing an Internet endpoint. Route only test traffic, clean every namespace via trap, and never alter the host default route in the test harness. Write `BEARNET_TEST_ENDPOINT` to the git-ignored `tests/e2e/.runtime/env` for the subsequent iperf3 command.
+Create server/client namespaces, TUN interfaces, NAT and a third namespace representing an Internet endpoint. Route only test traffic, clean every namespace via trap, and never alter the host default route in the test harness. Serve HTTP from a dedicated directory containing only `index.html`; keep all private DER/config/profile material in a separate mode-0700 work directory. Stop processes with a bounded 2-second TERM deadline followed by KILL while always continuing namespace/file cleanup. Write `BEARNET_TEST_ENDPOINT` to the git-ignored `tests/e2e/.runtime/env` for the subsequent iperf3 command.
 
 - [ ] **Step 4: Verify real IP traffic and leak behavior**
 
 Run: `sudo tests/e2e/udp-vpn.sh`
-Expected: IPv4 and IPv6 ping plus TCP HTTP requests traverse the tunnel; packet capture confirms ciphertext on the outer interface; killing the server produces no direct test-client route.
+Expected: IPv4 and IPv6 ping plus TCP HTTP requests traverse the tunnel. Captures wait for readiness, verify tcpdump health/drop diagnostics, correlate bidirectional datagram growth with marked IPv4/IPv6 HTTP exchanges, validate BearNet frame shapes and pass a cleartext negative control. The direct baseline first proves the exact leak filter sees direct client packets; killing the server then produces no direct test-client route and zero matching direct packets. Failed `ip`/capture commands never count as absence or success.
 
 Run: `source tests/e2e/.runtime/env && iperf3 -c "$BEARNET_TEST_ENDPOINT" -t 10` through the harness.
 Expected: successful bidirectional TCP transfer with a recorded baseline, not yet a production performance claim.
