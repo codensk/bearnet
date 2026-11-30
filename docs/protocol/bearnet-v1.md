@@ -81,12 +81,13 @@ Replay history is only a bounded optimization, never the session-lifecycle autho
 
 ### Handshake rate limiting
 
-`ServerHandshake::accept_from` requires the actual datagram source address. `HandshakeRateLimiter` applies two independent fixed-window limits before expensive or response-producing work; `RateLimited` is an error and therefore receives no application response. The deterministic `accept_from_at` variant accepts an `Instant` for protocol tests, while `accept_from` uses the monotonic system clock.
+`ServerHandshake::accept_from` requires the actual datagram source address. `HandshakeRateLimiter` applies independent global and per-source fixed-window limits before expensive or response-producing work; `RateLimited` is an error and therefore receives no application response. The deterministic `accept_from_at` variant accepts an `Instant` for protocol tests, while `accept_from` uses the monotonic system clock.
 
 - Before any cookie-challenge metadata is returned, a global challenge window is checked and one token is consumed. The default is 64 challenges per one-second window across all sources. This path never allocates a per-source Noise-limiter entry.
-- Before Snow responder construction or Noise read/write operations, a per-source Noise-attempt window is checked and one attempt is consumed. The default is 8 attempts per one-second window. Attempts that fail Noise authentication count, so a verified source cannot repeatedly invoke expensive processing with altered ciphertext.
+- Before source-table admission or Snow responder construction, an independent global Noise-attempt window is checked and one attempt is consumed. The default is 256 attempts per one-second window across all sources. Source-table churn therefore cannot increase aggregate Noise capacity.
+- After the global gate and before Snow operations, a per-source Noise-attempt window is checked and one attempt is consumed. The default is 8 attempts per one-second window. Attempts that fail Noise authentication count, so a verified source cannot repeatedly invoke expensive processing with altered ciphertext.
 - Per-source entries are created only after a cookie has been verified and matched to the hello, or when the explicit `AllowCookieless` policy authorizes cookieless processing. Initial challenges, invalid/missing verified cookies, malformed hello shapes, and cached replay rejections create no per-source entry.
-- The per-source table has a fixed nonzero capacity, defaulting to 1,024 entries. At capacity, a new source evicts the least-recently-used entry; memory never grows beyond the configured cap. Custom challenge/attempt limits and capacities are fixed at construction and use nonzero limits and a nonzero window.
+- The per-source table has a fixed nonzero capacity, defaulting to 1,024 entries. At capacity, a new source is admitted only if an existing source's complete fixed window is demonstrably stale (its window interval has elapsed); exactly one such stale entry may be evicted. If all entries are active, the new source is rejected. Active entries are never LRU-evicted, so eviction/reinsertion cannot reset a limited source's allowance prematurely. Custom challenge limits, global/per-source Noise limits, and capacities are fixed at construction and use nonzero limits and a nonzero window.
 
 ### Handshake size vectors
 

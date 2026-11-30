@@ -56,6 +56,26 @@ fn limited_server(
     )
 }
 
+fn limited_server_with_global(
+    policy: CookiePolicy,
+    challenge_limit: u32,
+    global_noise_limit: u32,
+    noise_limit: u32,
+    source_capacity: usize,
+) -> ServerHandshake {
+    ServerHandshake::with_rate_limiter(
+        policy,
+        NonZeroUsize::new(8).unwrap(),
+        HandshakeRateLimiter::with_global_noise_limit(
+            NonZeroU32::new(challenge_limit).unwrap(),
+            NonZeroU32::new(global_noise_limit).unwrap(),
+            NonZeroU32::new(noise_limit).unwrap(),
+            Duration::from_secs(60),
+            NonZeroUsize::new(source_capacity).unwrap(),
+        ),
+    )
+}
+
 fn request(registry: &Registry, client: &IdentityKeyPair) -> Vec<u8> {
     ClientHandshake::start(registry.server.public_key(), client.clone())
         .unwrap()
@@ -207,11 +227,108 @@ fn per_source_noise_table_has_a_fixed_capacity() {
     let mut modified = Vec::new();
     hello.encode(&mut modified).unwrap();
 
-    for port in 1..=3 {
+    for port in 1..=2 {
         assert!(matches!(
             server.accept_from_at(source(port), &modified, &registry, None, now),
             Err(Error::Handshake)
         ));
     }
+    assert!(matches!(
+        server.accept_from_at(source(3), &modified, &registry, None, now),
+        Err(Error::RateLimited)
+    ));
     assert_eq!(server.source_state_len(), 2);
+
+    assert!(matches!(
+        server.accept_from_at(
+            source(3),
+            &modified,
+            &registry,
+            None,
+            now + Duration::from_secs(60),
+        ),
+        Err(Error::Handshake)
+    ));
+    assert_eq!(server.source_state_len(), 2);
+}
+
+#[test]
+fn global_noise_overload_is_independent_of_per_source_allowances() {
+    let (registry, client) = registry();
+    let mut server = limited_server_with_global(CookiePolicy::AllowCookieless, 10, 2, 10, 4);
+    let now = Instant::now();
+    let mut hello = ClientHello::decode(&request(&registry, &client)).unwrap();
+    let last = hello.noise_message.last_mut().unwrap();
+    *last ^= 1;
+    let mut modified = Vec::new();
+    hello.encode(&mut modified).unwrap();
+
+    for port in 1..=2 {
+        assert!(matches!(
+            server.accept_from_at(source(port), &modified, &registry, None, now),
+            Err(Error::Handshake)
+        ));
+    }
+    assert!(matches!(
+        server.accept_from_at(source(3), &modified, &registry, None, now),
+        Err(Error::RateLimited)
+    ));
+    assert_eq!(server.source_state_len(), 2);
+
+    assert!(matches!(
+        server.accept_from_at(
+            source(3),
+            &modified,
+            &registry,
+            None,
+            now + Duration::from_secs(60),
+        ),
+        Err(Error::Handshake)
+    ));
+}
+
+#[test]
+fn source_churn_cannot_evict_a_limited_source_or_reset_its_allowance() {
+    let (registry, client) = registry();
+    let mut server = limited_server_with_global(CookiePolicy::AllowCookieless, 10, 20, 1, 2);
+    let now = Instant::now();
+    let mut hello = ClientHello::decode(&request(&registry, &client)).unwrap();
+    let last = hello.noise_message.last_mut().unwrap();
+    *last ^= 1;
+    let mut modified = Vec::new();
+    hello.encode(&mut modified).unwrap();
+
+    assert!(matches!(
+        server.accept_from_at(source(1), &modified, &registry, None, now),
+        Err(Error::Handshake)
+    ));
+    assert!(matches!(
+        server.accept_from_at(source(1), &modified, &registry, None, now),
+        Err(Error::RateLimited)
+    ));
+    assert!(matches!(
+        server.accept_from_at(source(2), &modified, &registry, None, now),
+        Err(Error::Handshake)
+    ));
+
+    assert!(matches!(
+        server.accept_from_at(source(3), &modified, &registry, None, now),
+        Err(Error::RateLimited)
+    ));
+    assert_eq!(server.source_state_len(), 2);
+    assert!(matches!(
+        server.accept_from_at(source(1), &modified, &registry, None, now),
+        Err(Error::RateLimited)
+    ));
+
+    assert!(matches!(
+        server.accept_from_at(
+            source(1),
+            &modified,
+            &registry,
+            None,
+            now + Duration::from_secs(60),
+        ),
+        Err(Error::Handshake)
+    ));
 }
