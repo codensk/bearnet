@@ -328,11 +328,12 @@ git commit -m "test: verify real BearNet UDP IP tunnel"
 **Interfaces:**
 - Consumes: running CLI/server from Task 7 and metrics from Task 5–6.
 - Produces: `bearnet-load --config tests/load/udp-100.toml` generating up to 100 isolated test profiles with public-key-only server registry.
-- Produces: versioned JSON benchmark report containing host, kernel, CPU, RAM, NIC, MTU, cipher, streams, throughput, loss, RTT and memory.
+- Produces: versioned JSON benchmark report containing host, kernel, CPU, RAM, NIC, MTU, cipher, streams, offered/target bits per second, receiver-side throughput, loss, loaded RTT and per-host memory. Unmeasured values use `null` plus explicit measurement status, never fabricated zero.
+- Produces: `offered_bits_per_second` and `streams` in TOML driving actual iperf3 execution. Formal PASS requires exactly 900 complete one-second samples, 100 active profiles and at least 1 Gbit/s receiver-side aggregate; mismatches or missing measurements produce FAIL/UNVERIFIED.
 
 - [ ] **Step 1: Write failing report-schema and cleanup tests**
 
-Assert required fields, no private keys in JSON, stable units (bytes and bits explicitly named), deterministic cleanup after interruption, and refusal when the host link is below 2.5 Gbit/s for the formal 1 Gbit/s target test. Reproduce Task 7's forward/reverse throughput asymmetry and add a focused failing regression for the confirmed mechanism before changing any performance-sensitive code; do not guess at a root cause.
+Assert required fields, no private keys in JSON, stable units (bytes and bits explicitly named), deterministic fail-closed cleanup after interruption, and refusal when the host link is below 2.5 Gbit/s for the formal 1 Gbit/s target test. Add regressions for CLI/TOML duration-stream-offered mismatch, receiver-vs-sender accounting under loss, `null` unmeasured values, live pacing-rate changes, early distributed interruption, cleanup failure producing nonzero result, loaded RTT and per-host memory scope. Formal PASS must be impossible with short samples, inactive profiles or insufficient receiver throughput. Reproduce Task 7's forward/reverse throughput asymmetry and add a focused failing regression for the confirmed mechanism before changing any performance-sensitive code; do not guess at a root cause.
 
 - [ ] **Step 2: Run harness tests to verify failure**
 
@@ -341,12 +342,12 @@ Expected: FAIL because report generation and preflight are absent.
 
 - [ ] **Step 3: Implement the reproducible load harness**
 
-Reuse Task 7 namespaces for functional load; support a distributed mode with real hosts for the formal benchmark. Record metrics every second and preserve raw results separately from the human summary. Document the measured forward/reverse asymmetry mechanism and, only if the regression proves it, make the smallest evidence-backed optimization while preserving bounded backpressure and cancellation.
+Reuse Task 7 namespaces for functional load; support a distributed mode with real hosts for the formal benchmark. Drive duration, streams and offered load from the validated TOML, use receiver-side interval/end totals, sample RTT under load and memory per relevant host every second, and preserve raw results separately from the human summary. Install role-aware traps before any failure-capable step and propagate cleanup failures to a nonzero result. Refresh pacing-rate metrics from live session state or test actual send deadlines. Document the measured forward/reverse asymmetry mechanism and, only if the regression proves it, make the smallest evidence-backed optimization while preserving bounded backpressure and cancellation.
 
 - [ ] **Step 4: Run smoke load and full regression**
 
 Run: `sudo tests/load/run-udp.sh --clients 100 --duration 15s --smoke`
-Expected: 100 profiles establish sessions, report is valid JSON, no process/namespace remains afterward. Re-run the live forward/reverse baseline after the measured fix and record both results with the confirmed root cause; this remains a functional baseline, not the formal 1 Gbit/s claim.
+Expected: 100 profiles establish sessions, report is valid JSON, no process/namespace remains afterward. A deliberately mismatched/short/low-receiver formal fixture must return FAIL or UNVERIFIED without printing PASS, proving the acceptance gate before any real-host claim. Re-run the live forward/reverse baseline after the measured fix and record both results with the confirmed root cause; this remains a functional baseline, not the formal 1 Gbit/s claim.
 
 Run: `cargo nextest run --workspace && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
 Expected: PASS.
