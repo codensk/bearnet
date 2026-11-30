@@ -288,11 +288,11 @@ git commit -m "feat: add Linux BearNet UDP server"
 
 **Interfaces:**
 - Consumes: `UdpClient` and `ServerConfig` from Tasks 5–6.
-- Produces: `bearnet-cli connect --profile <path> --tun <name>` and `bearnet-server run --config <path>` with nonzero exit and redacted diagnostics on failure. Backpressure retention, inbound reception, TUN writes and Ctrl-C remain selectable, and process stopping uses a bounded 2-second TERM deadline followed by KILL without skipping namespace/secret cleanup.
+- Produces: `bearnet-cli connect --profile <path> --tun <name>` and `bearnet-server run --config <path>` with nonzero exit and redacted diagnostics on failure. Backpressure retention, inbound reception, TUN writes and Ctrl-C remain selectable. A bounded 64-packet inbound queue preserves FIFO while a TUN write is blocked and continues reception until capacity is reached; process stopping uses a bounded 2-second TERM deadline followed by KILL without skipping namespace/secret cleanup.
 
 - [ ] **Step 1: Add failing CLI parsing and namespace preflight tests**
 
-Test missing/unreadable profile, invalid endpoint, invalid MTU, missing root/capabilities, occupied TUN name and IPv6-disabled host. Assert error output contains no private-key text. Add shell negative controls for cleartext detection, failed `ip route show`, capture startup/readiness/read errors, direct-leak positive control, non-writable TUN/backpressure cancellation, bounded TERM→KILL cleanup, and proof that private material is outside the HTTP document root.
+Test missing/unreadable profile, invalid endpoint, invalid MTU, missing root/capabilities, occupied TUN name and IPv6-disabled host. Assert error output contains no private-key text. Add shell negative controls for cleartext detection, failed `ip route show`, capture startup/readiness/read errors, direct-leak positive control, non-writable TUN/backpressure cancellation, reception of a second inbound packet while the TUN write remains blocked, bounded TERM→KILL cleanup, and proof that private material is outside the HTTP document root.
 
 - [ ] **Step 2: Run preflight tests to verify failure**
 
