@@ -82,7 +82,11 @@ impl CongestionController {
     }
 
     pub fn on_ack_sample(&mut self, sample: PathSample) {
-        if sample.rtt.is_zero() || !sample.loss.is_finite() || !(0.0..=1.0).contains(&sample.loss) {
+        if sample.now < self.last_refill
+            || sample.rtt.is_zero()
+            || !sample.loss.is_finite()
+            || !(0.0..=1.0).contains(&sample.loss)
+        {
             return;
         }
         self.refill(sample.now);
@@ -116,11 +120,15 @@ impl CongestionController {
     }
 
     pub fn on_loss(&mut self, now: Instant) {
+        if now < self.last_refill {
+            return;
+        }
         self.refill(now);
         self.rate = (self.rate / 2).max(self.config.minimum_rate_bytes_per_second);
     }
 
     pub fn next_send_time(&self, bytes: u64, now: Instant) -> Instant {
+        let now = now.max(self.last_refill);
         let required = u128::from(bytes) * NANOS_PER_SECOND;
         let deficit = required.saturating_sub(self.token_nanos_at(now));
         if deficit == 0 {
@@ -145,6 +153,7 @@ impl CongestionController {
     }
 
     fn refill(&mut self, now: Instant) {
+        let now = now.max(self.last_refill);
         self.token_nanos = self.token_nanos_at(now);
         self.last_refill = now;
     }

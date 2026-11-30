@@ -168,7 +168,7 @@ Promotion retains only the immediately previous receive generation for a default
 
 ### Keepalive, idle close, and key erasure
 
-With no outbound packet for **25 seconds**, `next_keepalive` seals an empty inner IP packet and returns it as `Keepalive`. This is an ordinary authenticated data frame with no retransmission semantics. If no authenticated inbound data has arrived for **120 seconds**, the session instead returns `Closed` and erases its keys; outbound traffic and keepalives do not reset this inbound idle timeout. An empty inbound packet is valid authenticated data and updates liveness.
+With no outbound packet for **25 seconds**, `next_keepalive` uses a private control-sealing path to authenticate an empty control payload and returns it as `Keepalive`. Public `seal_ip` rejects empty application IP input, so only this control path produces an empty inner payload. On receipt, `open_data` consumes an authenticated empty control payload as `Keepalive`, never `IpPacket`; it updates liveness and is not forwarded to TUN. This is an authenticated data frame with no retransmission semantics. If no authenticated inbound data has arrived for **120 seconds**, the session instead returns `Closed` and erases its keys; outbound traffic and keepalives do not reset this inbound idle timeout.
 
 Closing a session erases active, pending, and old receive keys through `Zeroizing`. Consuming a `HandshakeOutput` also moves copies into zeroizing storage and overwrites the output's original key arrays. These are Rust/library memory-erasure semantics, not a claim of physical erasure beyond what those libraries provide.
 
@@ -180,7 +180,7 @@ The encrypted overhead is exactly **2 + padding_length + 16 bytes**. Disabled tr
 
 ### Congestion control and pacing
 
-The deterministic controller uses a byte token bucket and monotonic caller-supplied timestamps. Defaults are an initial rate of **4 MiB/s**, a minimum of **64 KiB/s**, a maximum of **128 MiB/s**, and a maximum burst of **128 KiB**, large enough for any legal data frame. Tokens refill at the current rate with sub-byte credit preserved and never exceed the configured burst; `on_sent` consumes bytes, and `next_send_time` calculates the deadline without sleeping. Custom configurations must size the burst for their largest datagram.
+The deterministic controller uses a byte token bucket and monotonic caller-supplied timestamps. Defaults are an initial rate of **4 MiB/s**, a minimum of **64 KiB/s**, a maximum of **128 MiB/s**, and a maximum burst of **128 KiB**, large enough for any legal data frame. Tokens refill at the current rate with sub-byte credit preserved and never exceed the configured burst; `on_sent` consumes bytes, and `next_send_time` calculates the deadline without sleeping. Custom configurations must size the burst for their largest datagram. ACK/path samples and loss notifications older than `last_refill` are ignored. A send with an older timestamp consumes credit without rewinding the baseline, and deadlines are evaluated no earlier than `last_refill`, so backward inputs cannot mint credit or produce an earlier send time.
 
 An explicit `on_loss` halves the rate, subject to the minimum. A valid path sample with loss greater than **0.05** counts toward sustained loss; two or more consecutive lossy samples halve the rate on each sample from the second onward. Samples with loss at most 0.05 reset that sequence.
 

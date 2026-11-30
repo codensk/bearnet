@@ -62,6 +62,7 @@ pub enum SessionError {
     CounterExhausted,
     Oversized,
     InvalidPadding,
+    EmptyIpPacket,
     InvalidHandshake,
     InvalidLimits,
 }
@@ -77,6 +78,7 @@ impl fmt::Display for SessionError {
             Self::CounterExhausted => formatter.write_str("data-frame counter space is exhausted"),
             Self::Oversized => formatter.write_str("data frame exceeds the protocol size limit"),
             Self::InvalidPadding => formatter.write_str("authenticated padding is invalid"),
+            Self::EmptyIpPacket => formatter.write_str("application IP packet is empty"),
             Self::InvalidHandshake => {
                 formatter.write_str("key rotation handshake is not compatible")
             }
@@ -176,6 +178,20 @@ impl Session {
         if self.closed {
             return Err(SessionError::Closed);
         }
+        if packet.is_empty() {
+            return Err(SessionError::EmptyIpPacket);
+        }
+        self.seal(packet, now)
+    }
+
+    fn seal_empty_control(&mut self, now: Instant) -> Result<DataFrame, SessionError> {
+        self.seal(&[], now)
+    }
+
+    fn seal(&mut self, packet: &[u8], now: Instant) -> Result<DataFrame, SessionError> {
+        if self.closed {
+            return Err(SessionError::Closed);
+        }
         if self
             .active
             .as_ref()
@@ -270,6 +286,9 @@ impl Session {
                 self.promote_pending(now);
             }
             self.last_received = now;
+            if packet.is_empty() {
+                return Ok(SessionEvent::Keepalive(frame.clone()));
+            }
             return Ok(SessionEvent::IpPacket(packet));
         }
 
@@ -345,7 +364,7 @@ impl Session {
         {
             return Ok(None);
         }
-        let frame = self.seal_ip(&[], now)?;
+        let frame = self.seal_empty_control(now)?;
         Ok(Some(SessionEvent::Keepalive(frame)))
     }
 

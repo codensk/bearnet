@@ -298,7 +298,13 @@ fn keepalive_is_an_authenticated_empty_frame_and_idle_timeout_closes() {
         Some(SessionEvent::Keepalive(frame)) => frame,
         event => panic!("expected keepalive, got {event:?}"),
     };
-    assert!(open_ip(&mut receiver, &frame, now + Duration::from_secs(25)).is_empty());
+    match receiver
+        .open_data(&frame, now + Duration::from_secs(25))
+        .unwrap()
+    {
+        SessionEvent::Keepalive(received) => assert_eq!(received, frame),
+        event => panic!("expected inbound keepalive, got {event:?}"),
+    }
     assert!(sender
         .next_keepalive(now + Duration::from_secs(25))
         .unwrap()
@@ -310,6 +316,16 @@ fn keepalive_is_an_authenticated_empty_frame_and_idle_timeout_closes() {
     );
     assert!(sender.is_closed());
     assert_eq!(sender.seal_ip(b"closed", now), Err(SessionError::Closed));
+}
+
+#[test]
+fn empty_application_ip_is_rejected_without_consuming_a_counter() {
+    let now = Instant::now();
+    let (mut sender, _) = ready_pair(25, now);
+
+    assert!(sender.seal_ip(&[], now).is_err());
+    let frame = sender.seal_ip(b"nonempty", now).unwrap();
+    assert_eq!(frame.counter, 0);
 }
 
 #[test]
