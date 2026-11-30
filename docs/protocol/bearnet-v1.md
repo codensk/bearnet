@@ -166,6 +166,8 @@ A `ClientReady` rotation immediately promotes the new generation. A `ServerPendi
 
 Promotion retains only the immediately previous receive generation for a default grace of **5 seconds**, measured from promotion. Its send key is erased immediately and its replay window remains independent. Old receive traffic expires at the exact grace boundary and is rejected thereafter; `open_data` erases the retained key when it observes that expiry, and `close` always erases it. At most one old receive generation is retained. `Rekey` reports acceptance of a rotation; for a pending server generation it does not assert transport activation.
 
+An asynchronous client performing a background rekey or reconnect must keep handshake state cancellable and continue polling shutdown and any still-valid old-session data. A pending handshake must not discard an authenticated old-generation IP packet merely because the datagram is not a `ServerHello`.
+
 ### Keepalive, idle close, and key erasure
 
 With no outbound packet for **25 seconds**, `next_keepalive` uses a private control-sealing path to authenticate an empty control payload and returns it as `Keepalive`. Public `seal_ip` rejects empty application IP input, so only this control path produces an empty inner payload. On receipt, `open_data` consumes an authenticated empty control payload as `Keepalive`, never `IpPacket`; it updates liveness and is not forwarded to TUN. This is an authenticated data frame with no retransmission semantics. If no authenticated inbound data has arrived for **120 seconds**, the session instead returns `Closed` and erases its keys; outbound traffic and keepalives do not reset this inbound idle timeout.
@@ -185,6 +187,12 @@ The deterministic controller uses a byte token bucket and monotonic caller-suppl
 An explicit `on_loss` halves the rate, subject to the minimum. A valid path sample with loss greater than **0.05** counts toward sustained loss; two or more consecutive lossy samples halve the rate on each sample from the second onward. Samples with loss at most 0.05 reset that sequence.
 
 The first valid RTT establishes the delay baseline. An RTT greater than **1.5 times** the baseline counts toward sustained delay; two or more consecutive such samples multiply the rate by **0.8** on each sample from the second onward. A non-delayed, non-lossy sample resets the delay sequence, lowers the baseline when a smaller RTT is observed, and adds **one tenth of the initial rate** (at least 1 byte/s), capped at the maximum. The first baseline-establishing good sample does not increase an untouched initial rate, but it can apply this recovery if loss already reduced the rate. Zero RTT, non-finite loss, and loss outside `[0, 1]` are ignored. No inner packet is retransmitted on loss.
+
+### UDP client path telemetry
+
+The UDP client's data-path `rtt` is an explicitly heuristic path sample, not a delivery acknowledgement or an exact per-packet RTT. It is measured from an outbound datagram to a subsequent authenticated inbound frame and is sampled at most once for that outbound datagram; its timestamp is then consumed, so unrelated later frames cannot manufacture additional delay samples.
+
+Version 1 has no authentic network-loss signal. Counter gaps may reflect reordering, generation changes, or actual loss and therefore must not be converted into congestion-loss samples or public loss counts. The UDP client's `packets_lost` is exact local send/ingress-drop accounting only. Local ingress-channel saturation increments that local-drop count but must not call network congestion `on_loss`; the client supplies no inferred counter-gap loss to the controller.
 
 ## Compatibility vectors
 

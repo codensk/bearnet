@@ -1,10 +1,11 @@
 use crate::{metrics::SharedMetrics, ClientConfig, ClientMetrics, ClientProfile};
 use bearnet_protocol::{
     ClientHandshake, DataFrame, Error as ProtocolError, HandshakeOutput, PathSample, ServerHello,
-    Session, SessionError, SessionEvent, SessionId,
+    Session, SessionError, SessionEvent,
 };
 use std::{
     fmt, io,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -151,43 +152,80 @@ struct PendingOutbound {
     deadline: TokioInstant,
 }
 
+struct HandshakeExchange {
+    handshake: ClientHandshake,
+    request: Vec<u8>,
+    target: SocketAddr,
+    started: TokioInstant,
+    retried: bool,
+    needs_send: bool,
+}
+
+impl HandshakeExchange {
+    fn new(profile: &ClientProfile, target: SocketAddr) -> Result<Self> {
+        let (handshake, request) =
+            ClientHandshake::start(profile.server_public_key, profile.identity.clone())?;
+        Ok(Self {
+            handshake,
+            request,
+            target,
+            started: TokioInstant::now(),
+            retried: false,
+            needs_send: true,
+        })
+    }
+
+    fn deadline(&self) -> TokioInstant {
+        self.started + HANDSHAKE_TIMEOUT
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HandshakePurpose {
+    Rekey,
+    Reconnect,
+}
+
+struct BackgroundHandshake {
+    exchange: HandshakeExchange,
+    purpose: HandshakePurpose,
+}
+
 async fn perform_handshake(
     socket: &UdpSocket,
-    server_addr: std::net::SocketAddr,
+    server_addr: SocketAddr,
     profile: &ClientProfile,
     metrics: &SharedMetrics,
 ) -> Result<HandshakeOutput> {
-    let started = TokioInstant::now();
-    let exchange = async {
-        let (handshake, mut request) =
-            ClientHandshake::start(profile.server_public_key, profile.identity.clone())?;
-        let mut retried = false;
+    let mut exchange = HandshakeExchange::new(profile, server_addr)?;
+    let started = exchange.started;
+    let exchange_future = async {
         let mut buffer = [0; MAX_DATAGRAM_LEN];
         'attempts: loop {
-            let sent = socket.send_to(&request, server_addr).await?;
+            let sent = socket.send_to(&exchange.request, exchange.target).await?;
             metrics.add_bytes_out(sent);
             loop {
                 let (len, source) = socket.recv_from(&mut buffer).await?;
                 metrics.add_bytes_in(len);
-                if source != server_addr {
+                if source != exchange.target {
                     continue;
                 }
                 let Ok(hello) = ServerHello::decode(&buffer[..len]) else {
                     continue;
                 };
                 if hello.noise_message.is_empty() {
-                    if retried {
+                    if exchange.retried {
                         return Err(ClientError::Protocol(ProtocolError::InvalidCookie));
                     }
-                    request = handshake.retry(&buffer[..len])?;
-                    retried = true;
+                    exchange.request = exchange.handshake.retry(&buffer[..len])?;
+                    exchange.retried = true;
                     continue 'attempts;
                 }
-                return Ok(handshake.finish(&buffer[..len])?);
+                return Ok(exchange.handshake.finish(&buffer[..len])?);
             }
         }
     };
-    let output = timeout(HANDSHAKE_TIMEOUT, exchange)
+    let output = timeout(HANDSHAKE_TIMEOUT, exchange_future)
         .await
         .map_err(|_| ClientError::HandshakeTimeout)??;
     metrics.record_handshake_rtt(started.elapsed());
@@ -205,42 +243,59 @@ async fn run_owner(
 ) {
     let mut active_path = config.server_addr;
     let mut pending: Option<PendingOutbound> = None;
-    let mut receive_high: Option<(SessionId, u64)> = None;
-    let mut last_sent_at = None;
+    let mut background: Option<BackgroundHandshake> = None;
+    let mut last_sent_at: Option<Instant> = None;
     let mut timer = tokio::time::interval(KEEPALIVE_TICK);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut buffer = vec![0; MAX_DATAGRAM_LEN];
 
     loop {
-        if session.is_closed() {
-            if pending.take().is_some() {
-                metrics.add_packets_lost(1);
-            }
-            match perform_handshake(&socket, active_path, &config.profile, &metrics).await {
-                Ok(output) => match Session::with_limits(output, config.limits, now()) {
-                    Ok(fresh) => {
-                        session = fresh;
-                        metrics.add_reconnect();
-                        receive_high = None;
-                        last_sent_at = None;
-                    }
-                    Err(_) => break,
-                },
+        if session.is_closed() && pending.take().is_some() {
+            metrics.add_packets_lost(1);
+        }
+        if background.is_none() && session.is_closed() {
+            let exchange = match HandshakeExchange::new(&config.profile, active_path) {
+                Ok(exchange) => exchange,
                 Err(_) => break,
-            }
+            };
+            background = Some(BackgroundHandshake {
+                exchange,
+                purpose: HandshakePurpose::Reconnect,
+            });
+        } else if background.is_none() && pending.is_none() && session.rekey_due(now()) {
+            let exchange = match HandshakeExchange::new(&config.profile, active_path) {
+                Ok(exchange) => exchange,
+                Err(_) => break,
+            };
+            background = Some(BackgroundHandshake {
+                exchange,
+                purpose: HandshakePurpose::Rekey,
+            });
         }
 
-        if pending.is_none() && session.rekey_due(now()) {
-            match perform_handshake(&socket, active_path, &config.profile, &metrics).await {
-                Ok(output) => {
-                    if session.rotate(output, now()).is_err() {
-                        break;
-                    }
-                    receive_high = None;
-                    last_sent_at = None;
+        if background
+            .as_ref()
+            .is_some_and(|background| background.exchange.needs_send)
+        {
+            let sent = {
+                let exchange = &background.as_ref().expect("handshake exists").exchange;
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    result = socket.send_to(&exchange.request, exchange.target) => result,
+                }
+            };
+            match sent {
+                Ok(sent) => {
+                    metrics.add_bytes_out(sent);
+                    background
+                        .as_mut()
+                        .expect("handshake exists")
+                        .exchange
+                        .needs_send = false;
                 }
                 Err(_) => break,
             }
+            continue;
         }
 
         let deadline = pending.as_ref().map(|packet| packet.deadline);
@@ -250,60 +305,104 @@ async fn run_owner(
                 None => std::future::pending::<()>().await,
             }
         };
+        let handshake_deadline = background
+            .as_ref()
+            .map(|background| background.exchange.deadline());
+        let handshake_wait = async move {
+            match handshake_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             _ = &mut shutdown => break,
+            () = handshake_wait, if handshake_deadline.is_some() => break,
             received = socket.recv_from(&mut buffer) => {
                 let Ok((len, source)) = received else {
                     break;
                 };
                 metrics.add_bytes_in(len);
-                let Ok(frame) = DataFrame::decode(&buffer[..len]) else {
-                    continue;
-                };
-                let received_at = now();
-                let Ok(event) = session.open_data(&frame, received_at) else {
-                    continue;
-                };
+                if let Ok(frame) = DataFrame::decode(&buffer[..len]) {
+                    let received_at = now();
+                    if let Ok(event) = session.open_data(&frame, received_at) {
+                        if source != active_path {
+                            active_path = source;
+                            metrics.add_reconnect();
+                        }
+                        if let Some(sent_at) = last_sent_at.take() {
+                            if let Some(rtt) = received_at.checked_duration_since(sent_at) {
+                                metrics.record_rtt(rtt);
+                                session.congestion_mut().on_ack_sample(PathSample {
+                                    rtt,
+                                    loss: 0.0,
+                                    now: received_at,
+                                });
+                            }
+                        }
 
-                let previous = receive_high.filter(|(id, _)| *id == frame.session_id);
-                let lost = previous.map_or(frame.counter, |(_, high)| {
-                    frame.counter.saturating_sub(high).saturating_sub(1)
-                });
-                let high = previous.map_or(frame.counter, |(_, high)| high.max(frame.counter));
-                receive_high = Some((frame.session_id, high));
-                if lost > 0 {
-                    metrics.add_packets_lost(lost);
-                }
-                let loss = if lost == 0 {
-                    0.0
-                } else {
-                    lost as f64 / (lost + 1) as f64
-                };
-
-                if source != active_path {
-                    active_path = source;
-                    metrics.add_reconnect();
-                }
-                if let Some(sent_at) = last_sent_at {
-                    if let Some(rtt) = received_at.checked_duration_since(sent_at) {
-                        metrics.record_rtt(rtt);
-                        session.congestion_mut().on_ack_sample(PathSample {
-                            rtt,
-                            loss,
-                            now: received_at,
-                        });
+                        if let SessionEvent::IpPacket(packet) = event {
+                            if incoming.try_send(packet).is_err() {
+                                metrics.add_packets_lost(1);
+                            }
+                        }
+                        continue;
                     }
                 }
 
-                if let SessionEvent::IpPacket(packet) = event {
-                    if incoming.try_send(packet).is_err() {
-                        metrics.add_packets_lost(1);
-                        session.congestion_mut().on_loss(received_at);
+                if background.as_ref().is_none_or(|background| {
+                    background.exchange.target != source
+                }) {
+                    continue;
+                }
+                let Ok(hello) = ServerHello::decode(&buffer[..len]) else {
+                    continue;
+                };
+                if hello.noise_message.is_empty() {
+                    let exchange = &mut background
+                        .as_mut()
+                        .expect("handshake exists")
+                        .exchange;
+                    if exchange.retried {
+                        break;
+                    }
+                    match exchange.handshake.retry(&buffer[..len]) {
+                        Ok(request) => {
+                            exchange.request = request;
+                            exchange.retried = true;
+                            exchange.needs_send = true;
+                        }
+                        Err(_) => break,
+                    }
+                    continue;
+                }
+
+                let current = background.take().expect("handshake exists");
+                let handshake_rtt = current.exchange.started.elapsed();
+                let output = match current.exchange.handshake.finish(&buffer[..len]) {
+                    Ok(output) => output,
+                    Err(_) => break,
+                };
+                metrics.record_handshake_rtt(handshake_rtt);
+                if pending.take().is_some() {
+                    metrics.add_packets_lost(1);
+                }
+                last_sent_at = None;
+                if current.purpose == HandshakePurpose::Rekey && !session.is_closed() {
+                    if session.rotate(output, now()).is_err() {
+                        break;
+                    }
+                } else {
+                    match Session::with_limits(output, config.limits, now()) {
+                        Ok(fresh) => {
+                            session = fresh;
+                            metrics.add_reconnect();
+                        }
+                        Err(_) => break,
                     }
                 }
             }
-            packet = outgoing.recv(), if deadline.is_none() => {
+            packet = outgoing.recv(), if deadline.is_none() && !session.is_closed() => {
                 let Some(packet) = packet else {
                     break;
                 };
@@ -326,7 +425,7 @@ async fn run_owner(
                     Err(_) => metrics.add_packets_lost(1),
                 }
             }
-            () = send_wait, if deadline.is_some() => {
+            () = send_wait, if deadline.is_some() && !session.is_closed() => {
                 let Some(packet) = pending.take() else {
                     continue;
                 };
@@ -337,10 +436,7 @@ async fn run_owner(
                         session.congestion_mut().on_sent(sent as u64, sent_at);
                         last_sent_at = Some(sent_at);
                     }
-                    Err(_) => {
-                        metrics.add_packets_lost(1);
-                        session.congestion_mut().on_loss(now());
-                    }
+                    Err(_) => metrics.add_packets_lost(1),
                 }
             }
             _ = timer.tick() => {
@@ -359,7 +455,6 @@ async fn run_owner(
                             Err(_) => metrics.add_packets_lost(1),
                         }
                     }
-                    Ok(Some(SessionEvent::Closed)) => {}
                     Ok(_) => {}
                     Err(_) => break,
                 }

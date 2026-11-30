@@ -8,10 +8,13 @@ const NO_RTT: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClientMetrics {
+    /// Latest heuristic path RTT, sampled at most once per outbound datagram.
+    /// This is not a delivery acknowledgement or an exact round-trip measurement.
     pub rtt: Option<Duration>,
     pub handshake_rtt: Option<Duration>,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    /// Exact local send/ingress-drop count. Network gaps and reordering are not included.
     pub packets_lost: u64,
     pub reconnects: u64,
     pub transport: TransportMode,
