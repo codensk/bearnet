@@ -140,12 +140,12 @@ git commit -m "feat: add BearNet data framing and replay protection"
 - Produces: `HandshakeActivation::{ClientReady,ServerPendingTransportProof}`; server output is pending and must not be installed as active before Task 4's first authenticated data frame.
 - Produces: `ClientHandshake::start(server_public: PublicKey, client: IdentityKeyPair) -> Result<(Self, Vec<u8>)>`.
 - Produces: `ServerHandshake::accept_from(source: SocketAddr, message: &[u8], registry: &dyn ProfileRegistry, cookie: Option<Cookie>) -> Result<HandshakeStep>`.
-- Produces: `HandshakeRateLimiter` with global challenge throttling and bounded per-source Noise-attempt throttling; unverified sources never allocate per-source entries.
+- Produces: `HandshakeRateLimiter` with global challenge throttling, an independent global Noise-attempt gate and bounded per-source Noise-attempt throttling; unverified sources never allocate per-source entries. Source-table eviction is stale-only and must never reset an active source's allowance.
 - Produces: `CookieIssuer::{issue,verify}` with rotation and source-address binding; `ProfileRegistry::{server_identity,profile_by_public_key}`.
 
 - [ ] **Step 1: Write failing mutual-authentication and cookie tests**
 
-Test successful handshake with two distinct registered profiles, unknown client key, wrong server key, replayed client hello, modified ciphertext, expired cookie, changed source IP/port, and cookie-free acceptance only while server load policy permits. Assert every unauthenticated response length is `<=` request length and server handshake state has a fixed cap. Replay the oldest request after replay-cache capacity eviction and TTL expiry and assert the result is only `ServerPendingTransportProof`, never activation or replacement of an active session. Test global challenge overload and per-source Noise-attempt overload with deterministic time; spoofed unverified sources must not create per-source entries.
+Test successful handshake with two distinct registered profiles, unknown client key, wrong server key, replayed client hello, modified ciphertext, expired cookie, changed source IP/port, and cookie-free acceptance only while server load policy permits. Assert every unauthenticated response length is `<=` request length and server handshake state has a fixed cap. Replay the oldest request after replay-cache capacity eviction and TTL expiry and assert the result is only `ServerPendingTransportProof`, never activation or replacement of an active session. Test global challenge overload, global Noise-attempt overload and per-source Noise-attempt overload with deterministic time; spoofed unverified sources must not create per-source entries. A source limited, evicted through churn and reinserted must not receive a fresh allowance prematurely.
 
 - [ ] **Step 2: Run handshake tests to verify failure**
 
@@ -154,7 +154,7 @@ Expected: FAIL because handshake types are not implemented.
 
 - [ ] **Step 3: Implement Noise IK and cookie policy with Snow**
 
-Keep all primitive operations in Snow and maintained crypto crates. Bind cookies to a rotating server secret, source IP/port, client nonce and short expiry. Store no per-source state for cookie verification. Implement bounded global/per-source rate limiting before challenge responses and Noise operations; allocate per-source limiter entries only after cookie verification or explicit cookieless policy. Mark every server handshake output `ServerPendingTransportProof`; replay-cache eviction/TTL must never itself activate or replace a session. Add handshake messages, activation semantics and test vectors to the protocol spec; log only profile UUID after authentication, never keys or Noise payloads.
+Keep all primitive operations in Snow and maintained crypto crates. Bind cookies to a rotating server secret, source IP/port, client nonce and short expiry. Store no per-source state for cookie verification. Implement bounded global challenge and global/per-source Noise-attempt rate limiting before responses and Noise operations; allocate per-source limiter entries only after cookie verification or explicit cookieless policy. Evict only stale source windows, reject new sources when all entries are active, and ensure table churn cannot reset allowances or bypass the independent global Noise gate. Mark every server handshake output `ServerPendingTransportProof`; replay-cache eviction/TTL must never itself activate or replace a session. Add handshake messages, activation semantics and test vectors to the protocol spec; log only profile UUID after authentication, never keys or Noise payloads.
 
 - [ ] **Step 4: Run all protocol tests**
 
