@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document fixes the ClientHello, ServerHello, and data-frame binary formats and the replay-window rules implemented by `bearnet-protocol`. Noise handshake processing, cookie generation and verification, AEAD, and session state are separate layers. The codecs treat Noise messages and ciphertext as opaque bytes; they do not implement cryptography.
+This document fixes the ClientHello, ServerHello, Noise IK handshake, stateless cookie, data-frame binary formats, and replay-window rules implemented by `bearnet-protocol`. Data-frame AEAD and session state are separate layers. The codecs treat Noise messages and ciphertext as opaque bytes; the handshake layer authenticates and processes the Noise messages described below.
 
 BearNet v1 uses `PROTOCOL_VERSION = 1`, `CIPHER_SUITE = 1`, and the Noise name `Noise_IK_25519_ChaChaPoly_BLAKE2s`. There is no ASCII protocol magic. All multibyte integers are unsigned and big-endian. Fields are not padded or aligned beyond their encoded order.
 
@@ -30,7 +30,7 @@ The profile identifier is not a clear-text hello field. Profile identity must be
 
 ## Cookie and empty Noise messages
 
-A 32-byte cookie is the complete cookie field; there is no separately encoded cookie algorithm or timestamp. Cookie construction, address binding, expiry, and validation belong to the handshake layer.
+A 32-byte cookie is the complete cookie field; there is no separately encoded cookie algorithm identifier. Its expiry and authentication-tag encoding is normative in the stateless cookie section below.
 
 ClientHello always contains a non-empty Noise message. ServerHello may contain an empty Noise message only when a 32-byte cookie is present; this is the stateless cookie-challenge form. A ServerHello with neither a cookie nor a Noise message is invalid. A ServerHello containing both a cookie and a non-empty Noise message is syntactically valid.
 
@@ -49,6 +49,69 @@ Decoders apply these rules before allocating storage for a variable-length field
 7. The empty-Noise rules above are enforced by both encoding and decoding.
 
 Encoders apply the same field and size rules. They validate before modifying the caller's output buffer. Decode failures never produce an application response by themselves; transport policy determines whether a packet is silently discarded or is eligible for a cookie challenge.
+
+## Noise IK handshake
+
+The handshake uses exactly `Noise_IK_25519_ChaChaPoly_BLAKE2s` through Snow. No other Noise pattern, DH, cipher, hash, or application KDF is defined. X25519 identity keys are 32 bytes. The client knows the server public key in advance; the server registry maps each registered client public key to a `ProfileId`.
+
+The Noise prologue is the following 42-byte binary sequence, with no ASCII magic:
+
+| Field | Size |
+| --- | ---: |
+| `PROTOCOL_VERSION` (`0x01`) | 1 byte |
+| `CIPHER_SUITE` (`0x01`) | 1 byte |
+| `session_id`, big-endian | 8 bytes |
+| `client_nonce` | 32 bytes |
+
+The handshake layer generates `session_id` as a random 64-bit value and `client_nonce` as 32 random bytes. Both outer hello fields are therefore authenticated by the Noise transcript.
+
+1. `ClientHandshake::start` writes Noise IK message 1 with an empty payload and no cookie. Message 1 is exactly 96 Noise bytes: a 32-byte ephemeral key, a 48-byte encrypted static key, and a 16-byte encrypted empty-payload tag. The initial ClientHello is 143 bytes.
+2. If a cookie is required, the server does not build Noise state. It returns cookie-challenge metadata only after checking that message 1 has the exact 96-byte IK shape. The transport issues a cookie and sends a 79-byte ServerHello with that cookie and an empty Noise field. Thus the challenge is always smaller than the 143-byte request. Other malformed packets and all handshake errors are silently discarded by transport policy.
+3. The client validates the challenge's echoed session ID and nonce, then sends a ClientHello with the same 96 Noise bytes and the 32-byte cookie. The retry is 175 bytes. Replaying the challenge does not advance the client's Noise state.
+4. After stateless cookie verification, or immediately when the server's load policy explicitly permits cookie-free handshakes, the server reads message 1. An empty decrypted payload is required. The server looks up the decrypted client static public key in `ProfileRegistry`; an unknown key is rejected without a response.
+5. The server writes Noise IK message 2 with a 16-byte profile UUID payload. Message 2 is exactly 64 Noise bytes: a 32-byte ephemeral key and a 32-byte encrypted payload. The final ServerHello has no cookie and is 111 bytes. The profile UUID and client static key are never intentionally sent in clear text. The client requires this exact payload length and the original session ID and nonce.
+
+After message 2, both sides perform the Noise `Split()` operation once through Snow's raw-split API. If the resulting initiator and responder keys are `k1` and `k2`, the client's `send_key` is `k1`, its `receive_key` is `k2`, the server's `send_key` is `k2`, and its `receive_key` is `k1`. These are the `HandshakeOutput` keys consumed by the session layer; there is no additional key derivation. The raw-split operation is not a transport encryption operation and does not consume a data-plane counter.
+
+The server allocates no half-open Noise state for a cookie challenge. After a successful response it retains the authenticated 32-byte client nonce in a replay history. A repeated nonce is rejected without a response. The default history holds at most 1,024 entries for up to 300 seconds; a custom nonzero capacity is fixed at construction. The oldest entry is evicted when the fixed capacity is reached. Verification cookies use no per-source state, and this replay history is global rather than per-source. Logging, where added by a caller, may include the profile UUID only after successful authentication and must not include private keys, session keys, cookie secrets, or Noise payloads.
+
+### Handshake size vectors
+
+These normative sizes cover the v1 messages with the payloads above:
+
+| Message | Cookie bytes | Noise bytes | Complete bytes |
+| --- | ---: | ---: | ---: |
+| Initial ClientHello | 0 | 96 | 143 |
+| Cookie-challenge ServerHello | 32 | 0 | 79 |
+| Retried ClientHello | 32 | 96 | 175 |
+| Final ServerHello | 0 | 64 | 111 |
+
+## Stateless anti-amplification cookie
+
+A cookie has two fields:
+
+| Field | Size | Encoding |
+| --- | ---: | --- |
+| `expires_at` | 8 bytes | Big-endian unsigned Unix seconds; valid only while the current whole second is strictly less than this value |
+| `tag` | 24 bytes | Keyed BLAKE2s-192 output |
+
+The issuer holds one 32-byte current secret and at most one previous secret. Rotation replaces the current secret and demotes the old current secret to previous; a second rotation forgets the oldest secret. Verification tries both retained secrets and never stores source addresses, issued cookies, replay entries, or other per-source state. The configured lifetime must be short; the compatibility vector uses 30 seconds.
+
+The BLAKE2s key is the retained 32-byte secret. Its input is the concatenation of these fields, in order, with no padding:
+
+| Field | Size | Encoding |
+| --- | ---: | --- |
+| `PROTOCOL_VERSION` | 1 byte | `0x01` |
+| `expires_at` | 8 bytes | Same big-endian value as the cookie |
+| `session_id` | 8 bytes | Big-endian |
+| `client_nonce` | 32 bytes | Exact ClientHello nonce |
+| `address_family` | 1 byte | `0x04` for IPv4 or `0x06` for IPv6 |
+| `source_ip` | 4 or 16 bytes | IPv4 octets or IPv6 octets in network order |
+| `source_port` | 2 bytes | Big-endian |
+
+Verification first authenticates the complete cookie and all bindings in constant-time MAC verification. Only then does it apply expiry policy. A cookie is rejected if it is expired or if its expiry is later than the current time plus the configured lifetime. The returned `Cookie` proves only the exact source IP/port, session ID, nonce, expiry, and secret generation supplied to `verify`; callers must not treat an unverified wire cookie as authenticated.
+
+When `ServerHandshake` requires a cookie, an absent cookie produces only the specified challenge metadata for a well-shaped initial hello. A hello that contains a cookie without corresponding verified `Cookie` input is rejected. If a verified `Cookie` is supplied, its 32 bytes must exactly equal the hello's cookie. Cookie-free Noise processing is permitted only under the explicit `AllowCookieless` policy. Every unauthenticated response must be no larger than its request; the fixed challenge shape above satisfies this, and transports must drop rather than encode any error or nonconforming response.
 
 ## Data frames
 
@@ -77,4 +140,4 @@ Replay validation has two phases:
 
 ## Compatibility vectors
 
-The normative examples are `crates/protocol/tests/vectors/client-hello.json` and `crates/protocol/tests/vectors/server-hello.json`. Each vector specifies decoded fields independently and the exact complete wire encoding in hexadecimal. Implementations must reproduce those bytes exactly and reject mutations covered by the codec tests.
+The normative wire examples are `crates/protocol/tests/vectors/client-hello.json` and `crates/protocol/tests/vectors/server-hello.json`. Each hello vector specifies decoded fields independently and the exact complete wire encoding in hexadecimal. `crates/protocol/tests/vectors/cookie.json` fixes a test-only secret, source, session ID, nonce, issue/expiry times, complete MAC input, and expected 32-byte cookie. These values are public compatibility fixtures, never production credentials. The handshake size vectors above are normative for the fixed IK payloads. Implementations must reproduce those bytes and sizes exactly and reject mutations covered by the codec, handshake, and cookie tests.

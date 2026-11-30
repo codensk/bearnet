@@ -6,6 +6,11 @@ pub enum Error {
     Oversized,
     UnknownVersion,
     InvalidField,
+    Handshake,
+    UnknownProfile,
+    Replay,
+    InvalidCookie,
+    CookieExpired,
 }
 
 impl fmt::Display for Error {
@@ -15,6 +20,11 @@ impl fmt::Display for Error {
             Self::Oversized => "message exceeds the protocol size limit",
             Self::UnknownVersion => "unknown protocol version",
             Self::InvalidField => "invalid protocol field",
+            Self::Handshake => "Noise handshake failed",
+            Self::UnknownProfile => "client public key is not registered",
+            Self::Replay => "handshake was already accepted",
+            Self::InvalidCookie => "cookie authentication failed",
+            Self::CookieExpired => "cookie has expired",
         };
         formatter.write_str(message)
     }

@@ -1,0 +1,378 @@
+use crate::{
+    ClientHello, Cookie, Error, ProfileId, Result, ServerHello, SessionId, CIPHER_SUITE,
+    CLIENT_NONCE_LEN, MAX_NOISE_MESSAGE_LEN, PROTOCOL_VERSION,
+};
+use rand::{rngs::OsRng, TryRngCore};
+use snow::{params::NoiseParams, Builder, HandshakeState};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+    num::NonZeroUsize,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub const NOISE_PROTOCOL_NAME: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+pub const DEFAULT_HANDSHAKE_STATE_CAPACITY: usize = 1_024;
+
+const PROFILE_PAYLOAD_LEN: usize = 16;
+const CLIENT_IK_NOISE_LEN: usize = 96;
+const PROLOGUE_LEN: usize = 2 + 8 + CLIENT_NONCE_LEN;
+const REPLAY_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+pub struct IdentityKeyPair {
+    private: Zeroizing<Vec<u8>>,
+    public: PublicKey,
+}
+
+impl IdentityKeyPair {
+    pub fn generate() -> Result<Self> {
+        let keypair = Builder::new(noise_params()?)
+            .generate_keypair()
+            .map_err(|_| Error::Handshake)?;
+        let public = PublicKey(
+            keypair
+                .public
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Handshake)?,
+        );
+        if keypair.private.len() != 32 {
+            return Err(Error::Handshake);
+        }
+
+        Ok(Self {
+            private: Zeroizing::new(keypair.private),
+            public,
+        })
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        self.public
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PublicKey([u8; 32]);
+
+impl PublicKey {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn from_slice(bytes: &[u8]) -> Result<Self> {
+        Ok(Self(bytes.try_into().map_err(|_| Error::Handshake)?))
+    }
+}
+
+pub trait ProfileRegistry {
+    fn server_identity(&self) -> &IdentityKeyPair;
+    fn profile_by_public_key(&self, public_key: &PublicKey) -> Option<ProfileId>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CookiePolicy {
+    AllowCookieless,
+    RequireCookie,
+}
+
+pub struct HandshakeOutput {
+    pub session_id: SessionId,
+    pub send_key: [u8; 32],
+    pub receive_key: [u8; 32],
+    pub profile_id: ProfileId,
+}
+
+impl fmt::Debug for HandshakeOutput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HandshakeOutput")
+            .field("session_id", &self.session_id)
+            .field("profile_id", &self.profile_id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub enum HandshakeStep {
+    CookieRequired {
+        session_id: SessionId,
+        client_nonce: [u8; CLIENT_NONCE_LEN],
+    },
+    Complete {
+        response: Vec<u8>,
+        output: HandshakeOutput,
+    },
+}
+
+pub struct ClientHandshake {
+    state: HandshakeState,
+    session_id: SessionId,
+    client_nonce: [u8; CLIENT_NONCE_LEN],
+    first_noise_message: Vec<u8>,
+}
+
+impl ClientHandshake {
+    pub fn start(server_public: PublicKey, client: IdentityKeyPair) -> Result<(Self, Vec<u8>)> {
+        let mut session_id = [0; 8];
+        let mut client_nonce = [0; CLIENT_NONCE_LEN];
+        OsRng
+            .try_fill_bytes(&mut session_id)
+            .map_err(|_| Error::Handshake)?;
+        OsRng
+            .try_fill_bytes(&mut client_nonce)
+            .map_err(|_| Error::Handshake)?;
+        let session_id = SessionId(u64::from_be_bytes(session_id));
+        let prologue = prologue(session_id, &client_nonce);
+
+        let mut state = Builder::new(noise_params()?)
+            .local_private_key(&client.private)
+            .map_err(|_| Error::Handshake)?
+            .remote_public_key(server_public.as_bytes())
+            .map_err(|_| Error::Handshake)?
+            .prologue(&prologue)
+            .map_err(|_| Error::Handshake)?
+            .build_initiator()
+            .map_err(|_| Error::Handshake)?;
+        let first_noise_message = write_noise(&mut state, &[])?;
+        let hello = ClientHello {
+            session_id,
+            client_nonce,
+            cookie: None,
+            noise_message: first_noise_message.clone(),
+        };
+        let mut message = Vec::new();
+        hello.encode(&mut message)?;
+
+        Ok((
+            Self {
+                state,
+                session_id,
+                client_nonce,
+                first_noise_message,
+            },
+            message,
+        ))
+    }
+
+    pub fn retry(&self, challenge: &[u8]) -> Result<Vec<u8>> {
+        let challenge = ServerHello::decode(challenge)?;
+        if challenge.session_id != self.session_id
+            || challenge.client_nonce != self.client_nonce
+            || !challenge.noise_message.is_empty()
+        {
+            return Err(Error::InvalidField);
+        }
+        let Some(cookie) = challenge.cookie else {
+            return Err(Error::InvalidCookie);
+        };
+        let retry = ClientHello {
+            session_id: self.session_id,
+            client_nonce: self.client_nonce,
+            cookie: Some(cookie),
+            noise_message: self.first_noise_message.clone(),
+        };
+        let mut message = Vec::new();
+        retry.encode(&mut message)?;
+        Ok(message)
+    }
+
+    pub fn finish(mut self, message: &[u8]) -> Result<HandshakeOutput> {
+        let hello = ServerHello::decode(message)?;
+        if hello.session_id != self.session_id
+            || hello.client_nonce != self.client_nonce
+            || hello.cookie.is_some()
+            || hello.noise_message.is_empty()
+        {
+            return Err(Error::InvalidField);
+        }
+
+        let mut payload = vec![0; MAX_NOISE_MESSAGE_LEN];
+        let payload_len = self
+            .state
+            .read_message(&hello.noise_message, &mut payload)
+            .map_err(|_| Error::Handshake)?;
+        if payload_len != PROFILE_PAYLOAD_LEN {
+            return Err(Error::Handshake);
+        }
+        let profile_id = ProfileId(Uuid::from_bytes(
+            payload[..PROFILE_PAYLOAD_LEN]
+                .try_into()
+                .map_err(|_| Error::Handshake)?,
+        ));
+        let (send_key, receive_key) = self.state.dangerously_get_raw_split();
+
+        Ok(HandshakeOutput {
+            session_id: self.session_id,
+            send_key,
+            receive_key,
+            profile_id,
+        })
+    }
+}
+
+pub struct ServerHandshake {
+    cookie_policy: CookiePolicy,
+    replay: ReplayHistory,
+}
+
+impl ServerHandshake {
+    pub fn new(cookie_policy: CookiePolicy) -> Self {
+        Self::with_state_capacity(
+            cookie_policy,
+            NonZeroUsize::new(DEFAULT_HANDSHAKE_STATE_CAPACITY)
+                .expect("default handshake state capacity is nonzero"),
+        )
+    }
+
+    pub fn with_state_capacity(cookie_policy: CookiePolicy, capacity: NonZeroUsize) -> Self {
+        Self {
+            cookie_policy,
+            replay: ReplayHistory {
+                capacity,
+                seen: HashSet::new(),
+                order: VecDeque::new(),
+            },
+        }
+    }
+
+    pub fn state_len(&self) -> usize {
+        self.replay.seen.len()
+    }
+
+    pub fn state_capacity(&self) -> usize {
+        self.replay.capacity.get()
+    }
+
+    pub fn accept(
+        &mut self,
+        message: &[u8],
+        registry: &dyn ProfileRegistry,
+        cookie: Option<Cookie>,
+    ) -> Result<HandshakeStep> {
+        let hello = ClientHello::decode(message)?;
+        if hello.noise_message.len() != CLIENT_IK_NOISE_LEN {
+            return Err(Error::Handshake);
+        }
+        if self.replay.contains(&hello.client_nonce) {
+            return Err(Error::Replay);
+        }
+        if let Some(cookie) = cookie {
+            if hello.cookie.as_ref() != Some(cookie.as_bytes()) {
+                return Err(Error::InvalidCookie);
+            }
+        } else if self.cookie_policy == CookiePolicy::RequireCookie {
+            if hello.cookie.is_some() {
+                return Err(Error::InvalidCookie);
+            }
+            return Ok(HandshakeStep::CookieRequired {
+                session_id: hello.session_id,
+                client_nonce: hello.client_nonce,
+            });
+        }
+
+        let prologue = prologue(hello.session_id, &hello.client_nonce);
+        let identity = registry.server_identity();
+        let mut state = Builder::new(noise_params()?)
+            .local_private_key(&identity.private)
+            .map_err(|_| Error::Handshake)?
+            .prologue(&prologue)
+            .map_err(|_| Error::Handshake)?
+            .build_responder()
+            .map_err(|_| Error::Handshake)?;
+        let mut payload = vec![0; MAX_NOISE_MESSAGE_LEN];
+        let payload_len = state
+            .read_message(&hello.noise_message, &mut payload)
+            .map_err(|_| Error::Handshake)?;
+        if payload_len != 0 {
+            return Err(Error::Handshake);
+        }
+
+        let remote_static = state.get_remote_static().ok_or(Error::Handshake)?;
+        let client_public = PublicKey::from_slice(remote_static)?;
+        let profile_id = registry
+            .profile_by_public_key(&client_public)
+            .ok_or(Error::UnknownProfile)?;
+        let response_noise = write_noise(&mut state, profile_id.0.as_bytes())?;
+        let response = ServerHello {
+            session_id: hello.session_id,
+            client_nonce: hello.client_nonce,
+            cookie: None,
+            noise_message: response_noise,
+        };
+        let mut response_message = Vec::new();
+        response.encode(&mut response_message)?;
+        let (initiator_key, responder_key) = state.dangerously_get_raw_split();
+        self.replay.insert(hello.client_nonce);
+
+        Ok(HandshakeStep::Complete {
+            response: response_message,
+            output: HandshakeOutput {
+                session_id: hello.session_id,
+                send_key: responder_key,
+                receive_key: initiator_key,
+                profile_id,
+            },
+        })
+    }
+}
+
+struct ReplayHistory {
+    capacity: NonZeroUsize,
+    seen: HashSet<[u8; CLIENT_NONCE_LEN]>,
+    order: VecDeque<([u8; CLIENT_NONCE_LEN], Instant)>,
+}
+
+impl ReplayHistory {
+    fn contains(&mut self, nonce: &[u8; CLIENT_NONCE_LEN]) -> bool {
+        self.prune();
+        self.seen.contains(nonce)
+    }
+
+    fn insert(&mut self, nonce: [u8; CLIENT_NONCE_LEN]) {
+        self.prune();
+        while self.seen.len() >= self.capacity.get() {
+            let Some((oldest, _)) = self.order.pop_front() else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        if self.seen.insert(nonce) {
+            self.order.push_back((nonce, Instant::now()));
+        }
+    }
+
+    fn prune(&mut self) {
+        while let Some((nonce, inserted)) = self.order.front() {
+            if inserted.elapsed() < REPLAY_TTL {
+                break;
+            }
+            let nonce = *nonce;
+            self.order.pop_front();
+            self.seen.remove(&nonce);
+        }
+    }
+}
+
+fn noise_params() -> Result<NoiseParams> {
+    NOISE_PROTOCOL_NAME.parse().map_err(|_| Error::Handshake)
+}
+
+fn prologue(session_id: SessionId, client_nonce: &[u8; CLIENT_NONCE_LEN]) -> [u8; PROLOGUE_LEN] {
+    let mut prologue = [0; PROLOGUE_LEN];
+    prologue[0] = PROTOCOL_VERSION;
+    prologue[1] = CIPHER_SUITE;
+    prologue[2..10].copy_from_slice(&session_id.0.to_be_bytes());
+    prologue[10..].copy_from_slice(client_nonce);
+    prologue
+}
+
+fn write_noise(state: &mut HandshakeState, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut message = vec![0; MAX_NOISE_MESSAGE_LEN];
+    let len = state
+        .write_message(payload, &mut message)
+        .map_err(|_| Error::Handshake)?;
+    message.truncate(len);
+    Ok(message)
+}

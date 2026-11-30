@@ -1,13 +1,21 @@
 mod codec;
+mod cookie;
 mod error;
 mod frame;
 mod ids;
+mod noise;
 mod replay;
 
 pub use codec::{ClientHello, ServerHello};
+pub use cookie::{Cookie, CookieIssuer};
 pub use error::{Error, Result};
 pub use frame::DataFrame;
 pub use ids::{ProfileId, SessionId};
+pub use noise::{
+    ClientHandshake, CookiePolicy, HandshakeOutput, HandshakeStep, IdentityKeyPair,
+    ProfileRegistry, PublicKey, ServerHandshake, DEFAULT_HANDSHAKE_STATE_CAPACITY,
+    NOISE_PROTOCOL_NAME,
+};
 pub use replay::{ReplayError, ReplayWindow};
 
 pub const PROTOCOL_VERSION: u8 = 1;
