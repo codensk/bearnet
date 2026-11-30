@@ -12,7 +12,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const REPORT_VERSION: u32 = 1;
+const REPORT_VERSION: u32 = 2;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MIN_FORMAL_LINK_BITS_PER_SECOND: u64 = 2_500_000_000;
 const MIN_FORMAL_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -32,6 +32,7 @@ struct LoadConfig {
     mtu_bytes: u32,
     cipher: String,
     streams: u32,
+    offered_bits_per_second: u64,
     duration_seconds: u64,
     target_bits_per_second: u64,
 }
@@ -68,6 +69,14 @@ struct PublicRegistry {
     profiles: Vec<PublicProfile>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum MeasurementStatus {
+    Measured,
+    NotMeasured,
+    Unverified,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawResults {
@@ -75,35 +84,61 @@ struct RawResults {
     throughput: Throughput,
     loss: Loss,
     rtt_microseconds: Option<u64>,
-    memory_bytes: u64,
+    rtt_status: MeasurementStatus,
+    rtt_scope: Option<String>,
+    memory_bytes: Option<u64>,
+    memory_status: MeasurementStatus,
+    memory_by_host: Vec<HostMemory>,
     samples: Vec<MetricSample>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Throughput {
-    forward_bits_per_second: u64,
-    reverse_bits_per_second: u64,
-    forward_bytes: u64,
-    reverse_bytes: u64,
+    forward_bits_per_second: Option<u64>,
+    reverse_bits_per_second: Option<u64>,
+    forward_bytes: Option<u64>,
+    reverse_bytes: Option<u64>,
+    forward_status: MeasurementStatus,
+    reverse_status: MeasurementStatus,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Loss {
-    packets: u64,
-    basis_points: u64,
+    packets: Option<u64>,
+    basis_points: Option<u64>,
+    status: MeasurementStatus,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HostMemory {
+    host: String,
+    role: String,
+    memory_bytes: Option<u64>,
+    status: MeasurementStatus,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HostMemorySample {
+    host: String,
+    role: String,
+    memory_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MetricSample {
     elapsed_seconds: u64,
-    forward_bits_per_second: u64,
-    reverse_bits_per_second: u64,
-    forward_bytes: u64,
-    reverse_bytes: u64,
-    memory_bytes: u64,
+    duration_microseconds: Option<u64>,
+    forward_bits_per_second: Option<u64>,
+    reverse_bits_per_second: Option<u64>,
+    forward_bytes: Option<u64>,
+    reverse_bytes: Option<u64>,
+    memory_bytes: Option<u64>,
+    memory_by_host: Vec<HostMemorySample>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -132,6 +167,7 @@ struct ReportConfiguration<'a> {
     mtu_bytes: u32,
     cipher: &'a str,
     streams: u32,
+    offered_bits_per_second: u64,
     profiles: usize,
     duration_seconds: u64,
     target_bits_per_second: u64,
@@ -147,7 +183,11 @@ struct BenchmarkReport<'a> {
     throughput: &'a Throughput,
     loss: &'a Loss,
     rtt_microseconds: Option<u64>,
-    memory_bytes: u64,
+    rtt_status: MeasurementStatus,
+    rtt_scope: &'a Option<String>,
+    memory_bytes: Option<u64>,
+    memory_status: MeasurementStatus,
+    memory_by_host: &'a [HostMemory],
     samples: &'a [MetricSample],
 }
 
@@ -161,12 +201,18 @@ fn load_config(path: &Path) -> Result<LoadConfig, String> {
     let last_address = u32::from(config.first_tunnel_ipv4)
         .checked_add(config.profiles.saturating_sub(1) as u32)
         .ok_or_else(|| "profile tunnel address range overflows IPv4".to_owned())?;
+    let offered_divisor = (config.profiles as u64).saturating_mul(config.streams as u64);
     if config.version != 1
         || !(1..=100).contains(&config.profiles)
         || !matches!(config.mode.as_str(), "namespace-smoke" | "distributed")
         || !(1280..=65_517).contains(&config.mtu_bytes)
         || config.cipher != EXPECTED_CIPHER
         || config.streams == 0
+        || config.offered_bits_per_second == 0
+        || offered_divisor == 0
+        || !config
+            .offered_bits_per_second
+            .is_multiple_of(offered_divisor)
         || config.duration_seconds == 0
         || config.target_bits_per_second == 0
         || last_address < u32::from(config.first_tunnel_ipv4)
@@ -385,11 +431,11 @@ fn validate_formal(config: &LoadConfig, host: &HostInfo) -> Result<(), String> {
     if config.mode != "distributed" {
         return Err("formal verification requires distributed mode with real hosts".to_owned());
     }
-    if config.duration_seconds < 900 {
-        return Err("formal verification requires at least 900 seconds".to_owned());
+    if config.duration_seconds != 900 {
+        return Err("formal verification requires exactly 900 seconds".to_owned());
     }
-    if config.profiles < 100 {
-        return Err("formal verification requires at least 100 profiles".to_owned());
+    if config.profiles != 100 {
+        return Err("formal verification requires exactly 100 profiles".to_owned());
     }
     if host.cpu_cores < 4 || host.ram_bytes < MIN_FORMAL_RAM_BYTES {
         return Err("formal verification requires at least 4 CPU cores and 8 GiB RAM".to_owned());
@@ -397,10 +443,102 @@ fn validate_formal(config: &LoadConfig, host: &HostInfo) -> Result<(), String> {
     if config.target_bits_per_second < 1_000_000_000 {
         return Err("formal verification requires a 1 Gbit/s target".to_owned());
     }
+    if config.offered_bits_per_second < config.target_bits_per_second {
+        return Err("formal offered load must be at least the target".to_owned());
+    }
     Ok(())
 }
 
+fn validate_formal_results(config: &LoadConfig, raw: &RawResults) -> Result<(), String> {
+    if config.mode != "distributed" || config.duration_seconds != 900 || config.profiles != 100 {
+        return Err(
+            "formal results require the validated distributed 100-profile/900-second configuration"
+                .to_owned(),
+        );
+    }
+    if raw.sessions_established != 100 {
+        return Err("formal acceptance requires 100 active profiles".to_owned());
+    }
+    if raw.samples.len() != 900 {
+        return Err("formal acceptance requires exactly 900 receiver samples".to_owned());
+    }
+    if raw.throughput.forward_status != MeasurementStatus::Measured
+        || raw
+            .throughput
+            .forward_bits_per_second
+            .is_none_or(|rate| rate < 1_000_000_000 || rate < config.target_bits_per_second)
+        || raw.throughput.forward_bytes.is_none()
+    {
+        return Err("formal acceptance requires at least 1 Gbit/s received aggregate".to_owned());
+    }
+    if raw.loss.status != MeasurementStatus::Measured
+        || raw.loss.packets.is_none()
+        || raw.loss.basis_points.is_none()
+    {
+        return Err("formal acceptance requires measured receiver loss".to_owned());
+    }
+    if raw.rtt_status != MeasurementStatus::Measured
+        || raw.rtt_microseconds.is_none()
+        || raw.rtt_scope.as_deref() != Some("under-load")
+    {
+        return Err("formal acceptance requires loaded RTT measurements".to_owned());
+    }
+    if raw.memory_status != MeasurementStatus::Measured || raw.memory_bytes.is_none() {
+        return Err("formal acceptance requires per-host memory measurements".to_owned());
+    }
+    for role in ["client", "server"] {
+        if !raw.memory_by_host.iter().any(|memory| {
+            memory.role == role
+                && memory.status == MeasurementStatus::Measured
+                && memory.memory_bytes.is_some()
+                && !memory.host.is_empty()
+        }) {
+            return Err(format!(
+                "formal acceptance requires {role} memory measurements"
+            ));
+        }
+    }
+    for (index, sample) in raw.samples.iter().enumerate() {
+        if sample.elapsed_seconds != index as u64 + 1
+            || sample
+                .duration_microseconds
+                .is_none_or(|duration| !(900_000..=1_100_000).contains(&duration))
+        {
+            return Err(
+                "formal samples must be sequential complete one-second intervals".to_owned(),
+            );
+        }
+        if sample.forward_bits_per_second.is_none()
+            || sample.forward_bytes.is_none()
+            || sample.memory_bytes.is_none()
+        {
+            return Err("formal samples contain missing receiver or memory data".to_owned());
+        }
+        for role in ["client", "server"] {
+            if !sample.memory_by_host.iter().any(|memory| {
+                memory.role == role && memory.memory_bytes.is_some() && !memory.host.is_empty()
+            }) {
+                return Err(format!("formal sample {} lacks {role} memory", index + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn render_report(config: &LoadConfig, host: &HostInfo, raw: RawResults) -> Result<String, String> {
+    render_report_with_mode(config, host, raw, false)
+}
+
+fn render_report_with_mode(
+    config: &LoadConfig,
+    host: &HostInfo,
+    raw: RawResults,
+    formal: bool,
+) -> Result<String, String> {
+    if formal {
+        validate_formal_results(config, &raw)?;
+    }
     if raw.samples.is_empty() {
         return Err("raw benchmark results contain no per-second samples".to_owned());
     }
@@ -416,6 +554,7 @@ fn render_report(config: &LoadConfig, host: &HostInfo, raw: RawResults) -> Resul
             mtu_bytes: config.mtu_bytes,
             cipher: &config.cipher,
             streams: config.streams,
+            offered_bits_per_second: config.offered_bits_per_second,
             profiles: config.profiles,
             duration_seconds: config.duration_seconds,
             target_bits_per_second: config.target_bits_per_second,
@@ -424,7 +563,11 @@ fn render_report(config: &LoadConfig, host: &HostInfo, raw: RawResults) -> Resul
         throughput: &raw.throughput,
         loss: &raw.loss,
         rtt_microseconds: raw.rtt_microseconds,
+        rtt_status: raw.rtt_status,
+        rtt_scope: &raw.rtt_scope,
         memory_bytes: raw.memory_bytes,
+        memory_status: raw.memory_status,
+        memory_by_host: &raw.memory_by_host,
         samples: &raw.samples,
     };
     let mut json = serde_json::to_string_pretty(&report)
@@ -535,7 +678,7 @@ fn run(arguments: Vec<OsString>) -> Result<(), String> {
             if formal {
                 validate_formal(&config, &host)?;
             }
-            let report = render_report(&config, &host, raw)?;
+            let report = render_report_with_mode(&config, &host, raw, formal)?;
             fs::write(&output, report).map_err(|_| "cannot write benchmark report".to_owned())?;
         }
         Some(_) => unreachable!(),
@@ -610,12 +753,37 @@ first_tunnel_ipv4 = "10.10.0.2"
 mtu_bytes = 1280
 cipher = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
 streams = 1
+offered_bits_per_second = 2000000
 duration_seconds = {duration_seconds}
 target_bits_per_second = 1000000000
 "#
             ),
         );
         load_config(&path).unwrap()
+    }
+
+    fn harness() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/run-udp.sh")
+    }
+
+    fn formal_config_path(directory: &TestDir) -> PathBuf {
+        directory.write(
+            "formal.toml",
+            r#"version = 1
+profiles = 100
+mode = "distributed"
+server_listen = "192.0.2.2:51820"
+client_endpoint = "192.0.2.2:51820"
+test_endpoint = "192.0.2.3"
+first_tunnel_ipv4 = "10.10.0.2"
+mtu_bytes = 1280
+cipher = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
+streams = 4
+offered_bits_per_second = 1200000000
+duration_seconds = 900
+target_bits_per_second = 1000000000
+"#,
+        )
     }
 
     fn host(speed_bits_per_second: u64) -> HostInfo {
@@ -640,21 +808,138 @@ target_bits_per_second = 1000000000
                 "forward_bits_per_second": 8000000,
                 "reverse_bits_per_second": 16000000,
                 "forward_bytes": 15000000,
-                "reverse_bytes": 30000000
+                "reverse_bytes": 30000000,
+                "forward_status": "measured",
+                "reverse_status": "measured"
             },
-            "loss": {"packets": 3, "basis_points": 25},
+            "loss": {"packets": 3, "basis_points": 25, "status": "measured"},
             "rtt_microseconds": 4200,
+            "rtt_status": "measured",
+            "rtt_scope": "under-load",
             "memory_bytes": 1048576,
+            "memory_status": "measured",
+            "memory_by_host": [
+                {"host": "client-host", "role": "client", "memory_bytes": 1048576, "status": "measured"},
+                {"host": "server-host", "role": "server", "memory_bytes": 1048576, "status": "measured"}
+            ],
             "samples": [{
                 "elapsed_seconds": 1,
+                "duration_microseconds": 1000000,
                 "forward_bits_per_second": 8000000,
                 "reverse_bits_per_second": 16000000,
                 "forward_bytes": 1000000,
                 "reverse_bytes": 2000000,
-                "memory_bytes": 1048576
+                "memory_bytes": 1048576,
+                "memory_by_host": [
+                    {"host": "client-host", "role": "client", "memory_bytes": 1048576},
+                    {"host": "server-host", "role": "server", "memory_bytes": 1048576}
+                ]
             }]
         }))
         .unwrap()
+    }
+
+    fn formal_results(seconds: u64, sessions: u64, bits_per_second: u64) -> RawResults {
+        let samples = (1..=seconds)
+            .map(|elapsed_seconds| {
+                json!({
+                    "elapsed_seconds": elapsed_seconds,
+                    "duration_microseconds": 1000000,
+                    "forward_bits_per_second": bits_per_second,
+                    "reverse_bits_per_second": null,
+                    "forward_bytes": bits_per_second / 8,
+                    "reverse_bytes": null,
+                    "memory_bytes": 300000,
+                    "memory_by_host": [
+                        {"host": "client-host", "role": "client", "memory_bytes": 100000},
+                        {"host": "server-host", "role": "server", "memory_bytes": 200000}
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({
+            "sessions_established": sessions,
+            "throughput": {
+                "forward_bits_per_second": bits_per_second,
+                "reverse_bits_per_second": null,
+                "forward_bytes": bits_per_second / 8,
+                "reverse_bytes": null,
+                "forward_status": "measured",
+                "reverse_status": "not-measured"
+            },
+            "loss": {"packets": 0, "basis_points": 0, "status": "measured"},
+            "rtt_microseconds": 2500,
+            "rtt_status": "measured",
+            "rtt_scope": "under-load",
+            "memory_bytes": 300000,
+            "memory_status": "measured",
+            "memory_by_host": [
+                {"host": "client-host", "role": "client", "memory_bytes": 100000, "status": "measured"},
+                {"host": "server-host", "role": "server", "memory_bytes": 200000, "status": "measured"}
+            ],
+            "samples": samples
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn formal_acceptance_rejects_short_low_and_missing_measurements() {
+        let directory = TestDir::new();
+        let config = load_config(&formal_config_path(&directory)).unwrap();
+        validate_formal_results(&config, &formal_results(900, 100, 1_100_000_000)).unwrap();
+
+        let mut short = formal_results(900, 100, 1_100_000_000);
+        short.samples.pop();
+        assert!(validate_formal_results(&config, &short).is_err());
+        assert!(validate_formal_results(&config, &formal_results(900, 99, 1_100_000_000)).is_err());
+        assert!(validate_formal_results(&config, &formal_results(900, 100, 999_999_999)).is_err());
+
+        let mut no_rtt = formal_results(900, 100, 1_100_000_000);
+        no_rtt.rtt_microseconds = None;
+        no_rtt.rtt_status = MeasurementStatus::Unverified;
+        assert!(validate_formal_results(&config, &no_rtt).is_err());
+
+        let mut no_server_memory = formal_results(900, 100, 1_100_000_000);
+        no_server_memory.samples[0].memory_by_host.pop();
+        assert!(validate_formal_results(&config, &no_server_memory).is_err());
+
+        let mut partial_sample = formal_results(900, 100, 1_100_000_000);
+        partial_sample.samples[10].duration_microseconds = None;
+        assert!(validate_formal_results(&config, &partial_sample).is_err());
+    }
+
+    #[test]
+    fn unmeasured_values_are_null_with_explicit_status() {
+        let directory = TestDir::new();
+        let mut raw = formal_results(1, 2, 400);
+        raw.loss.packets = None;
+        raw.loss.basis_points = None;
+        raw.loss.status = MeasurementStatus::Unverified;
+        raw.rtt_microseconds = None;
+        raw.rtt_status = MeasurementStatus::NotMeasured;
+        raw.memory_bytes = None;
+        raw.memory_status = MeasurementStatus::Unverified;
+        raw.memory_by_host.clear();
+        raw.samples[0].memory_bytes = None;
+        raw.samples[0].memory_by_host.clear();
+
+        let report = render_report(
+            &config(&directory, "namespace-smoke", 15),
+            &host(10_000_000_000),
+            raw,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&report).unwrap();
+        assert!(value["throughput"]["reverse_bits_per_second"].is_null());
+        assert_eq!(value["throughput"]["reverse_status"], "not-measured");
+        assert!(value["loss"]["packets"].is_null());
+        assert!(value["loss"]["basis_points"].is_null());
+        assert_eq!(value["loss"]["status"], "unverified");
+        assert!(value["rtt_microseconds"].is_null());
+        assert_eq!(value["rtt_status"], "not-measured");
+        assert!(value["memory_bytes"].is_null());
+        assert_eq!(value["memory_status"], "unverified");
+        assert!(value["samples"][0]["memory_bytes"].is_null());
     }
 
     #[test]
@@ -668,7 +953,7 @@ target_bits_per_second = 1000000000
         .unwrap();
         let value: Value = serde_json::from_str(&report).unwrap();
 
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         for pointer in [
             "/host/name",
             "/host/kernel",
@@ -681,6 +966,7 @@ target_bits_per_second = 1000000000
             "/configuration/mtu_bytes",
             "/configuration/cipher",
             "/configuration/streams",
+            "/configuration/offered_bits_per_second",
             "/throughput/forward_bits_per_second",
             "/throughput/reverse_bits_per_second",
             "/throughput/forward_bytes",
@@ -738,6 +1024,241 @@ target_bits_per_second = 1000000000
             .to_owned();
         assert!(!registry.contains(&private_key));
         assert!(output.join("private/server.toml").is_file());
+    }
+
+    #[test]
+    fn shell_rejects_a_material_cli_duration_mismatch() {
+        let directory = TestDir::new();
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg("source \"$LOAD_HARNESS\"; parse_arguments --config \"$LOAD_CONFIG\" --duration 15s --distributed --role client --nic eth0 --formal")
+            .env("LOAD_HARNESS", harness())
+            .env("LOAD_CONFIG", formal_config_path(&directory))
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("duration_seconds"));
+    }
+
+    #[test]
+    fn shell_derives_duration_streams_and_per_stream_offered_rate() {
+        let directory = TestDir::new();
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg("source \"$LOAD_HARNESS\"; parse_arguments --config \"$LOAD_CONFIG\" --distributed --role client --nic eth0 --formal; printf '%s %s %s %s\\n' \"$DURATION\" \"$STREAMS\" \"$OFFERED_BITS_PER_SECOND\" \"$(offered_rate_per_stream)\"")
+            .env("LOAD_HARNESS", harness())
+            .env("LOAD_CONFIG", formal_config_path(&directory))
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "900 4 1200000000 3000000"
+        );
+    }
+
+    #[test]
+    fn aggregate_uses_receiver_data_and_loaded_scoped_measurements() {
+        let directory = TestDir::new();
+        let raw = directory.path().join("raw");
+        fs::create_dir(&raw).unwrap();
+        fs::write(raw.join("sessions-established"), "1\n").unwrap();
+        fs::write(
+            raw.join("iperf-0.json"),
+            json!({"end": {
+                "sum": {
+                    "start": 0, "end": 1, "seconds": 1,
+                    "bytes": 1000, "bits_per_second": 8000.0, "sender": true
+                },
+                "sum_received": {
+                    "start": 0, "end": 1, "seconds": 1,
+                    "bytes": 50, "bits_per_second": 400.0, "sender": false
+                }
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            raw.join("iperf-server-0.json"),
+            json!({
+                "intervals": [{"sum": {
+                    "start": 0, "end": 1, "seconds": 1,
+                    "bytes": 50, "bits_per_second": 400.0,
+                    "packets": 2, "omitted": false, "sender": false
+                }}],
+                "end": {
+                    "sum": {
+                        "start": 0, "end": 1, "seconds": 1,
+                        "bytes": 0, "bits_per_second": 0.0, "sender": false
+                    },
+                    "sum_received": {
+                        "start": 0, "end": 1, "seconds": 1,
+                        "bytes": 50, "bits_per_second": 400.0,
+                        "lost_packets": 1, "packets": 2, "sender": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            raw.join("memory-client.jsonl"),
+            "{\"elapsed_seconds\":1,\"duration_microseconds\":1000000,\"host\":\"client-host\",\"role\":\"client\",\"memory_bytes\":100000}\n",
+        )
+        .unwrap();
+        fs::write(
+            raw.join("memory-server.jsonl"),
+            "{\"elapsed_seconds\":1,\"duration_microseconds\":1000000,\"host\":\"server-host\",\"role\":\"server\",\"memory_bytes\":50000}\n{\"elapsed_seconds\":2,\"duration_microseconds\":1000000,\"host\":\"server-host\",\"role\":\"server\",\"memory_bytes\":200000}\n",
+        )
+        .unwrap();
+        fs::write(
+            raw.join("ping-0.log"),
+            "1 packets transmitted, 1 received\nrtt min/avg/max = 1/999/2 ms\n",
+        )
+        .unwrap();
+        fs::write(
+            raw.join("loaded-ping-0.log"),
+            "64 bytes: time=2.5 ms\n1 packets transmitted, 1 received, 0% packet loss\n",
+        )
+        .unwrap();
+        let aggregate_script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/aggregate.py");
+        let output = Command::new("python3")
+            .arg(aggregate_script)
+            .arg(&raw)
+            .arg("1")
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value =
+            serde_json::from_slice(&fs::read(raw.join("aggregate.json")).unwrap()).unwrap();
+        assert_eq!(value["throughput"]["forward_bits_per_second"], 400);
+        assert_eq!(value["throughput"]["forward_bytes"], 50);
+        assert!(value["throughput"]["reverse_bits_per_second"].is_null());
+        assert_eq!(value["throughput"]["reverse_status"], "not-measured");
+        assert_eq!(value["loss"]["packets"], 1);
+        assert_eq!(value["loss"]["basis_points"], 5000);
+        assert_eq!(value["loss"]["status"], "measured");
+        assert_eq!(value["rtt_microseconds"], 2500);
+        assert_eq!(value["rtt_status"], "measured");
+        assert_eq!(value["memory_bytes"], 300000);
+        assert_eq!(value["memory_status"], "measured");
+        assert_eq!(value["samples"][0]["duration_microseconds"], 1000000);
+        assert_eq!(
+            value["samples"][0]["memory_by_host"][0]["host"],
+            "client-host"
+        );
+        assert_eq!(
+            value["samples"][0]["memory_by_host"][1]["host"],
+            "server-host"
+        );
+    }
+
+    #[test]
+    fn early_distributed_failure_removes_copied_private_profiles() {
+        let directory = TestDir::new();
+        let runtime = directory.path().join("runtime");
+        let private = runtime.join("distributed-generated/private");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("server.toml"), "private fixture").unwrap();
+        let wrapper = directory.write(
+            "early.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+MODE="distributed"
+ROLE="client"
+RUNTIME_DIR=$PRIVATE_ROOT
+mkdir -p "$RUNTIME_DIR"
+preflight() { return 1; }
+run_distributed
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(wrapper)
+            .env("LOAD_HARNESS", harness())
+            .env("PRIVATE_ROOT", &runtime)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!private.exists());
+    }
+
+    #[test]
+    fn early_distributed_cli_failure_also_removes_private_profiles() {
+        let directory = TestDir::new();
+        let runtime = directory.path().join("runtime");
+        let private = runtime.join("distributed-generated/private");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("server.toml"), "private fixture").unwrap();
+        let wrapper = directory.write(
+            "early-cli.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+RUNTIME_DIR=$PRIVATE_ROOT
+main --config "$LOAD_CONFIG" --duration 15s --distributed --role client --nic eth0 --formal
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(wrapper)
+            .env("LOAD_HARNESS", harness())
+            .env("LOAD_CONFIG", formal_config_path(&directory))
+            .env("PRIVATE_ROOT", &runtime)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!private.exists());
+    }
+
+    #[test]
+    fn cleanup_failure_is_nonzero_and_suppresses_pass() {
+        let directory = TestDir::new();
+        let fake_bin = directory.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let ip = fake_bin.join("ip");
+        fs::write(&ip, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&ip).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&ip, permissions).unwrap();
+        }
+        let wrapper = directory.write(
+            "cleanup-failure.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+PASS_PENDING=1
+PASS_MESSAGE="fixture must not pass"
+CREATED_NAMESPACES=(bn8-cleanup-failure)
+install_traps
+exit 0
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(wrapper)
+            .env("LOAD_HARNESS", harness())
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("PASS"));
     }
 
     #[test]
@@ -799,6 +1320,7 @@ WORK_DIR=$PRIVATE_ROOT/work-interrupted
 CLIENT_NS=bn8-interrupted-client
 SERVER_NS=bn8-interrupted-server
 INTERNET_NS=bn8-interrupted-internet
+CREATED_NAMESPACES=("$CLIENT_NS" "$SERVER_NS" "$INTERNET_NS")
 mkdir -p "$WORK_DIR"
 printf 'private fixture' >"$WORK_DIR/client.bearnet"
 sleep 30 &

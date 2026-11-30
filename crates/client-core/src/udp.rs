@@ -248,9 +248,10 @@ async fn run_owner(
     let mut timer = tokio::time::interval(KEEPALIVE_TICK);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut buffer = vec![0; MAX_DATAGRAM_LEN];
-    metrics.record_pacing_rate(session.congestion().rate_bytes_per_second());
+    metrics.refresh_pacing_rate(&session);
 
     loop {
+        metrics.refresh_pacing_rate(&session);
         if session.is_closed() && pending.take().is_some() {
             metrics.add_packets_lost(1);
         }
@@ -336,6 +337,7 @@ async fn run_owner(
                                 metrics.record_rtt(rtt);
                             }
                         }
+                        metrics.refresh_pacing_rate(&session);
 
                         if let SessionEvent::IpPacket(packet) = event {
                             if incoming.try_send(packet).is_err() {
@@ -397,6 +399,7 @@ async fn run_owner(
                         Err(_) => break,
                     }
                 }
+                metrics.refresh_pacing_rate(&session);
             }
             packet = outgoing.recv(), if deadline.is_none() && !session.is_closed() => {
                 let Some(packet) = packet else {
@@ -430,6 +433,7 @@ async fn run_owner(
                         let sent_at = now();
                         metrics.add_bytes_out(sent);
                         session.congestion_mut().on_sent(sent as u64, sent_at);
+                        metrics.refresh_pacing_rate(&session);
                         last_sent_at = Some(sent_at);
                     }
                     Err(_) => metrics.add_packets_lost(1),

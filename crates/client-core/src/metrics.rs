@@ -1,4 +1,5 @@
 use crate::TransportMode;
+use bearnet_protocol::Session;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -77,6 +78,10 @@ impl SharedMetrics {
             .store(bytes_per_second, Ordering::Relaxed);
     }
 
+    pub(crate) fn refresh_pacing_rate(&self, session: &Session) {
+        self.record_pacing_rate(session.congestion().rate_bytes_per_second());
+    }
+
     pub(crate) fn add_packets_lost(&self, packets: u64) {
         self.packets_lost.fetch_add(packets, Ordering::Relaxed);
     }
@@ -115,6 +120,40 @@ fn load_duration(value: &AtomicU64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bearnet_protocol::{HandshakeActivation, HandshakeOutput, ProfileId, SessionId};
+    use std::time::Instant;
+    use uuid::Uuid;
+
+    fn session() -> Session {
+        Session::new(
+            HandshakeOutput {
+                session_id: SessionId(7),
+                send_key: [0x11; 32],
+                receive_key: [0x22; 32],
+                profile_id: ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff)),
+                activation: HandshakeActivation::ClientReady,
+            },
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn pacing_metric_is_refreshed_from_live_session_state() {
+        let mut session = session();
+        let metrics = SharedMetrics::new(TransportMode::UdpOnly);
+        metrics.refresh_pacing_rate(&session);
+        assert_eq!(
+            metrics.snapshot().pacing_rate_bytes_per_second,
+            4 * 1024 * 1024
+        );
+
+        session.congestion_mut().on_loss(Instant::now());
+        metrics.refresh_pacing_rate(&session);
+        assert_eq!(
+            metrics.snapshot().pacing_rate_bytes_per_second,
+            2 * 1024 * 1024
+        );
+    }
 
     #[test]
     fn byte_accounting_also_counts_each_udp_datagram_once() {

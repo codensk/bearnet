@@ -8,5 +8,6 @@ first_tunnel_ipv4 = "10.10.0.2"
 mtu_bytes = 1280
 cipher = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
 streams = 1
+offered_bits_per_second = 10000000
 duration_seconds = 15
 target_bits_per_second = 1000000000

@@ -33,6 +33,10 @@ GENERATED_DIR=$RESULT_DIR/generated
 WORK_DIR=$GENERATED_DIR/private
 CLIENTS=100
 DURATION=15
+STREAMS=1
+OFFERED_BITS_PER_SECOND=10000000
+CLIENTS_SET=0
+DURATION_SET=0
 MODE="namespace-smoke"
 FORMAL=0
 ROLE=""
@@ -43,6 +47,9 @@ PIDS=()
 PROCESS_GROUPS=()
 CLIENT_PIDS=()
 ROOT_LINKS=()
+CREATED_NAMESPACES=()
+PASS_PENDING=0
+PASS_MESSAGE=""
 
 log() {
     printf '[load] %s\n' "$*"
@@ -102,29 +109,36 @@ stop_process_group() {
 
 cleanup() {
     local status=$?
+    local cleanup_failed=0
     local pid namespace link
     trap - EXIT INT TERM
     for pid in "${PROCESS_GROUPS[@]}"; do
-        stop_process_group "$pid" || true
+        stop_process_group "$pid" || cleanup_failed=1
     done
     for pid in "${PIDS[@]}"; do
-        stop_process "$pid" TERM || true
+        stop_process "$pid" TERM || cleanup_failed=1
     done
-    if [[ $MODE == "distributed" && $ROLE == "client" ]]; then
+    if [[ $MODE == distributed && $ROLE == client ]]; then
         for namespace in "${POLICY_IPS[@]}"; do
-            ip rule del from "$namespace/32" 2>/dev/null || true
+            ip rule del from "$namespace/32" 2>/dev/null || cleanup_failed=1
         done
     fi
-    for namespace in "$CLIENT_NS" "$SERVER_NS" "$INTERNET_NS"; do
-        if [[ $namespace != "-" && -n $namespace ]]; then
-            ip netns del "$namespace" 2>/dev/null || true
-        fi
+    for namespace in "${CREATED_NAMESPACES[@]}"; do
+        ip netns del "$namespace" 2>/dev/null || cleanup_failed=1
     done
     for link in "${ROOT_LINKS[@]}"; do
-        ip link del "$link" 2>/dev/null || true
+        if ip link show dev "$link" >/dev/null 2>&1; then
+            ip link del "$link" 2>/dev/null || cleanup_failed=1
+        fi
     done
     if [[ -n $WORK_DIR && ( $WORK_DIR == "$RESULT_DIR"/* || $WORK_DIR == "$RUNTIME_DIR"/work-* || $WORK_DIR == "$RUNTIME_DIR"/distributed-generated/private ) ]]; then
-        rm -rf -- "$WORK_DIR"
+        rm -rf -- "$WORK_DIR" || cleanup_failed=1
+    fi
+    if ((status == 0 && cleanup_failed)); then
+        status=1
+    fi
+    if ((status == 0 && cleanup_failed == 0 && PASS_PENDING)); then
+        log "$PASS_MESSAGE"
     fi
     exit "$status"
 }
@@ -187,6 +201,15 @@ profile_ip() {
     format_ipv4 "$((FIRST_TUNNEL_INT + index))"
 }
 
+offered_rate_per_stream() {
+    local divisor=$((CLIENTS * STREAMS))
+    if ((divisor <= 0 || OFFERED_BITS_PER_SECOND % divisor != 0)); then
+        netns_error "offered_bits_per_second must divide exactly across profiles and streams"
+        return 1
+    fi
+    printf '%d\n' "$((OFFERED_BITS_PER_SECOND / divisor))"
+}
+
 parse_arguments() {
     local value
     while (($#)); do
@@ -194,11 +217,13 @@ parse_arguments() {
             --clients)
                 [[ $# -ge 2 ]] || return 1
                 CLIENTS=$2
+                CLIENTS_SET=1
                 shift 2
                 ;;
             --duration)
                 [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*s$ ]] || return 1
                 DURATION=${2%s}
+                DURATION_SET=1
                 shift 2
                 ;;
             --config)
@@ -252,10 +277,38 @@ parse_arguments() {
         return 1
     fi
     value=$(awk -F= '/^profiles[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2}' "$CONFIG")
-    if [[ $value != "$CLIENTS" ]]; then
-        netns_error "config profile count ($value) does not match --clients ($CLIENTS)"
+    if [[ ! $value =~ ^[1-9][0-9]*$ ]]; then
+        netns_error "config profiles is invalid"
         return 1
     fi
+    if ((CLIENTS_SET)) && [[ $value != "$CLIENTS" ]]; then
+        netns_error "config profiles ($value) does not match --clients ($CLIENTS)"
+        return 1
+    fi
+    CLIENTS=$value
+    value=$(awk -F= '/^duration_seconds[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2}' "$CONFIG")
+    if [[ ! $value =~ ^[1-9][0-9]*$ ]]; then
+        netns_error "config duration_seconds is invalid"
+        return 1
+    fi
+    if ((DURATION_SET)) && [[ $value != "$DURATION" ]]; then
+        netns_error "config duration_seconds ($value) does not match --duration (${DURATION}s)"
+        return 1
+    fi
+    DURATION=$value
+    value=$(awk -F= '/^streams[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2}' "$CONFIG")
+    if [[ ! $value =~ ^[1-9][0-9]*$ ]]; then
+        netns_error "config streams is invalid"
+        return 1
+    fi
+    STREAMS=$value
+    value=$(awk -F= '/^offered_bits_per_second[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); print $2}' "$CONFIG")
+    if [[ ! $value =~ ^[1-9][0-9]*$ ]]; then
+        netns_error "config offered_bits_per_second is invalid"
+        return 1
+    fi
+    OFFERED_BITS_PER_SECOND=$value
+    offered_rate_per_stream >/dev/null
     value=$(awk -F'"' '/^test_endpoint[[:space:]]*=/{print $2}' "$CONFIG")
     if [[ ! $value =~ ^[0-9.]+$ ]]; then
         netns_error "config test_endpoint must be an IPv4 address"
@@ -281,29 +334,38 @@ start_iperf_servers() {
     local index port
     for ((index = 0; index < CLIENTS; index++)); do
         port=$((5201 + index))
-        start_group "$INTERNET_NS" iperf3 -s --bind "$INTERNET_IPV4" -p "$port" -1 \
-            >"$RAW_DIR/iperf-server-$index.log" 2>&1
+        start_group "$INTERNET_NS" iperf3 -s --json --bind "$INTERNET_IPV4" -p "$port" -1 \
+            >"$RAW_DIR/iperf-server-$index.json" 2>&1
     done
     wait_for_iperf_ports
 }
 
 sample_memory() {
-    local elapsed pid rss total
-    for ((elapsed = 1; elapsed <= DURATION; elapsed++)); do
+    local role=$1
+    local output=$2
+    local limit=$3
+    shift 3
+    local pids=("$@")
+    local elapsed=0 pid rss total host now previous
+    local duration_microseconds
+    host=$(hostname)
+    previous=${EPOCHREALTIME//./}
+    : >"$output"
+    while ((limit == 0 || elapsed < limit)); do
+        elapsed=$((elapsed + 1))
         sleep 1
+        now=${EPOCHREALTIME//./}
+        duration_microseconds=$((now - previous))
+        previous=$now
         total=0
-        for pid in "${CLIENT_PIDS[@]}"; do
+        for pid in "${pids[@]}"; do
             if [[ -r /proc/$pid/status ]]; then
                 rss=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status")
                 total=$((total + ${rss:-0}))
             fi
         done
-        if [[ -n $SERVER_PID && -r /proc/$SERVER_PID/status ]]; then
-            rss=$(awk '/^VmRSS:/{print $2}' "/proc/$SERVER_PID/status")
-            total=$((total + ${rss:-0}))
-        fi
-        printf '{"elapsed_seconds":%d,"memory_bytes":%d}\n' \
-            "$elapsed" "$((total * 1024))" >>"$RAW_DIR/memory.jsonl"
+        printf '{"elapsed_seconds":%d,"duration_microseconds":%d,"host":"%s","role":"%s","memory_bytes":%d}\n' \
+            "$elapsed" "$duration_microseconds" "$host" "$role" "$((total * 1024))" >>"$output"
     done
 }
 
@@ -361,21 +423,35 @@ verify_sessions() {
 }
 
 run_iperf_clients() {
-    local index ip port pid
+    local index ip port pid rate
     local load_pids=()
+    rate=$(offered_rate_per_stream)
     for ((index = 0; index < CLIENTS; index++)); do
         ip=$(profile_ip "$index")
         port=$((5201 + index))
         start_group "$CLIENT_NS" timeout --signal=TERM --kill-after=5 "$((DURATION + 30))" \
             iperf3 -c "$INTERNET_IPV4" -p "$port" \
-            -u -b "${BEARNET_LOAD_RATE:-100K}" --bind "$ip" -t "$DURATION" --json \
+            -u -b "$rate" -P "$STREAMS" --bind "$ip" -t "$DURATION" --json \
             >"$RAW_DIR/iperf-$index.json" 2>&1
         load_pids+=("$TRACKED_PID")
     done
-    sample_memory &
+    sample_memory client "$RAW_DIR/memory-client.jsonl" "$DURATION" "${CLIENT_PIDS[@]}" &
     pid=$!
     PIDS+=("$pid")
     load_pids+=("$pid")
+    if [[ -n $SERVER_PID ]]; then
+        sample_memory server "$RAW_DIR/memory-server.jsonl" "$DURATION" "$SERVER_PID" &
+        pid=$!
+        PIDS+=("$pid")
+        load_pids+=("$pid")
+    fi
+    for ((index = 0; index < CLIENTS; index++)); do
+        ip=$(profile_ip "$index")
+        start_group "$CLIENT_NS" timeout --signal=TERM --kill-after=5 "$((DURATION + 30))" \
+            ping -4 -c "$DURATION" -i 1 -W 1 -I "$ip" "$INTERNET_IPV4" \
+            >"$RAW_DIR/loaded-ping-$index.log" 2>&1
+        load_pids+=("$TRACKED_PID")
+    done
     local failures=0
     for pid in "${load_pids[@]}"; do
         if ! wait "$pid"; then
@@ -383,79 +459,50 @@ run_iperf_clients() {
         fi
     done
     if ((failures)); then
-        netns_error "$failures load processes failed"
+        netns_error "$failures load or measurement processes failed"
         return 1
+    fi
+    if [[ $MODE == distributed ]]; then
+        if [[ -n ${BEARNET_LOAD_SERVER_MEMORY_FILE:-} ]]; then
+            cp "$BEARNET_LOAD_SERVER_MEMORY_FILE" "$RAW_DIR/memory-server.jsonl"
+        elif [[ -n ${BEARNET_LOAD_SERVER_SSH:-} && -n ${BEARNET_LOAD_SERVER_ROOT:-} ]]; then
+            scp -q "$BEARNET_LOAD_SERVER_SSH:$BEARNET_LOAD_SERVER_ROOT/tests/load/.runtime/server-memory.jsonl" \
+                "$RAW_DIR/memory-server.jsonl"
+        else
+            : >"$RAW_DIR/memory-server.jsonl"
+        fi
     fi
 }
 
 aggregate_results() {
-    python3 - "$RAW_DIR" "$DURATION" <<'PY'
+    python3 "$SCRIPT_DIR/aggregate.py" "$RAW_DIR" "$DURATION"
+    if ((FORMAL == 0)); then
+        python3 - "$RAW_DIR/aggregate.json" "$DURATION" "$CLIENTS" <<'PY'
 import json
-import pathlib
-import re
 import sys
-
-raw = pathlib.Path(sys.argv[1])
+report = json.load(open(sys.argv[1]))
 duration = int(sys.argv[2])
-intervals = []
-forward_bytes = 0
-forward_bps = 0
-lost_packets = 0
-packets = 0
-for path in sorted(raw.glob("iperf-[0-9]*.json")):
-    data = json.loads(path.read_text())
-    for index, interval in enumerate(data.get("intervals", [])):
-        total = interval["sum"]
-        while len(intervals) <= index:
-            intervals.append({"bits_per_second": 0, "bytes": 0})
-        intervals[index]["bits_per_second"] += round(total["bits_per_second"])
-        intervals[index]["bytes"] += total["bytes"]
-    end = data["end"]["sum"]
-    forward_bytes += end["bytes"]
-    forward_bps += round(end["bits_per_second"])
-    receiver = data["end"].get("server_output_json", {}).get("end", {}).get("sum", end)
-    lost_packets += receiver.get("lost_packets", 0)
-    packets += receiver.get("packets", 0)
-memory = {}
-for line in (raw / "memory.jsonl").read_text().splitlines():
-    sample = json.loads(line)
-    memory[sample["elapsed_seconds"]] = sample["memory_bytes"]
-samples = []
-for index, interval in enumerate(intervals[:duration], 1):
-    samples.append({
-        "elapsed_seconds": index,
-        "forward_bits_per_second": interval["bits_per_second"],
-        "reverse_bits_per_second": 0,
-        "forward_bytes": interval["bytes"],
-        "reverse_bytes": 0,
-        "memory_bytes": memory.get(index, 0),
-    })
-rtt_values = []
-for path in raw.glob("ping-*.log"):
-    match = re.search(r"(?:rtt|round-trip).*?= [0-9.]+/([0-9.]+)/", path.read_text())
-    if match:
-        rtt_values.append(float(match.group(1)))
-rtt_microseconds = None
-if rtt_values:
-    rtt_microseconds = round(sum(rtt_values) * 1_000_000 / len(rtt_values))
-aggregate = {
-    "sessions_established": int((raw / "sessions-established").read_text()),
-    "throughput": {
-        "forward_bits_per_second": forward_bps,
-        "reverse_bits_per_second": 0,
-        "forward_bytes": forward_bytes,
-        "reverse_bytes": 0,
-    },
-    "loss": {
-        "packets": lost_packets,
-        "basis_points": round(lost_packets * 10_000 / packets) if packets else 0,
-    },
-    "rtt_microseconds": rtt_microseconds,
-    "memory_bytes": max(memory.values(), default=0),
-    "samples": samples,
-}
-(raw / "aggregate.json").write_text(json.dumps(aggregate, indent=2) + "\n")
+profiles = int(sys.argv[3])
+complete = (
+    report["sessions_established"] == profiles
+    and len(report["samples"]) == duration
+    and report["throughput"]["forward_status"] == "measured"
+    and report["loss"]["status"] == "measured"
+    and report["rtt_status"] == "measured"
+    and report["memory_status"] == "measured"
+    and all(
+        sample["duration_microseconds"] is not None
+        and sample["forward_bits_per_second"] is not None
+        and sample["forward_bytes"] is not None
+        and sample["memory_bytes"] is not None
+        and {entry["role"] for entry in sample["memory_by_host"] if entry["memory_bytes"] is not None} == {"client", "server"}
+        for sample in report["samples"]
+    )
+)
+if not complete:
+    raise SystemExit("smoke measurements are incomplete or unverified")
 PY
+    fi
     local report_args=(
         report --config "$CONFIG" --input "$RAW_DIR/aggregate.json"
         --output "$RESULT_DIR/report.json"
@@ -463,7 +510,7 @@ PY
     if ((FORMAL)); then
         report_args+=(--formal)
     fi
-    if [[ $MODE == "distributed" ]]; then
+    if [[ $MODE == distributed ]]; then
         "$LOAD_BIN" "${report_args[@]}" --nic "$NIC"
     else
         in_ns "$CLIENT_NS" "$LOAD_BIN" "${report_args[@]}" --nic "$CLIENT_OUTER"
@@ -478,12 +525,15 @@ summary = (
     f"schema_version: {report['schema_version']}\n"
     f"status: {report['status']}\n"
     f"sessions_established: {report['sessions_established']}\n"
-    f"forward_bits_per_second: {report['throughput']['forward_bits_per_second']}\n"
-    f"reverse_bits_per_second: {report['throughput']['reverse_bits_per_second']}\n"
+    f"offered_bits_per_second: {report['configuration']['offered_bits_per_second']}\n"
+    f"receiver_forward_bits_per_second: {report['throughput']['forward_bits_per_second']}\n"
+    f"receiver_reverse_bits_per_second: {report['throughput']['reverse_bits_per_second']}\n"
     f"loss_packets: {report['loss']['packets']}\n"
     f"loss_basis_points: {report['loss']['basis_points']}\n"
-    f"rtt_microseconds: {report['rtt_microseconds']}\n"
+    f"loaded_rtt_microseconds: {report['rtt_microseconds']}\n"
+    f"rtt_status: {report['rtt_status']}\n"
     f"peak_memory_bytes: {report['memory_bytes']}\n"
+    f"memory_status: {report['memory_status']}\n"
     f"raw_results: {result / 'raw'}\n"
 )
 (result / "summary.txt").write_text(summary)
@@ -493,20 +543,6 @@ PY
 
 run_distributed() {
     local index ip binary pid failures=0
-    preflight
-    if ! command -v setsid >/dev/null 2>&1; then
-        netns_error "required command is missing: setsid"
-        return 1
-    fi
-    for binary in "$LOAD_BIN" "$CLI_BIN" "$SERVER_BIN"; do
-        if [[ ! -x $binary ]]; then
-            netns_error "build the load and tunnel binaries first: cargo build --workspace"
-            return 1
-        fi
-    done
-    if ((FORMAL)); then
-        "$LOAD_BIN" preflight --config "$CONFIG" --nic "$NIC" --formal
-    fi
     GENERATED_DIR=$RUNTIME_DIR/distributed-generated
     WORK_DIR=$GENERATED_DIR/private
     if [[ $ROLE == client ]]; then
@@ -522,13 +558,27 @@ run_distributed() {
         SERVER_NS=""
         INTERNET_NS="-"
     fi
+    install_traps
+    preflight
+    if ! command -v setsid >/dev/null 2>&1; then
+        netns_error "required command is missing: setsid"
+        return 1
+    fi
+    for binary in "$LOAD_BIN" "$CLI_BIN" "$SERVER_BIN"; do
+        if [[ ! -x $binary ]]; then
+            netns_error "build the load and tunnel binaries first: cargo build --workspace"
+            return 1
+        fi
+    done
+    if ((FORMAL)); then
+        "$LOAD_BIN" preflight --config "$CONFIG" --nic "$NIC" --formal
+    fi
     if [[ $ROLE != internet && ! -r $WORK_DIR/server.toml ]]; then
         netns_error "copy the generated bundle to $GENERATED_DIR on each dedicated real host"
         return 1
     fi
     umask 077
     mkdir -p "$RAW_DIR"
-    install_traps
     case $ROLE in
         server)
             start_group "$SERVER_NS" "$SERVER_BIN" run --config "$WORK_DIR/server.toml" \
@@ -541,6 +591,9 @@ run_distributed() {
                 ip=$(profile_ip "$index")
                 in_ns "$SERVER_NS" ip route add "$ip/32" dev "$SERVER_TUN"
             done
+            sample_memory server "$RUNTIME_DIR/server-memory.jsonl" 0 "$SERVER_PID" &
+            pid=$!
+            PIDS+=("$pid")
             log "server role ready on a dedicated real host; stop after the client completes"
             for pid in "${PROCESS_GROUPS[@]}"; do
                 wait "$pid" || true
@@ -568,12 +621,19 @@ run_distributed() {
             log "running $CLIENTS distributed profiles for $DURATION seconds"
             run_iperf_clients
             aggregate_results
-            log "PASS: $CLIENTS distributed profiles; report: $RESULT_DIR/report.json"
+            PASS_MESSAGE="PASS: $CLIENTS distributed profiles; report: $RESULT_DIR/report.json"
+            PASS_PENDING=1
             ;;
     esac
 }
 
 main() {
+    if [[ " $* " == *" --distributed "* ]]; then
+        MODE="distributed"
+        GENERATED_DIR=$RUNTIME_DIR/distributed-generated
+        WORK_DIR=$GENERATED_DIR/private
+        install_traps
+    fi
     parse_arguments "$@"
     if [[ $MODE == distributed ]]; then
         run_distributed
@@ -597,8 +657,11 @@ main() {
 
     log "creating isolated namespaces for $CLIENTS profiles"
     ip netns add "$CLIENT_NS"
+    CREATED_NAMESPACES+=("$CLIENT_NS")
     ip netns add "$SERVER_NS"
+    CREATED_NAMESPACES+=("$SERVER_NS")
     ip netns add "$INTERNET_NS"
+    CREATED_NAMESPACES+=("$INTERNET_NS")
     for namespace in "$CLIENT_NS" "$SERVER_NS" "$INTERNET_NS"; do
         in_ns "$namespace" ip link set dev lo up
     done
@@ -637,7 +700,8 @@ main() {
     log "running $CLIENTS profiles for $DURATION seconds"
     run_iperf_clients
     aggregate_results
-    log "PASS: $CLIENTS isolated profiles; report: $RESULT_DIR/report.json"
+    PASS_MESSAGE="PASS: $CLIENTS isolated profiles; report: $RESULT_DIR/report.json"
+    PASS_PENDING=1
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

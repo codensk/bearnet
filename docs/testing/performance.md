@@ -4,7 +4,7 @@
 
 `bearnet-load` and `tests/load/run-udp.sh` provide reproducible functional load and a versioned benchmark report. They do not, by themselves, establish the design target of 100 active profiles at 1 Gbit/s for 15 minutes. That claim requires the distributed, real-hardware procedure below and suitable reference hardware.
 
-The checked-in `tests/load/udp-100.toml` is a 15-second namespace smoke configuration. It uses 100 profiles, MTU 1280 bytes, one stream per profile, and `Noise_IK_25519_ChaChaPoly_BLAKE2s`. The default iperf3 UDP rate is 100 Kbit/s per profile; `BEARNET_LOAD_RATE` can override it for an explicitly non-reference run.
+The checked-in `tests/load/udp-100.toml` is a 15-second namespace smoke configuration. It uses 100 profiles, MTU 1280 bytes, one stream per profile, 10,000,000 offered bits/s in aggregate, and `Noise_IK_25519_ChaChaPoly_BLAKE2s`. Duration, profiles, streams, and offered load are read from validated TOML. Explicit CLI duration/profile overrides must match it; there is no independent environment rate override. The per-stream iperf3 rate is `offered_bits_per_second / (profiles × streams)` and must divide exactly.
 
 ## Profile generation and artifact separation
 
@@ -35,7 +35,7 @@ sudo tests/load/run-udp.sh --clients 100 --duration 15s --smoke
 
 The runner creates only the client, server, and Internet namespaces. Each profile has its own TUN, client process, inner IPv4 address, source-based policy route, iperf3 control port, and raw JSON result. Clients have no default route. The runner never changes the host default route.
 
-Every long-running workload starts in its own process group. `EXIT`/`INT`/`TERM` cleanup applies a two-second TERM deadline, escalates to KILL, stops both parents and namespaced children, removes namespaces/veth links and policy rules, and deletes private profiles. Public registries, raw measurements, `report.json`, and `summary.txt` remain in `tests/load/.runtime/results-<pid>`.
+Every long-running workload starts in its own process group. `EXIT`/`INT`/`TERM` cleanup applies a two-second TERM deadline, escalates to KILL, stops both parents and namespaced children, removes namespaces/veth links and policy rules, and deletes private profiles. Distributed traps are installed before preflight or binary checks. Every cleanup failure makes the final status nonzero, and `PASS` is printed only after all cleanup succeeds. Public registries, raw measurements, `report.json`, and `summary.txt` remain in `tests/load/.runtime/results-<pid>`.
 
 ### Disposable Linux/arm64 Docker smoke
 
@@ -74,15 +74,18 @@ The `/proc/sys` remount is confined to the disposable container. Remove the cont
 
 The results directory separates `raw/` from the human-readable `summary.txt`:
 
-- `raw/iperf-N.json` is the untouched per-profile iperf3 JSON, including one-second intervals.
-- `raw/ping-N.log` retains the session-connectivity and RTT evidence.
-- `raw/memory.jsonl` records summed client/server RSS once per second.
+- `raw/iperf-N.json` is the untouched client iperf3 JSON. Receiver end totals come from `end.sum_received` with `sender: false`, never sender-side `end.sum`.
+- `raw/iperf-server-N.json` is the listener-side JSON used for receiver intervals and totals. Each interval must have `sender: false`, valid direction, complete duration, and receiver totals that match the client.
+- `raw/ping-N.log` proves startup session connectivity only. `raw/loaded-ping-N.log` measures RTT during iperf3 and is the sole RTT source.
+- `raw/memory-client.jsonl` and `raw/memory-server.jsonl` record host-scoped, role-scoped RSS and actual duration once per second. A distributed client retrieves the server file from the server role.
 - `raw/aggregate.json` is the typed, nonsecret input to report generation.
-- `report.json` is the versioned schema-1 report; no raw object is merged into it, so unexpected raw fields are rejected without echoing their values.
+- `report.json` is the versioned schema-2 report; no raw object is merged into it, so unexpected raw fields are rejected without echoing their values.
 
-Top-level report members are `schema_version`, `status`, `host`, `configuration`, `sessions_established`, `throughput`, `loss`, `rtt_microseconds`, `memory_bytes`, and `samples`. Host inventory includes kernel, CPU model/count, RAM, NIC, NIC speed, and NIC MTU. Configuration includes real endpoints, tunnel MTU, cipher, streams, profile count, duration, and target rate.
+Top-level report members are `schema_version`, `status`, `host`, `configuration`, `sessions_established`, `throughput`, `loss`, `rtt_microseconds`, `rtt_status`, `rtt_scope`, `memory_bytes`, `memory_status`, `memory_by_host`, and `samples`. Host inventory includes kernel, CPU model/count, RAM, NIC, NIC speed, and NIC MTU. Configuration includes real endpoints, tunnel MTU, cipher, streams, offered/target rates, profile count, and duration.
 
-Units are explicit in field names: bytes (`*_bytes`), bits per second (`*_bits_per_second`), microseconds (`rtt_microseconds`), seconds (`duration_seconds`, `elapsed_seconds`), and loss basis points (`loss.basis_points`). One basis point is 0.01%. `memory_bytes` is the maximum sampled sum of process RSS, not a system-wide allocation proof. Smoke RTT is the mean of the per-profile ping averages during session startup. UDP loss is reported by iperf3, not inferred from BearNet counter gaps. Reverse fields are zero in this forward-only smoke, not a reverse-throughput measurement.
+Units are explicit in field names: bytes (`*_bytes`), bits per second (`*_bits_per_second`), microseconds (`rtt_microseconds`, `duration_microseconds`), seconds (`duration_seconds`, `elapsed_seconds`), and loss basis points (`loss.basis_points`). One basis point is 0.01%. `memory_bytes` is the maximum complete sampled sum of client/server process RSS, not a system-wide allocation proof. Every sample also carries `memory_by_host`; missing host data makes the combined value `null`. RTT is the mean of loaded ping replies with `rtt_scope: "under-load"`. UDP loss is reported by iperf3, not inferred from BearNet counter gaps.
+
+Unmeasured reverse throughput is `null` with `reverse_status: "not-measured"`. Missing loss, RTT, or memory is `null` with `unverified`, never a fabricated zero. A measured zero loss remains `0` with `status: "measured"`. Smoke `PASS` requires complete measured receiver, loss, loaded-RTT, and client/server memory evidence; incomplete evidence fails before `PASS`.
 
 ## Real-host distributed and formal procedure
 
@@ -91,11 +94,11 @@ Use three dedicated, freshly provisioned Linux hosts: client, BearNet server, an
 - `mode = "distributed"` and `duration_seconds = 900`;
 - `server_listen` and `client_endpoint` to the server's real UDP address;
 - `test_endpoint` to the Internet host's real test IPv4 address;
-- 100 profiles, the desired MTU/streams, and a target of at least 1,000,000,000 bits/s.
+- exactly 100 profiles, exactly 900 seconds, the desired MTU/streams, `offered_bits_per_second` covering `profiles × streams`, and offered/target rates of at least 1,000,000,000 bits/s.
 
 The dedicated network must already route and return traffic between the server and Internet endpoint for the profile subnet. The harness deliberately does not alter default routes, forwarding sysctls, or NAT on real hosts. Configure those separately as part of the disposable reference topology. Only test TUN addresses, `/32` profile routes, and client source-policy rules are managed by the harness.
 
-Generate once and securely copy `tests/load/.runtime/distributed-generated` to the same path on the client and server hosts. The Internet role needs no identities. On each host, formal preflight refuses links below 2.5 Gbit/s, fewer than four cores, less than 8 GiB RAM, fewer than 100 profiles, non-distributed mode, or durations below 900 seconds:
+Generate once and securely copy `tests/load/.runtime/distributed-generated` to the same path on the client and server hosts. The Internet role needs no identities. On each host, formal preflight refuses links below 2.5 Gbit/s, fewer than four cores, less than 8 GiB RAM, anything other than exactly 100 profiles/900 seconds, non-distributed mode, or offered load below target:
 
 ```bash
 bearnet-load preflight --config tests/load/formal.toml --nic eth0 --formal
@@ -117,7 +120,9 @@ sudo tests/load/run-udp.sh --config tests/load/formal.toml \
   --clients 100 --duration 900s --distributed --role client --nic eth0 --formal
 ```
 
-The Internet role's one-shot listeners exit after their tests. Stop the server role with Ctrl-C after the client writes its report. Private copied profiles are removed by each role's cleanup; remove the administrator's original generated private bundle as well. A result is formal only when all three real hosts pass preflight and the full 900-second run meets the target without crashes, unbounded memory growth, or unexplained session degradation.
+Set `BEARNET_LOAD_SERVER_SSH` (for example `root@server`) and `BEARNET_LOAD_SERVER_ROOT` (the repository path) on the client so it can retrieve `tests/load/.runtime/server-memory.jsonl` after load. The server samples continuously until cleanup, and aggregation uses the latest duration-sized window so startup time cannot displace the client's loaded measurement window. `BEARNET_LOAD_SERVER_MEMORY_FILE` may instead name an already securely copied local file. Missing server memory remains `null` and prevents formal acceptance.
+
+The Internet role's one-shot listeners exit after their tests. Stop the server role with Ctrl-C after the client writes its report. Private copied profiles are removed by each role's cleanup; remove the administrator's original generated private bundle as well. A formal `PASS` requires all real hosts to pass preflight plus exactly 900 complete one-second receiver samples, 100 active profiles, at least 1 Gbit/s receiver-side aggregate, measured receiver loss, loaded RTT, and complete client/server memory samples. Short samples, inactive profiles, low receiver throughput, mismatched execution, or missing measurements return failure/unverified without printing `PASS`.
 
 ## Measured forward/reverse diagnosis and baseline
 
@@ -143,16 +148,17 @@ Client pacing no longer adapts to unauthenticated data-path delay. Authentic tel
 
 ## Verified 100-profile smoke baseline
 
-The final Linux/arm64 Docker smoke established all 100 profiles and produced 15 per-second samples. Actual summary:
+The final Linux/arm64 Docker smoke established all 100 profiles and produced 15 complete receiver samples. Actual schema-2 summary:
 
 ```text
 sessions_established: 100
-forward_bits_per_second: 10020356
-reverse_bits_per_second: 0 (not measured)
-loss_packets: 0
-loss_basis_points: 0
-rtt_microseconds: 4034650
-peak_memory_bytes: 507916288
+offered_bits_per_second: 10000000
+receiver_forward_bits_per_second: 10016825
+receiver_reverse_bits_per_second: null (not-measured)
+loss_packets: 0 (measured)
+loss_basis_points: 0 (measured)
+loaded_rtt_microseconds: 3317 (measured under load)
+peak_memory_bytes: 508121088 (client and server scopes, measured)
 ```
 
-The run left zero non-zombie test processes, no namespaces, and no private profile directory. This 15-second, rate-limited smoke is not a 1 Gbit/s claim. Native x86_64 Linux, external networks, and the distributed real-host roles were not available for live verification in this environment.
+The run left zero test processes, no namespaces, and no private profile directory. This 15-second, configured-rate smoke is not a 1 Gbit/s claim. Native x86_64 Linux, external networks, and the distributed real-host roles were not available for live verification in this environment.

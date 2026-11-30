@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+import json
+import pathlib
+import re
+import sys
+
+MEASURED = "measured"
+NOT_MEASURED = "not-measured"
+UNVERIFIED = "unverified"
+MIN_INTERVAL_MICROSECONDS = 900_000
+MAX_INTERVAL_MICROSECONDS = 1_100_000
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def rounded(value):
+    return round(value) if isinstance(value, (int, float)) else None
+
+
+def valid_receiver_total(total, duration):
+    if not isinstance(total, dict) or total.get("sender") is not False:
+        return False
+    seconds = total.get("seconds")
+    return (
+        isinstance(seconds, (int, float))
+        and duration - 0.5 <= seconds <= duration + 1.5
+        and isinstance(total.get("bytes"), int)
+        and isinstance(total.get("bits_per_second"), (int, float))
+    )
+
+
+def memory_samples(path, role):
+    if not path.exists():
+        return {}, False
+    samples = {}
+    complete = True
+    hostname = role
+    for line in path.read_text().splitlines():
+        record = json.loads(line)
+        elapsed = record.get("elapsed_seconds")
+        value = record.get("memory_bytes")
+        duration = record.get("duration_microseconds")
+        hostname = record.get("host") or hostname
+        if not isinstance(elapsed, int) or elapsed < 1:
+            complete = False
+            continue
+        if not isinstance(value, int) or value < 0:
+            value = None
+            complete = False
+        if not isinstance(duration, int) or not MIN_INTERVAL_MICROSECONDS <= duration <= MAX_INTERVAL_MICROSECONDS:
+            complete = False
+        samples[elapsed] = {
+            "host": hostname,
+            "role": record.get("role", role),
+            "memory_bytes": value,
+            "duration_microseconds": duration,
+        }
+    return samples, complete
+
+
+def main(raw_directory, duration):
+    raw = pathlib.Path(raw_directory)
+    client_paths = sorted(raw.glob("iperf-[0-9]*.json"))
+    profile_count = len(client_paths)
+    intervals = []
+    forward_bytes = 0
+    forward_bps = 0
+    lost_packets = 0
+    observed_packets = 0
+    forward_valid = profile_count > 0
+    loss_valid = forward_valid
+
+    for client_path in client_paths:
+        index = client_path.stem.rsplit("-", 1)[-1]
+        server_path = raw / f"iperf-server-{index}.json"
+        try:
+            client = read_json(client_path)
+            server = read_json(server_path)
+            client_total = client["end"]["sum_received"]
+            server_total = server["end"]["sum_received"]
+        except (OSError, KeyError, TypeError, json.JSONDecodeError):
+            forward_valid = False
+            loss_valid = False
+            continue
+        if not valid_receiver_total(client_total, duration) or not valid_receiver_total(server_total, duration):
+            forward_valid = False
+            loss_valid = False
+            continue
+        if client_total["bytes"] != server_total["bytes"]:
+            forward_valid = False
+            loss_valid = False
+            continue
+        forward_bytes += server_total["bytes"]
+        forward_bps += round(server_total["bits_per_second"])
+        if not isinstance(server_total.get("lost_packets"), int) or not isinstance(server_total.get("packets"), int):
+            loss_valid = False
+        else:
+            lost_packets += server_total["lost_packets"]
+            observed_packets += server_total["packets"]
+
+        server_intervals = server.get("intervals")
+        if not isinstance(server_intervals, list):
+            forward_valid = False
+            continue
+        for interval_index, interval in enumerate(server_intervals):
+            total = interval.get("sum", {})
+            seconds = total.get("seconds")
+            valid = (
+                total.get("sender") is False
+                and total.get("omitted") is False
+                and isinstance(seconds, (int, float))
+                and isinstance(total.get("bytes"), int)
+                and isinstance(total.get("bits_per_second"), (int, float))
+            )
+            while len(intervals) <= interval_index:
+                intervals.append({"profiles": 0, "bits_per_second": 0, "bytes": 0, "durations": [], "valid": True})
+            aggregate = intervals[interval_index]
+            aggregate["profiles"] += 1
+            if valid:
+                aggregate["bits_per_second"] += round(total["bits_per_second"])
+                aggregate["bytes"] += total["bytes"]
+                aggregate["durations"].append(round(seconds * 1_000_000))
+            else:
+                aggregate["valid"] = False
+
+    memory = {}
+    memory_complete = True
+    for role in ("client", "server"):
+        samples, complete = memory_samples(raw / f"memory-{role}.jsonl", role)
+        if len(samples) > duration:
+            samples = {
+                index: {**record, "elapsed_seconds": index}
+                for index, (_, record) in enumerate(sorted(samples.items())[-duration:], 1)
+            }
+        memory[role] = samples
+        memory_complete = memory_complete and complete and len(samples) >= duration
+
+    rtt_values = []
+    rtt_valid = True
+    loaded_paths = sorted(raw.glob("loaded-ping-*.log"))
+    if len(loaded_paths) != profile_count or profile_count == 0:
+        rtt_valid = False
+    for path in loaded_paths:
+        text = path.read_text()
+        transmitted = re.search(r"(\d+) packets transmitted", text)
+        replies = [float(value) for value in re.findall(r"time=([0-9.]+) ms", text)]
+        if not transmitted or int(transmitted.group(1)) != duration or not replies:
+            rtt_valid = False
+        rtt_values.extend(replies)
+    if not rtt_values:
+        rtt_valid = False
+
+    samples = []
+    combined_memory_peak = None
+    for index in range(max(len(intervals), duration)):
+        elapsed = index + 1
+        interval = intervals[index] if index < len(intervals) else None
+        interval_complete = (
+            interval is not None
+            and interval["valid"]
+            and interval["profiles"] == profile_count
+            and len(interval["durations"]) == profile_count
+            and all(MIN_INTERVAL_MICROSECONDS <= value <= MAX_INTERVAL_MICROSECONDS for value in interval["durations"])
+        )
+        hosts = []
+        combined_memory = 0
+        sample_memory_complete = True
+        for role in ("client", "server"):
+            record = memory[role].get(elapsed)
+            if record is None:
+                hostname = next(iter(memory[role].values()), {}).get("host", role)
+                value = None
+                sample_memory_complete = False
+            else:
+                hostname = record["host"]
+                value = record["memory_bytes"]
+                if value is None:
+                    sample_memory_complete = False
+            hosts.append({"host": hostname, "role": role, "memory_bytes": value})
+            if value is not None and combined_memory is not None:
+                combined_memory += value
+            else:
+                combined_memory = None
+        if combined_memory is not None:
+            combined_memory_peak = max(combined_memory_peak or 0, combined_memory)
+        if not sample_memory_complete:
+            combined_memory = None
+        samples.append({
+            "elapsed_seconds": elapsed,
+            "duration_microseconds": round(sum(interval["durations"]) / len(interval["durations"])) if interval_complete else None,
+            "forward_bits_per_second": interval["bits_per_second"] if interval_complete else None,
+            "reverse_bits_per_second": None,
+            "forward_bytes": interval["bytes"] if interval_complete else None,
+            "reverse_bytes": None,
+            "memory_bytes": combined_memory,
+            "memory_by_host": hosts,
+        })
+
+    if not forward_valid or len(intervals) < duration:
+        forward_status = UNVERIFIED
+        overall_forward_bps = None
+        overall_forward_bytes = None
+    else:
+        forward_status = MEASURED
+        overall_forward_bps = forward_bps
+        overall_forward_bytes = forward_bytes
+
+    memory_by_host = []
+    for role in ("client", "server"):
+        values = [record["memory_bytes"] for record in memory[role].values() if record["memory_bytes"] is not None]
+        host = next(iter(memory[role].values()), {}).get("host", role)
+        complete = memory_complete and len(values) >= duration
+        memory_by_host.append({
+            "host": host,
+            "role": role,
+            "memory_bytes": max(values) if values else None,
+            "status": MEASURED if complete else UNVERIFIED,
+        })
+    if not memory_complete:
+        combined_memory_peak = None
+
+    aggregate = {
+        "sessions_established": int((raw / "sessions-established").read_text()),
+        "throughput": {
+            "forward_bits_per_second": overall_forward_bps,
+            "reverse_bits_per_second": None,
+            "forward_bytes": overall_forward_bytes,
+            "reverse_bytes": None,
+            "forward_status": forward_status,
+            "reverse_status": NOT_MEASURED,
+        },
+        "loss": {
+            "packets": lost_packets if loss_valid and observed_packets > 0 else None,
+            "basis_points": round(lost_packets * 10_000 / observed_packets) if loss_valid and observed_packets > 0 else None,
+            "status": MEASURED if loss_valid and observed_packets > 0 else UNVERIFIED,
+        },
+        "rtt_microseconds": round(sum(rtt_values) * 1000 / len(rtt_values)) if rtt_valid else None,
+        "rtt_status": MEASURED if rtt_valid else UNVERIFIED,
+        "rtt_scope": "under-load" if rtt_valid else None,
+        "memory_bytes": combined_memory_peak,
+        "memory_status": MEASURED if memory_complete else UNVERIFIED,
+        "memory_by_host": memory_by_host,
+        "samples": samples,
+    }
+    (raw / "aggregate.json").write_text(json.dumps(aggregate, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: aggregate.py <raw-directory> <duration-seconds>")
+    main(sys.argv[1], int(sys.argv[2]))
