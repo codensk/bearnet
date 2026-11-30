@@ -1,0 +1,884 @@
+use bearnet_protocol::IdentityKeyPair;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    fmt::Write as _,
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const REPORT_VERSION: u32 = 1;
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
+const MIN_FORMAL_LINK_BITS_PER_SECOND: u64 = 2_500_000_000;
+const MIN_FORMAL_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const EXPECTED_CIPHER: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+const USAGE: &str = "usage:\n  bearnet-load --config <path> [--output-dir <path>]\n  bearnet-load report --config <path> --input <raw.json> --output <report.json> --nic <name> [--formal]\n  bearnet-load preflight --config <path> --nic <name> --formal";
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoadConfig {
+    version: u32,
+    profiles: usize,
+    mode: String,
+    server_listen: SocketAddr,
+    client_endpoint: SocketAddr,
+    test_endpoint: Ipv4Addr,
+    first_tunnel_ipv4: Ipv4Addr,
+    mtu_bytes: u32,
+    cipher: String,
+    streams: u32,
+    duration_seconds: u64,
+    target_bits_per_second: u64,
+}
+
+#[derive(Debug)]
+struct GeneratedProfiles {
+    profile_count: usize,
+    registry_path: PathBuf,
+}
+
+#[derive(Serialize)]
+struct ClientProfileFile<'a> {
+    format_version: u32,
+    profile_id: Uuid,
+    identity_private_key: &'a str,
+    server_public_key: &'a str,
+    udp_endpoint: SocketAddr,
+    tunnel_ips: [Ipv4Addr; 1],
+    mtu: u32,
+}
+
+#[derive(Serialize)]
+struct PublicProfile {
+    id: Uuid,
+    public_key: String,
+    tunnel_ips: [Ipv4Addr; 1],
+}
+
+#[derive(Serialize)]
+struct PublicRegistry {
+    schema_version: u32,
+    server_public_key: String,
+    udp_endpoint: SocketAddr,
+    profiles: Vec<PublicProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawResults {
+    sessions_established: u64,
+    throughput: Throughput,
+    loss: Loss,
+    rtt_microseconds: Option<u64>,
+    memory_bytes: u64,
+    samples: Vec<MetricSample>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Throughput {
+    forward_bits_per_second: u64,
+    reverse_bits_per_second: u64,
+    forward_bytes: u64,
+    reverse_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Loss {
+    packets: u64,
+    basis_points: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MetricSample {
+    elapsed_seconds: u64,
+    forward_bits_per_second: u64,
+    reverse_bits_per_second: u64,
+    forward_bytes: u64,
+    reverse_bytes: u64,
+    memory_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct HostInfo {
+    name: String,
+    kernel: String,
+    cpu_model: String,
+    cpu_cores: usize,
+    ram_bytes: u64,
+    nic: NicInfo,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct NicInfo {
+    name: String,
+    speed_bits_per_second: u64,
+    mtu_bytes: u32,
+}
+
+#[derive(Serialize)]
+struct ReportConfiguration<'a> {
+    mode: &'a str,
+    server_listen: SocketAddr,
+    client_endpoint: SocketAddr,
+    test_endpoint: Ipv4Addr,
+    mtu_bytes: u32,
+    cipher: &'a str,
+    streams: u32,
+    profiles: usize,
+    duration_seconds: u64,
+    target_bits_per_second: u64,
+}
+
+#[derive(Serialize)]
+struct BenchmarkReport<'a> {
+    schema_version: u32,
+    status: &'a str,
+    host: &'a HostInfo,
+    configuration: ReportConfiguration<'a>,
+    sessions_established: u64,
+    throughput: &'a Throughput,
+    loss: &'a Loss,
+    rtt_microseconds: Option<u64>,
+    memory_bytes: u64,
+    samples: &'a [MetricSample],
+}
+
+fn load_config(path: &Path) -> Result<LoadConfig, String> {
+    let bytes = fs::read(path).map_err(|_| "cannot read load configuration".to_owned())?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err("load configuration exceeds 64 KiB".to_owned());
+    }
+    let config: LoadConfig =
+        toml::from_slice(&bytes).map_err(|_| "load configuration TOML is invalid".to_owned())?;
+    let last_address = u32::from(config.first_tunnel_ipv4)
+        .checked_add(config.profiles.saturating_sub(1) as u32)
+        .ok_or_else(|| "profile tunnel address range overflows IPv4".to_owned())?;
+    if config.version != 1
+        || !(1..=100).contains(&config.profiles)
+        || !matches!(config.mode.as_str(), "namespace-smoke" | "distributed")
+        || !(1280..=65_517).contains(&config.mtu_bytes)
+        || config.cipher != EXPECTED_CIPHER
+        || config.streams == 0
+        || config.duration_seconds == 0
+        || config.target_bits_per_second == 0
+        || last_address < u32::from(config.first_tunnel_ipv4)
+    {
+        return Err("load configuration values are invalid".to_owned());
+    }
+    Ok(config)
+}
+
+fn random_identity() -> Result<(Zeroizing<[u8; 32]>, IdentityKeyPair), String> {
+    let mut private = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut private[..]).map_err(|_| "cannot generate test identity".to_owned())?;
+    let identity = IdentityKeyPair::from_private(private.to_vec())
+        .map_err(|_| "cannot generate test identity".to_owned())?;
+    Ok((private, identity))
+}
+
+fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| "cannot create private runtime file".to_owned())?;
+        std::io::Write::write_all(&mut file, contents)
+            .map_err(|_| "cannot write private runtime file".to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents).map_err(|_| "cannot write private runtime file".to_owned())
+    }
+}
+
+fn generate_profiles(config: &LoadConfig, output_dir: &Path) -> Result<GeneratedProfiles, String> {
+    if output_dir.exists() {
+        return Err(
+            "output directory already exists; refusing to reuse runtime material".to_owned(),
+        );
+    }
+    fs::create_dir_all(output_dir).map_err(|_| "cannot create load output directory".to_owned())?;
+    let result = generate_profiles_fresh(config, output_dir);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(output_dir);
+    }
+    result
+}
+
+fn generate_profiles_fresh(
+    config: &LoadConfig,
+    output_dir: &Path,
+) -> Result<GeneratedProfiles, String> {
+    let private_dir = output_dir.join("private");
+    fs::create_dir(&private_dir)
+        .map_err(|_| "cannot create private runtime directory".to_owned())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "cannot protect private runtime directory".to_owned())?;
+    }
+
+    let (server_private, server_identity) = random_identity()?;
+    let server_private_hex = Zeroizing::new(hex::encode(&server_private[..]));
+    let server_public_hex = hex::encode(server_identity.public_key().as_bytes());
+    let mut public_profiles = Vec::with_capacity(config.profiles);
+    let mut server_config = Zeroizing::new(String::new());
+    writeln!(server_config, "version = 1").map_err(|_| "cannot format server config")?;
+    writeln!(server_config, "listen_addr = \"{}\"", config.server_listen)
+        .map_err(|_| "cannot format server config")?;
+    writeln!(server_config, "tun_name = \"bn8stun\"").map_err(|_| "cannot format server config")?;
+    writeln!(server_config, "queue_capacity = 256").map_err(|_| "cannot format server config")?;
+    writeln!(server_config, "shard_count = 4").map_err(|_| "cannot format server config")?;
+    writeln!(server_config, "cookie_policy = \"require-cookie\"")
+        .map_err(|_| "cannot format server config")?;
+    writeln!(server_config, "[server]").map_err(|_| "cannot format server config")?;
+    writeln!(
+        server_config,
+        "identity_private_key = \"{}\"",
+        server_private_hex.as_str()
+    )
+    .map_err(|_| "cannot format server config")?;
+
+    for index in 0..config.profiles {
+        let (client_private, client_identity) = random_identity()?;
+        let client_private_hex = Zeroizing::new(hex::encode(&client_private[..]));
+        let client_public_hex = hex::encode(client_identity.public_key().as_bytes());
+        let profile_id = Uuid::new_v4();
+        let tunnel_ip = Ipv4Addr::from(u32::from(config.first_tunnel_ipv4) + index as u32);
+        let profile = ClientProfileFile {
+            format_version: 1,
+            profile_id,
+            identity_private_key: client_private_hex.as_str(),
+            server_public_key: &server_public_hex,
+            udp_endpoint: config.client_endpoint,
+            tunnel_ips: [tunnel_ip],
+            mtu: config.mtu_bytes,
+        };
+        let profile_json = Zeroizing::new(
+            serde_json::to_vec_pretty(&profile)
+                .map_err(|_| "cannot encode client profile".to_owned())?,
+        );
+        write_private(
+            &private_dir.join(format!("client-{index:03}.bearnet")),
+            &profile_json,
+        )?;
+        writeln!(server_config, "[[profiles]]").map_err(|_| "cannot format server config")?;
+        writeln!(server_config, "id = \"{profile_id}\"")
+            .map_err(|_| "cannot format server config")?;
+        writeln!(server_config, "public_key = \"{client_public_hex}\"")
+            .map_err(|_| "cannot format server config")?;
+        writeln!(server_config, "tunnel_ips = [\"{tunnel_ip}\"]")
+            .map_err(|_| "cannot format server config")?;
+        public_profiles.push(PublicProfile {
+            id: profile_id,
+            public_key: client_public_hex,
+            tunnel_ips: [tunnel_ip],
+        });
+    }
+    write_private(&private_dir.join("server.toml"), server_config.as_bytes())?;
+
+    let registry = PublicRegistry {
+        schema_version: 1,
+        server_public_key: server_public_hex,
+        udp_endpoint: config.client_endpoint,
+        profiles: public_profiles,
+    };
+    let registry_path = output_dir.join("public-registry.json");
+    let registry_json = serde_json::to_vec_pretty(&registry)
+        .map_err(|_| "cannot encode public registry".to_owned())?;
+    fs::write(&registry_path, registry_json)
+        .map_err(|_| "cannot write public registry".to_owned())?;
+    Ok(GeneratedProfiles {
+        profile_count: config.profiles,
+        registry_path,
+    })
+}
+
+fn read_raw_results(path: &Path) -> Result<RawResults, String> {
+    let bytes = fs::read(path).map_err(|_| "cannot read raw benchmark results".to_owned())?;
+    serde_json::from_slice(&bytes).map_err(|_| "raw benchmark results JSON is invalid".to_owned())
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn inspect_host(nic: &str) -> Result<HostInfo, String> {
+    if nic.is_empty()
+        || !nic
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err("NIC name is invalid".to_owned());
+    }
+    let name = read_trimmed(Path::new("/etc/hostname")).unwrap_or_else(|| "unknown".to_owned());
+    let kernel = read_trimmed(Path::new("/proc/sys/kernel/osrelease"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let cpu_text = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let cpu_model = cpu_text
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            matches!(key.trim(), "model name" | "Hardware" | "Processor")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let cpu_cores = std::thread::available_parallelism()
+        .map_err(|_| "cannot determine CPU core count".to_owned())?
+        .get();
+    let memory_text =
+        fs::read_to_string("/proc/meminfo").map_err(|_| "cannot determine host RAM".to_owned())?;
+    let ram_bytes = memory_text
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            rest.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+        .ok_or_else(|| "cannot determine host RAM".to_owned())?;
+    let nic_root = Path::new("/sys/class/net").join(nic);
+    let speed_megabits = read_trimmed(&nic_root.join("speed"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mtu_bytes = read_trimmed(&nic_root.join("mtu"))
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| "cannot determine NIC MTU".to_owned())?;
+    Ok(HostInfo {
+        name,
+        kernel,
+        cpu_model,
+        cpu_cores,
+        ram_bytes,
+        nic: NicInfo {
+            name: nic.to_owned(),
+            speed_bits_per_second: speed_megabits.saturating_mul(1_000_000),
+            mtu_bytes,
+        },
+    })
+}
+
+fn validate_formal(config: &LoadConfig, host: &HostInfo) -> Result<(), String> {
+    if host.nic.speed_bits_per_second < MIN_FORMAL_LINK_BITS_PER_SECOND {
+        return Err(
+            "formal 1 Gbit/s verification requires a host link of at least 2.5 Gbit/s".to_owned(),
+        );
+    }
+    if config.mode != "distributed" {
+        return Err("formal verification requires distributed mode with real hosts".to_owned());
+    }
+    if config.duration_seconds < 900 {
+        return Err("formal verification requires at least 900 seconds".to_owned());
+    }
+    if config.profiles < 100 {
+        return Err("formal verification requires at least 100 profiles".to_owned());
+    }
+    if host.cpu_cores < 4 || host.ram_bytes < MIN_FORMAL_RAM_BYTES {
+        return Err("formal verification requires at least 4 CPU cores and 8 GiB RAM".to_owned());
+    }
+    if config.target_bits_per_second < 1_000_000_000 {
+        return Err("formal verification requires a 1 Gbit/s target".to_owned());
+    }
+    Ok(())
+}
+
+fn render_report(config: &LoadConfig, host: &HostInfo, raw: RawResults) -> Result<String, String> {
+    if raw.samples.is_empty() {
+        return Err("raw benchmark results contain no per-second samples".to_owned());
+    }
+    let report = BenchmarkReport {
+        schema_version: REPORT_VERSION,
+        status: &config.mode,
+        host,
+        configuration: ReportConfiguration {
+            mode: &config.mode,
+            server_listen: config.server_listen,
+            client_endpoint: config.client_endpoint,
+            test_endpoint: config.test_endpoint,
+            mtu_bytes: config.mtu_bytes,
+            cipher: &config.cipher,
+            streams: config.streams,
+            profiles: config.profiles,
+            duration_seconds: config.duration_seconds,
+            target_bits_per_second: config.target_bits_per_second,
+        },
+        sessions_established: raw.sessions_established,
+        throughput: &raw.throughput,
+        loss: &raw.loss,
+        rtt_microseconds: raw.rtt_microseconds,
+        memory_bytes: raw.memory_bytes,
+        samples: &raw.samples,
+    };
+    let mut json = serde_json::to_string_pretty(&report)
+        .map_err(|_| "cannot encode benchmark report".to_owned())?;
+    json.push('\n');
+    Ok(json)
+}
+
+type Options = HashMap<String, OsString>;
+
+fn required_option(arguments: &Options, name: &str) -> Result<OsString, String> {
+    arguments
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("missing {name}"))
+}
+
+fn option_pairs(arguments: Vec<OsString>) -> Result<Options, String> {
+    let mut options = HashMap::new();
+    let mut arguments = arguments.into_iter();
+    while let Some(flag) = arguments.next() {
+        let flag = flag.into_string().map_err(|_| USAGE.to_owned())?;
+        if !matches!(
+            flag.as_str(),
+            "--config" | "--output-dir" | "--input" | "--output" | "--nic"
+        ) {
+            return Err(USAGE.to_owned());
+        }
+        let value = arguments.next().ok_or_else(|| USAGE.to_owned())?;
+        if options.insert(flag, value).is_some() {
+            return Err("duplicate load option".to_owned());
+        }
+    }
+    Ok(options)
+}
+
+fn ensure_options(options: &Options, allowed: &[&str]) -> Result<(), String> {
+    if options.keys().all(|flag| allowed.contains(&flag.as_str())) {
+        Ok(())
+    } else {
+        Err(USAGE.to_owned())
+    }
+}
+
+fn run(arguments: Vec<OsString>) -> Result<(), String> {
+    if arguments
+        .iter()
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let command = arguments
+        .first()
+        .and_then(|argument| argument.to_str())
+        .filter(|argument| matches!(*argument, "report" | "preflight"))
+        .map(str::to_owned);
+    let skip = usize::from(command.is_some());
+    let formal = arguments.iter().any(|argument| argument == "--formal");
+    let filtered = arguments
+        .into_iter()
+        .skip(skip)
+        .filter(|argument| argument != "--formal")
+        .collect::<Vec<_>>();
+    let pairs = option_pairs(filtered)?;
+    let config_path = PathBuf::from(required_option(&pairs, "--config")?);
+    let config = load_config(&config_path)?;
+    match command.as_deref() {
+        None => {
+            ensure_options(&pairs, &["--config", "--output-dir"])?;
+            if formal {
+                return Err("generation does not take --formal".to_owned());
+            }
+            let output = pairs
+                .get("--output-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("tests/load/.runtime/generated"));
+            let generated = generate_profiles(&config, &output)?;
+            println!(
+                "generated {} isolated test profiles; public registry: {}",
+                generated.profile_count,
+                generated.registry_path.display()
+            );
+        }
+        Some("preflight") => {
+            ensure_options(&pairs, &["--config", "--nic"])?;
+            if !formal {
+                return Err("preflight requires --formal".to_owned());
+            }
+            let nic = required_option(&pairs, "--nic")?;
+            let host = inspect_host(
+                nic.to_str()
+                    .ok_or_else(|| "NIC name is not valid UTF-8".to_owned())?,
+            )?;
+            validate_formal(&config, &host)?;
+            println!("formal benchmark preflight passed");
+        }
+        Some("report") => {
+            ensure_options(&pairs, &["--config", "--input", "--output", "--nic"])?;
+            let input = PathBuf::from(required_option(&pairs, "--input")?);
+            let output = PathBuf::from(required_option(&pairs, "--output")?);
+            let nic = required_option(&pairs, "--nic")?;
+            let raw = read_raw_results(&input)?;
+            let host = inspect_host(
+                nic.to_str()
+                    .ok_or_else(|| "NIC name is not valid UTF-8".to_owned())?,
+            )?;
+            if formal {
+                validate_formal(&config, &host)?;
+            }
+            let report = render_report(&config, &host, raw)?;
+            fs::write(&output, report).map_err(|_| "cannot write benchmark report".to_owned())?;
+        }
+        Some(_) => unreachable!(),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(std::env::args_os().skip(1).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("bearnet-load: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let sequence = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "bearnet-load-test-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn write(&self, name: &str, contents: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, contents).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config(directory: &TestDir, mode: &str, duration_seconds: u64) -> LoadConfig {
+        let path = directory.write(
+            "load.toml",
+            &format!(
+                r#"version = 1
+profiles = 2
+mode = "{mode}"
+server_listen = "10.100.0.2:51820"
+client_endpoint = "10.100.0.2:51820"
+test_endpoint = "10.200.0.2"
+first_tunnel_ipv4 = "10.10.0.2"
+mtu_bytes = 1280
+cipher = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
+streams = 1
+duration_seconds = {duration_seconds}
+target_bits_per_second = 1000000000
+"#
+            ),
+        );
+        load_config(&path).unwrap()
+    }
+
+    fn host(speed_bits_per_second: u64) -> HostInfo {
+        HostInfo {
+            name: "load-test".to_owned(),
+            kernel: "test-kernel".to_owned(),
+            cpu_model: "test-cpu".to_owned(),
+            cpu_cores: 8,
+            ram_bytes: 16 * 1024 * 1024 * 1024,
+            nic: NicInfo {
+                name: "eth-test".to_owned(),
+                speed_bits_per_second,
+                mtu_bytes: 1500,
+            },
+        }
+    }
+
+    fn raw_results() -> RawResults {
+        serde_json::from_value(json!({
+            "sessions_established": 2,
+            "throughput": {
+                "forward_bits_per_second": 8000000,
+                "reverse_bits_per_second": 16000000,
+                "forward_bytes": 15000000,
+                "reverse_bytes": 30000000
+            },
+            "loss": {"packets": 3, "basis_points": 25},
+            "rtt_microseconds": 4200,
+            "memory_bytes": 1048576,
+            "samples": [{
+                "elapsed_seconds": 1,
+                "forward_bits_per_second": 8000000,
+                "reverse_bits_per_second": 16000000,
+                "forward_bytes": 1000000,
+                "reverse_bytes": 2000000,
+                "memory_bytes": 1048576
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn report_has_versioned_fields_and_explicit_units() {
+        let directory = TestDir::new();
+        let report = render_report(
+            &config(&directory, "namespace-smoke", 15),
+            &host(10_000_000_000),
+            raw_results(),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&report).unwrap();
+
+        assert_eq!(value["schema_version"], 1);
+        for pointer in [
+            "/host/name",
+            "/host/kernel",
+            "/host/cpu_model",
+            "/host/cpu_cores",
+            "/host/ram_bytes",
+            "/host/nic/name",
+            "/host/nic/speed_bits_per_second",
+            "/host/nic/mtu_bytes",
+            "/configuration/mtu_bytes",
+            "/configuration/cipher",
+            "/configuration/streams",
+            "/throughput/forward_bits_per_second",
+            "/throughput/reverse_bits_per_second",
+            "/throughput/forward_bytes",
+            "/throughput/reverse_bytes",
+            "/loss/packets",
+            "/loss/basis_points",
+            "/rtt_microseconds",
+            "/memory_bytes",
+            "/samples/0/elapsed_seconds",
+            "/samples/0/memory_bytes",
+        ] {
+            assert!(!value.pointer(pointer).is_none(), "missing {pointer}");
+        }
+    }
+
+    #[test]
+    fn report_rejects_secret_bearing_raw_input_without_echoing_it() {
+        let directory = TestDir::new();
+        let private_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let path = directory.write(
+            "raw.json",
+            &json!({"identity_private_key": private_key}).to_string(),
+        );
+
+        let error = read_raw_results(&path).unwrap_err();
+        assert!(!error.contains(private_key));
+    }
+
+    #[test]
+    fn formal_preflight_refuses_links_below_two_point_five_gbit() {
+        let directory = TestDir::new();
+        let error = validate_formal(
+            &config(&directory, "distributed", 900),
+            &host(1_000_000_000),
+        )
+        .unwrap_err();
+        assert!(error.contains("2.5 Gbit/s"), "{error}");
+    }
+
+    #[test]
+    fn generated_registry_is_public_and_profiles_stay_private() {
+        let directory = TestDir::new();
+        let output = directory.path().join("generated");
+        let generated =
+            generate_profiles(&config(&directory, "namespace-smoke", 15), &output).unwrap();
+        assert_eq!(generated.profile_count, 2);
+
+        let registry = fs::read_to_string(&generated.registry_path).unwrap();
+        assert!(!registry.contains("private_key"));
+        let first_profile = fs::read_to_string(output.join("private/client-000.bearnet")).unwrap();
+        let private_key = serde_json::from_str::<Value>(&first_profile).unwrap()
+            ["identity_private_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!registry.contains(&private_key));
+        assert!(output.join("private/server.toml").is_file());
+    }
+
+    #[test]
+    fn cli_options_are_named_and_order_independent() {
+        let directory = TestDir::new();
+        let config_path = directory.path().join("load.toml");
+        let _config = config(&directory, "namespace-smoke", 15);
+        let output = directory.path().join("ordered-output");
+
+        run(vec![
+            OsString::from("--output-dir"),
+            output.clone().into_os_string(),
+            OsString::from("--config"),
+            config_path.into_os_string(),
+        ])
+        .unwrap();
+        assert!(output.join("public-registry.json").is_file());
+    }
+
+    #[test]
+    fn cli_rejects_unknown_options() {
+        let directory = TestDir::new();
+        let config_path = directory.path().join("load.toml");
+        let _config = config(&directory, "namespace-smoke", 15);
+        let output = directory.path().join("unknown-output");
+
+        run(vec![
+            OsString::from("--config"),
+            config_path.into_os_string(),
+            OsString::from("--unknown"),
+            output.clone().into_os_string(),
+        ])
+        .unwrap_err();
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn interrupted_harness_cleans_processes_namespaces_and_private_files() {
+        let directory = TestDir::new();
+        let fake_bin = directory.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let log = directory.path().join("ip.log");
+        let ip = fake_bin.join("ip");
+        fs::write(&ip, "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$FAKE_IP_LOG\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&ip).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&ip, permissions).unwrap();
+        }
+        let private = directory.path().join("runtime/work-interrupted");
+        let wrapper = directory.write(
+            "interrupt.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+RUNTIME_DIR=$PRIVATE_ROOT
+WORK_DIR=$PRIVATE_ROOT/work-interrupted
+CLIENT_NS=bn8-interrupted-client
+SERVER_NS=bn8-interrupted-server
+INTERNET_NS=bn8-interrupted-internet
+mkdir -p "$WORK_DIR"
+printf 'private fixture' >"$WORK_DIR/client.bearnet"
+sleep 30 &
+PIDS+=("$!")
+setsid bash -c 'sleep 30 & printf "%s\n" "$!" >"$CHILD_PID_FILE"; wait' >/dev/null 2>&1 &
+GROUP_PID=$!
+printf '%s\n' "$GROUP_PID" >"$GROUP_PID_FILE"
+PROCESS_GROUPS+=("$GROUP_PID")
+for _ in {1..50}; do
+    [[ -s $CHILD_PID_FILE ]] && break
+    sleep 0.02
+done
+install_traps
+kill -INT $$
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(&wrapper)
+            .env(
+                "LOAD_HARNESS",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/run-udp.sh"),
+            )
+            .env("PRIVATE_ROOT", directory.path().join("runtime"))
+            .env("FAKE_IP_LOG", &log)
+            .env("CHILD_PID_FILE", directory.path().join("child.pid"))
+            .env("GROUP_PID_FILE", directory.path().join("group.pid"))
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+
+        let child_pid = fs::read_to_string(directory.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let group_pid = fs::read_to_string(directory.path().join("group.pid"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let process = Command::new("ps")
+            .args(["-o", "stat=", "-p"])
+            .arg(child_pid.to_string())
+            .output()
+            .unwrap();
+        let child_alive = process.status.success()
+            && !String::from_utf8_lossy(&process.stdout)
+                .trim()
+                .starts_with('Z');
+        let _ = Command::new("kill")
+            .args(["-KILL", "--"])
+            .arg(format!("-{group_pid}"))
+            .status();
+
+        assert!(
+            !child_alive,
+            "namespaced child process survived group cleanup"
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(130),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!private.exists());
+        let cleanup = fs::read_to_string(log).unwrap();
+        assert!(
+            cleanup.contains("netns del bn8-interrupted-client"),
+            "{cleanup}"
+        );
+        assert!(
+            cleanup.contains("netns del bn8-interrupted-server"),
+            "{cleanup}"
+        );
+        assert!(
+            cleanup.contains("netns del bn8-interrupted-internet"),
+            "{cleanup}"
+        );
+    }
+}

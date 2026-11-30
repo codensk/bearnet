@@ -16,7 +16,7 @@ The test performs the following checks:
 - A fresh, ready leak capture is established before killing the server. Both protected routes still select TUN, no default route exists, ping and HTTP fail, and the capture contains zero direct client-to-Internet packets. Failed `ip` or capture commands always fail the test.
 - Predictable private DER/config/profile URLs must return HTTP 404; the document root contains only `index.html`.
 
-The baseline and tunnel numbers describe only this disposable namespace topology. They are not a production throughput result and do not verify the later 100-profile, 1 Gbit/s, 15-minute target.
+The baseline and tunnel numbers describe only this disposable namespace topology. They are not a production throughput result and do not verify the later 100-profile, 1 Gbit/s, 15-minute target. The measured forward/reverse diagnosis, subsequent baseline, and reproducible load harness are documented in `performance.md`.
 
 ## Native Linux
 

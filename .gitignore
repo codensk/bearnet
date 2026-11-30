@@ -5,3 +5,4 @@
 *.rs.bk
 *.profraw
 tests/e2e/.runtime/
+tests/load/.runtime/

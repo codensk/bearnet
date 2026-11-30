@@ -587,6 +587,44 @@ async fn one_send_produces_at_most_one_heuristic_rtt_sample() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn heuristic_data_rtt_does_not_reduce_pacing_rate() {
+    let limits = SessionLimits {
+        congestion: CongestionConfig {
+            initial_rate_bytes_per_second: 6_400,
+            minimum_rate_bytes_per_second: 100,
+            maximum_rate_bytes_per_second: 6_400,
+            burst_bytes: 65_536,
+        },
+        ..SessionLimits::default()
+    };
+    let (socket, _alternate) = bind_server().await;
+    let (config, registry) = config(socket.local_addr().unwrap(), limits);
+    let server = tokio::spawn(async move {
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let (mut session, source) = accept_client(&socket, &mut handshake, &registry, limits).await;
+        activate_and_reply(&socket, &mut session, source, b"proof", b"ready").await;
+        for expected in [&b"first"[..], &b"second"[..]] {
+            let (frame, _) = recv_frame(&socket).await;
+            open_ip(&mut session, &frame, expected);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let response = session.seal_ip(expected, now()).unwrap();
+            send_frame(&socket, &response, source).await;
+        }
+    });
+
+    let mut client = connect(config).await;
+    client.send_ip(b"proof").await.unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"ready");
+    for expected in [&b"first"[..], &b"second"[..]] {
+        client.send_ip(expected).await.unwrap();
+        assert_eq!(recv_ip(&mut client).await, expected);
+    }
+    assert_eq!(client.metrics().pacing_rate_bytes_per_second, 6_400);
+    client.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn local_ingress_overflow_does_not_reduce_network_send_rate() {
     let limits = SessionLimits {
         congestion: CongestionConfig {

@@ -1,7 +1,7 @@
 use crate::{metrics::SharedMetrics, ClientConfig, ClientMetrics, ClientProfile};
 use bearnet_protocol::{
-    ClientHandshake, DataFrame, Error as ProtocolError, HandshakeOutput, PathSample, ServerHello,
-    Session, SessionError, SessionEvent,
+    ClientHandshake, DataFrame, Error as ProtocolError, HandshakeOutput, ServerHello, Session,
+    SessionError, SessionEvent,
 };
 use std::{
     fmt, io,
@@ -248,6 +248,7 @@ async fn run_owner(
     let mut timer = tokio::time::interval(KEEPALIVE_TICK);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut buffer = vec![0; MAX_DATAGRAM_LEN];
+    metrics.record_pacing_rate(session.congestion().rate_bytes_per_second());
 
     loop {
         if session.is_closed() && pending.take().is_some() {
@@ -333,11 +334,6 @@ async fn run_owner(
                         if let Some(sent_at) = last_sent_at.take() {
                             if let Some(rtt) = received_at.checked_duration_since(sent_at) {
                                 metrics.record_rtt(rtt);
-                                session.congestion_mut().on_ack_sample(PathSample {
-                                    rtt,
-                                    loss: 0.0,
-                                    now: received_at,
-                                });
                             }
                         }
 

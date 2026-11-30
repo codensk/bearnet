@@ -36,6 +36,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bearnet-load"
+version = "0.1.0"
+dependencies = [
+ "bearnet-protocol",
+ "getrandom 0.3.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "toml",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "bearnet-protocol"
 version = "0.1.0"
 dependencies = [

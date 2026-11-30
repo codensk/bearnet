@@ -181,6 +181,10 @@ impl Forwarder {
         counters
             .udp_packets_in
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        counters.udp_bytes_in.fetch_add(
+            (16 + frame.ciphertext.len()) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let Some(entry) = self.table.lookup(frame.session_id).await else {
             counters
                 .invalid_frames
@@ -234,11 +238,15 @@ impl Forwarder {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return;
                 }
+                let packet_len = packet.len() as u64;
                 match self.tun_sink.try_send(packet) {
                     Ok(()) => {
                         counters
                             .tun_packets_out
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        counters
+                            .tun_bytes_out
+                            .fetch_add(packet_len, std::sync::atomic::Ordering::Relaxed);
                     }
                     Err(_) => {
                         counters
@@ -265,6 +273,9 @@ impl Forwarder {
         counters
             .tun_packets_in
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        counters
+            .tun_bytes_in
+            .fetch_add(packet.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let Some(entry) = self.table.route(info.destination).await else {
             return;
         };
@@ -301,6 +312,9 @@ impl Forwarder {
                 counters
                     .udp_packets_out
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                counters
+                    .udp_bytes_out
+                    .fetch_add(encoded_len, std::sync::atomic::Ordering::Relaxed);
             }
             Err(_) => {
                 counters

@@ -1,0 +1,12 @@
+version = 1
+profiles = 100
+mode = "namespace-smoke"
+server_listen = "10.100.0.2:51820"
+client_endpoint = "10.100.0.2:51820"
+test_endpoint = "10.200.0.2"
+first_tunnel_ipv4 = "10.10.0.2"
+mtu_bytes = 1280
+cipher = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
+streams = 1
+duration_seconds = 15
+target_bits_per_second = 1000000000

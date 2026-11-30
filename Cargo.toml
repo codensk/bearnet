@@ -1,3 +1,9 @@
 [workspace]
-members = ["crates/protocol", "crates/client-core", "crates/server", "crates/cli"]
+members = [
+    "crates/protocol",
+    "crates/client-core",
+    "crates/server",
+    "crates/cli",
+    "crates/load",
+]
 resolver = "2"

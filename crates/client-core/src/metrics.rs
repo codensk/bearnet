@@ -14,6 +14,9 @@ pub struct ClientMetrics {
     pub handshake_rtt: Option<Duration>,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    pub udp_datagrams_in: u64,
+    pub udp_datagrams_out: u64,
+    pub pacing_rate_bytes_per_second: u64,
     /// Exact local send/ingress-drop count. Network gaps and reordering are not included.
     pub packets_lost: u64,
     pub reconnects: u64,
@@ -25,6 +28,9 @@ pub(crate) struct SharedMetrics {
     handshake_rtt_nanos: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    udp_datagrams_in: AtomicU64,
+    udp_datagrams_out: AtomicU64,
+    pacing_rate_bytes_per_second: AtomicU64,
     packets_lost: AtomicU64,
     reconnects: AtomicU64,
     transport: TransportMode,
@@ -37,6 +43,9 @@ impl SharedMetrics {
             handshake_rtt_nanos: AtomicU64::new(NO_RTT),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
+            udp_datagrams_in: AtomicU64::new(0),
+            udp_datagrams_out: AtomicU64::new(0),
+            pacing_rate_bytes_per_second: AtomicU64::new(0),
             packets_lost: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             transport,
@@ -55,10 +64,17 @@ impl SharedMetrics {
 
     pub(crate) fn add_bytes_in(&self, bytes: usize) {
         self.bytes_in.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.udp_datagrams_in.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn add_bytes_out(&self, bytes: usize) {
         self.bytes_out.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.udp_datagrams_out.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_pacing_rate(&self, bytes_per_second: u64) {
+        self.pacing_rate_bytes_per_second
+            .store(bytes_per_second, Ordering::Relaxed);
     }
 
     pub(crate) fn add_packets_lost(&self, packets: u64) {
@@ -75,6 +91,9 @@ impl SharedMetrics {
             handshake_rtt: load_duration(&self.handshake_rtt_nanos),
             bytes_in: self.bytes_in.load(Ordering::Relaxed),
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
+            udp_datagrams_in: self.udp_datagrams_in.load(Ordering::Relaxed),
+            udp_datagrams_out: self.udp_datagrams_out.load(Ordering::Relaxed),
+            pacing_rate_bytes_per_second: self.pacing_rate_bytes_per_second.load(Ordering::Relaxed),
             packets_lost: self.packets_lost.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
             transport: self.transport,
@@ -90,5 +109,26 @@ fn load_duration(value: &AtomicU64) -> Option<Duration> {
     match value.load(Ordering::Relaxed) {
         NO_RTT => None,
         nanos => Some(Duration::from_nanos(nanos)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_accounting_also_counts_each_udp_datagram_once() {
+        let metrics = SharedMetrics::new(TransportMode::UdpOnly);
+        metrics.add_bytes_in(48);
+        metrics.add_bytes_in(52);
+        metrics.add_bytes_out(96);
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.bytes_in, 100);
+        assert_eq!(snapshot.bytes_out, 96);
+        assert_eq!(snapshot.udp_datagrams_in, 2);
+        assert_eq!(snapshot.udp_datagrams_out, 1);
+        metrics.record_pacing_rate(6_400);
+        assert_eq!(metrics.snapshot().pacing_rate_bytes_per_second, 6_400);
     }
 }
