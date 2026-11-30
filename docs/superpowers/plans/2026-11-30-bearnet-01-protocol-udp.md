@@ -298,14 +298,14 @@ Expected: cargo tests FAIL; shell syntax must already pass ShellCheck.
 
 - [ ] **Step 3: Implement CLI and isolated namespace topology**
 
-Create server/client namespaces, TUN interfaces, NAT and a third namespace representing an Internet endpoint. Route only test traffic, clean every namespace via trap, and never alter the host default route in the test harness.
+Create server/client namespaces, TUN interfaces, NAT and a third namespace representing an Internet endpoint. Route only test traffic, clean every namespace via trap, and never alter the host default route in the test harness. Write `BEARNET_TEST_ENDPOINT` to the git-ignored `tests/e2e/.runtime/env` for the subsequent iperf3 command.
 
 - [ ] **Step 4: Verify real IP traffic and leak behavior**
 
 Run: `sudo tests/e2e/udp-vpn.sh`
 Expected: IPv4 and IPv6 ping plus TCP HTTP requests traverse the tunnel; packet capture confirms ciphertext on the outer interface; killing the server produces no direct test-client route.
 
-Run: `iperf3 -c <namespace-test-endpoint> -t 10` through the harness.
+Run: `source tests/e2e/.runtime/env && iperf3 -c "$BEARNET_TEST_ENDPOINT" -t 10` through the harness.
 Expected: successful bidirectional TCP transfer with a recorded baseline, not yet a production performance claim.
 
 - [ ] **Step 5: Commit**
