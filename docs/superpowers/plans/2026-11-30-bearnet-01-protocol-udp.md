@@ -250,13 +250,13 @@ git commit -m "feat: add asynchronous BearNet UDP client"
 
 **Interfaces:**
 - Consumes: `UdpClient` peer behavior and protocol interfaces from Tasks 1–5.
-- Produces: `ServerConfig::load(Path) -> Result<ServerConfig>` for versioned static TOML containing server identity and public profile keys only.
+- Produces: `ServerConfig::load(Path) -> Result<ServerConfig>` for versioned static TOML containing server identity and public profile keys only. `shard_count` is limited to `1..=64`, `queue_capacity` to `1..=4096`, and out-of-range values return `ConfigError` before allocation. Profiles without assigned tunnel IPs must not forward inner IP packets.
 - Produces: `run(config: ServerConfig, shutdown: CancellationToken) -> Result<()>`.
 - Produces: `IpDevice` abstraction with async `read_packet`/`write_packet`, allowing `MockIpDevice` tests and Linux `TunDevice` production implementation.
 
 - [ ] **Step 1: Write failing forwarding and shard tests**
 
-Test IPv4/IPv6 packet validation, malformed inner packet drop with counter, two sessions sharded without global packet lock, revoked-profile removal, bounded queues under a slow TUN reader, and graceful cancellation. No test may require production private keys.
+Test IPv4/IPv6 packet validation, malformed inner packet drop with counter, two sessions making concurrent progress on independent shard workers without a global packet lock, revoked-profile removal, bounded queues under a slow TUN reader, and graceful cancellation. Add key-only and cross-profile source-spoofing rejection, out-of-range `shard_count`/`queue_capacity` rejection before allocation, blocked-writer/handshake cancellation, and unrelated-shard progress during a blocked writer. No test may require production private keys.
 
 - [ ] **Step 2: Run server tests to verify failure**
 
@@ -265,7 +265,7 @@ Expected: FAIL because server modules are missing.
 
 - [ ] **Step 3: Implement Tokio server and minimal-privilege TUN setup**
 
-Use `SO_REUSEPORT` and batched UDP I/O only behind runtime capability checks. Start with one correct TUN implementation, then enable multi-queue after the integration test passes. Apply revocations by immutable configuration snapshots; put metrics in shard-local counters with periodic aggregation.
+Use bounded dedicated UDP/handshake, shard-affine, TUN and scheduler workers on the multithreaded Tokio runtime; race shutdown against every potentially blocking path so one writer cannot stall unrelated shards or cancellation. Use `SO_REUSEPORT` and batched UDP I/O only behind runtime capability checks. Start with one correct TUN implementation, then enable multi-queue after the integration test passes. Apply revocations by immutable configuration snapshots; put metrics in shard-local counters with periodic aggregation. Reject forwarding from profiles without assigned tunnel IPs instead of accepting arbitrary source addresses.
 
 - [ ] **Step 4: Run unit and unsafe-code checks**
 
