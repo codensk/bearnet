@@ -323,6 +323,7 @@ git commit -m "test: verify real BearNet UDP IP tunnel"
 **Files:**
 - Create: `crates/load/Cargo.toml`, `crates/load/src/main.rs`, `tests/load/udp-100.toml`, `tests/load/run-udp.sh`, `docs/testing/performance.md`
 - Modify: `crates/server/src/metrics.rs`, `crates/client-core/src/metrics.rs`
+- Investigate/modify only with measured evidence: `crates/cli/src/lib.rs`, `crates/cli/tests/config.rs`
 
 **Interfaces:**
 - Consumes: running CLI/server from Task 7 and metrics from Task 5–6.
@@ -331,7 +332,7 @@ git commit -m "test: verify real BearNet UDP IP tunnel"
 
 - [ ] **Step 1: Write failing report-schema and cleanup tests**
 
-Assert required fields, no private keys in JSON, stable units (bytes and bits explicitly named), deterministic cleanup after interruption, and refusal when the host link is below 2.5 Gbit/s for the formal 1 Gbit/s target test.
+Assert required fields, no private keys in JSON, stable units (bytes and bits explicitly named), deterministic cleanup after interruption, and refusal when the host link is below 2.5 Gbit/s for the formal 1 Gbit/s target test. Reproduce Task 7's forward/reverse throughput asymmetry and add a focused failing regression for the confirmed mechanism before changing any performance-sensitive code; do not guess at a root cause.
 
 - [ ] **Step 2: Run harness tests to verify failure**
 
@@ -340,12 +341,12 @@ Expected: FAIL because report generation and preflight are absent.
 
 - [ ] **Step 3: Implement the reproducible load harness**
 
-Reuse Task 7 namespaces for functional load; support a distributed mode with real hosts for the formal benchmark. Record metrics every second and preserve raw results separately from the human summary.
+Reuse Task 7 namespaces for functional load; support a distributed mode with real hosts for the formal benchmark. Record metrics every second and preserve raw results separately from the human summary. Document the measured forward/reverse asymmetry mechanism and, only if the regression proves it, make the smallest evidence-backed optimization while preserving bounded backpressure and cancellation.
 
 - [ ] **Step 4: Run smoke load and full regression**
 
 Run: `sudo tests/load/run-udp.sh --clients 100 --duration 15s --smoke`
-Expected: 100 profiles establish sessions, report is valid JSON, no process/namespace remains afterward.
+Expected: 100 profiles establish sessions, report is valid JSON, no process/namespace remains afterward. Re-run the live forward/reverse baseline after the measured fix and record both results with the confirmed root cause; this remains a functional baseline, not the formal 1 Gbit/s claim.
 
 Run: `cargo nextest run --workspace && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
 Expected: PASS.
