@@ -1,15 +1,19 @@
 use bearnet_protocol::{
-    ClientHandshake, ClientHello, CookieIssuer, CookiePolicy, Error, HandshakeOutput,
-    HandshakeStep, IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey, ServerHandshake,
-    ServerHello, SessionId,
+    ClientHandshake, ClientHello, CookieIssuer, CookiePolicy, Error, HandshakeActivation,
+    HandshakeOutput, HandshakeStep, IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey,
+    ServerHandshake, ServerHello, SessionId,
 };
 use std::{
     collections::HashMap,
     net::SocketAddr,
     num::NonZeroUsize,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+fn test_source() -> SocketAddr {
+    "192.0.2.10:51820".parse().unwrap()
+}
 
 struct Registry {
     server: IdentityKeyPair,
@@ -78,7 +82,11 @@ fn handshake_authenticates_two_profiles_and_splits_directional_keys() {
             96
         );
 
-        let (response, server_output) = complete(server.accept(&request, &registry, None).unwrap());
+        let (response, server_output) = complete(
+            server
+                .accept_from(test_source(), &request, &registry, None)
+                .unwrap(),
+        );
         assert!(response.len() <= request.len());
         assert_eq!(
             ServerHello::decode(&response).unwrap().noise_message.len(),
@@ -89,6 +97,11 @@ fn handshake_authenticates_two_profiles_and_splits_directional_keys() {
         assert_eq!(client_output.session_id, server_output.session_id);
         assert_eq!(client_output.profile_id, profile_id);
         assert_eq!(server_output.profile_id, profile_id);
+        assert_eq!(client_output.activation, HandshakeActivation::ClientReady);
+        assert_eq!(
+            server_output.activation,
+            HandshakeActivation::ServerPendingTransportProof
+        );
         assert!(client_output.send_key == server_output.receive_key);
         assert!(client_output.receive_key == server_output.send_key);
         assert!(client_output.send_key != client_output.receive_key);
@@ -102,7 +115,10 @@ fn cookie_challenge_retry_is_bounded_and_preserves_the_handshake() {
     let (client_handshake, request) =
         ClientHandshake::start(registry.server.public_key(), client).unwrap();
 
-    let (session_id, client_nonce) = match server.accept(&request, &registry, None).unwrap() {
+    let (session_id, client_nonce) = match server
+        .accept_from(test_source(), &request, &registry, None)
+        .unwrap()
+    {
         HandshakeStep::CookieRequired {
             session_id,
             client_nonce,
@@ -138,8 +154,11 @@ fn cookie_challenge_retry_is_bounded_and_preserves_the_handshake() {
             now,
         )
         .unwrap();
-    let (response, server_output) =
-        complete(server.accept(&retry, &registry, Some(verified)).unwrap());
+    let (response, server_output) = complete(
+        server
+            .accept_from(test_source(), &retry, &registry, Some(verified))
+            .unwrap(),
+    );
     assert!(response.len() <= retry.len());
 
     let client_output = client_handshake.finish(&response).unwrap();
@@ -158,7 +177,7 @@ fn unknown_client_key_is_silent() {
     let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
 
     assert!(matches!(
-        server.accept(&request, &registry, None),
+        server.accept_from(test_source(), &request, &registry, None),
         Err(Error::UnknownProfile)
     ));
     assert_eq!(server.state_len(), 0);
@@ -172,7 +191,7 @@ fn wrong_server_key_is_silent() {
     let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
 
     assert!(matches!(
-        server.accept(&request, &registry, None),
+        server.accept_from(test_source(), &request, &registry, None),
         Err(Error::Handshake)
     ));
     assert_eq!(server.state_len(), 0);
@@ -184,9 +203,13 @@ fn replayed_client_hello_is_rejected_without_a_response() {
     let (_, request) = ClientHandshake::start(registry.server.public_key(), client).unwrap();
     let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
 
-    complete(server.accept(&request, &registry, None).unwrap());
+    complete(
+        server
+            .accept_from(test_source(), &request, &registry, None)
+            .unwrap(),
+    );
     assert!(matches!(
-        server.accept(&request, &registry, None),
+        server.accept_from(test_source(), &request, &registry, None),
         Err(Error::Replay)
     ));
     assert_eq!(server.state_len(), 1);
@@ -204,7 +227,7 @@ fn modified_client_ciphertext_is_silent() {
     let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
 
     assert!(matches!(
-        server.accept(&modified, &registry, None),
+        server.accept_from(test_source(), &modified, &registry, None),
         Err(Error::Handshake)
     ));
     assert_eq!(server.state_len(), 0);
@@ -216,7 +239,11 @@ fn modified_server_ciphertext_is_rejected() {
     let (client_handshake, request) =
         ClientHandshake::start(registry.server.public_key(), client).unwrap();
     let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
-    let (response, _) = complete(server.accept(&request, &registry, None).unwrap());
+    let (response, _) = complete(
+        server
+            .accept_from(test_source(), &request, &registry, None)
+            .unwrap(),
+    );
     let mut hello = ServerHello::decode(&response).unwrap();
     let last = hello.noise_message.last_mut().unwrap();
     *last ^= 1;
@@ -236,12 +263,16 @@ fn cookie_free_acceptance_follows_server_policy() {
         ClientHandshake::start(registry.server.public_key(), client).unwrap();
     let mut restricted = ServerHandshake::new(CookiePolicy::RequireCookie);
     assert!(matches!(
-        restricted.accept(&request, &registry, None),
+        restricted.accept_from(test_source(), &request, &registry, None),
         Ok(HandshakeStep::CookieRequired { .. })
     ));
 
     let mut permitted = ServerHandshake::new(CookiePolicy::AllowCookieless);
-    let (response, _) = complete(permitted.accept(&request, &registry, None).unwrap());
+    let (response, _) = complete(
+        permitted
+            .accept_from(test_source(), &request, &registry, None)
+            .unwrap(),
+    );
     client_handshake.finish(&response).unwrap();
 }
 
@@ -260,7 +291,7 @@ fn short_noise_message_never_receives_an_amplifying_cookie_challenge() {
 
     assert!(request.len() < 79);
     assert!(matches!(
-        server.accept(&request, &registry, None),
+        server.accept_from(test_source(), &request, &registry, None),
         Err(Error::Handshake)
     ));
     assert_eq!(server.state_len(), 0);
@@ -277,11 +308,88 @@ fn server_handshake_state_has_a_fixed_cap() {
     for _ in 0..3 {
         let (_, request) =
             ClientHandshake::start(registry.server.public_key(), client.clone()).unwrap();
-        complete(server.accept(&request, &registry, None).unwrap());
+        complete(
+            server
+                .accept_from(test_source(), &request, &registry, None)
+                .unwrap(),
+        );
     }
 
     assert_eq!(server.state_capacity(), 2);
     assert_eq!(server.state_len(), 2);
+}
+
+#[test]
+fn replay_after_capacity_eviction_is_only_pending_transport_proof() {
+    let (registry, client, _, _, _) = registry_with_two_profiles();
+    let mut server = ServerHandshake::with_state_capacity(
+        CookiePolicy::AllowCookieless,
+        NonZeroUsize::new(1).unwrap(),
+    );
+    let now = Instant::now();
+    let (_, oldest_request) =
+        ClientHandshake::start(registry.server.public_key(), client.clone()).unwrap();
+    let (_, original) = complete(
+        server
+            .accept_from_at(test_source(), &oldest_request, &registry, None, now)
+            .unwrap(),
+    );
+    let (_, newer_request) = ClientHandshake::start(registry.server.public_key(), client).unwrap();
+    complete(
+        server
+            .accept_from_at(test_source(), &newer_request, &registry, None, now)
+            .unwrap(),
+    );
+    assert_eq!(server.state_len(), 1);
+
+    let (_, replayed) = complete(
+        server
+            .accept_from_at(test_source(), &oldest_request, &registry, None, now)
+            .unwrap(),
+    );
+    assert_eq!(replayed.session_id, original.session_id);
+    assert_eq!(
+        original.activation,
+        HandshakeActivation::ServerPendingTransportProof
+    );
+    assert_eq!(
+        replayed.activation,
+        HandshakeActivation::ServerPendingTransportProof
+    );
+}
+
+#[test]
+fn replay_after_ttl_expiry_is_only_pending_transport_proof() {
+    let (registry, client, _, _, _) = registry_with_two_profiles();
+    let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
+    let now = Instant::now();
+    let (_, request) = ClientHandshake::start(registry.server.public_key(), client).unwrap();
+    let (_, original) = complete(
+        server
+            .accept_from_at(test_source(), &request, &registry, None, now)
+            .unwrap(),
+    );
+
+    let (_, replayed) = complete(
+        server
+            .accept_from_at(
+                test_source(),
+                &request,
+                &registry,
+                None,
+                now + Duration::from_secs(300),
+            )
+            .unwrap(),
+    );
+    assert_eq!(replayed.session_id, original.session_id);
+    assert_eq!(
+        original.activation,
+        HandshakeActivation::ServerPendingTransportProof
+    );
+    assert_eq!(
+        replayed.activation,
+        HandshakeActivation::ServerPendingTransportProof
+    );
 }
 
 #[test]
@@ -303,7 +411,9 @@ fn deterministic_random_invalid_packets_are_silent() {
             *byte = (state >> 32) as u8;
         }
 
-        assert!(server.accept(&packet, &registry, None).is_err());
+        assert!(server
+            .accept_from(test_source(), &packet, &registry, None)
+            .is_err());
     }
     assert_eq!(server.state_len(), 0);
 }

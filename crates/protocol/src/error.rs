@@ -11,6 +11,7 @@ pub enum Error {
     Replay,
     InvalidCookie,
     CookieExpired,
+    RateLimited,
 }
 
 impl fmt::Display for Error {
@@ -25,6 +26,7 @@ impl fmt::Display for Error {
             Self::Replay => "handshake was already accepted",
             Self::InvalidCookie => "cookie authentication failed",
             Self::CookieExpired => "cookie has expired",
+            Self::RateLimited => "handshake attempt rate limit exceeded",
         };
         formatter.write_str(message)
     }

@@ -1,12 +1,13 @@
 use crate::{
-    ClientHello, Cookie, Error, ProfileId, Result, ServerHello, SessionId, CIPHER_SUITE,
-    CLIENT_NONCE_LEN, MAX_NOISE_MESSAGE_LEN, PROTOCOL_VERSION,
+    ClientHello, Cookie, Error, HandshakeRateLimiter, ProfileId, Result, ServerHello, SessionId,
+    CIPHER_SUITE, CLIENT_NONCE_LEN, MAX_NOISE_MESSAGE_LEN, PROTOCOL_VERSION,
 };
 use rand::{rngs::OsRng, TryRngCore};
 use snow::{params::NoiseParams, Builder, HandshakeState};
 use std::{
     collections::{HashSet, VecDeque},
     fmt,
+    net::SocketAddr,
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
@@ -78,11 +79,18 @@ pub enum CookiePolicy {
     RequireCookie,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandshakeActivation {
+    ClientReady,
+    ServerPendingTransportProof,
+}
+
 pub struct HandshakeOutput {
     pub session_id: SessionId,
     pub send_key: [u8; 32],
     pub receive_key: [u8; 32],
     pub profile_id: ProfileId,
+    pub activation: HandshakeActivation,
 }
 
 impl fmt::Debug for HandshakeOutput {
@@ -91,6 +99,7 @@ impl fmt::Debug for HandshakeOutput {
             .debug_struct("HandshakeOutput")
             .field("session_id", &self.session_id)
             .field("profile_id", &self.profile_id)
+            .field("activation", &self.activation)
             .finish_non_exhaustive()
     }
 }
@@ -208,6 +217,7 @@ impl ClientHandshake {
             send_key,
             receive_key,
             profile_id,
+            activation: HandshakeActivation::ClientReady,
         })
     }
 }
@@ -215,6 +225,7 @@ impl ClientHandshake {
 pub struct ServerHandshake {
     cookie_policy: CookiePolicy,
     replay: ReplayHistory,
+    rate_limiter: HandshakeRateLimiter,
 }
 
 impl ServerHandshake {
@@ -227,6 +238,14 @@ impl ServerHandshake {
     }
 
     pub fn with_state_capacity(cookie_policy: CookiePolicy, capacity: NonZeroUsize) -> Self {
+        Self::with_rate_limiter(cookie_policy, capacity, HandshakeRateLimiter::default())
+    }
+
+    pub fn with_rate_limiter(
+        cookie_policy: CookiePolicy,
+        capacity: NonZeroUsize,
+        rate_limiter: HandshakeRateLimiter,
+    ) -> Self {
         Self {
             cookie_policy,
             replay: ReplayHistory {
@@ -234,6 +253,7 @@ impl ServerHandshake {
                 seen: HashSet::new(),
                 order: VecDeque::new(),
             },
+            rate_limiter,
         }
     }
 
@@ -245,17 +265,33 @@ impl ServerHandshake {
         self.replay.capacity.get()
     }
 
-    pub fn accept(
+    pub fn source_state_len(&self) -> usize {
+        self.rate_limiter.source_len()
+    }
+
+    pub fn accept_from(
         &mut self,
+        source: SocketAddr,
         message: &[u8],
         registry: &dyn ProfileRegistry,
         cookie: Option<Cookie>,
+    ) -> Result<HandshakeStep> {
+        self.accept_from_at(source, message, registry, cookie, Instant::now())
+    }
+
+    pub fn accept_from_at(
+        &mut self,
+        source: SocketAddr,
+        message: &[u8],
+        registry: &dyn ProfileRegistry,
+        cookie: Option<Cookie>,
+        now: Instant,
     ) -> Result<HandshakeStep> {
         let hello = ClientHello::decode(message)?;
         if hello.noise_message.len() != CLIENT_IK_NOISE_LEN {
             return Err(Error::Handshake);
         }
-        if self.replay.contains(&hello.client_nonce) {
+        if self.replay.contains(&hello.client_nonce, now) {
             return Err(Error::Replay);
         }
         if let Some(cookie) = cookie {
@@ -266,10 +302,16 @@ impl ServerHandshake {
             if hello.cookie.is_some() {
                 return Err(Error::InvalidCookie);
             }
+            if !self.rate_limiter.allow_challenge(now) {
+                return Err(Error::RateLimited);
+            }
             return Ok(HandshakeStep::CookieRequired {
                 session_id: hello.session_id,
                 client_nonce: hello.client_nonce,
             });
+        }
+        if !self.rate_limiter.allow_noise(source, now) {
+            return Err(Error::RateLimited);
         }
 
         let prologue = prologue(hello.session_id, &hello.client_nonce);
@@ -304,7 +346,7 @@ impl ServerHandshake {
         let mut response_message = Vec::new();
         response.encode(&mut response_message)?;
         let (initiator_key, responder_key) = state.dangerously_get_raw_split();
-        self.replay.insert(hello.client_nonce);
+        self.replay.insert(hello.client_nonce, now);
 
         Ok(HandshakeStep::Complete {
             response: response_message,
@@ -313,6 +355,7 @@ impl ServerHandshake {
                 send_key: responder_key,
                 receive_key: initiator_key,
                 profile_id,
+                activation: HandshakeActivation::ServerPendingTransportProof,
             },
         })
     }
@@ -325,13 +368,13 @@ struct ReplayHistory {
 }
 
 impl ReplayHistory {
-    fn contains(&mut self, nonce: &[u8; CLIENT_NONCE_LEN]) -> bool {
-        self.prune();
+    fn contains(&mut self, nonce: &[u8; CLIENT_NONCE_LEN], now: Instant) -> bool {
+        self.prune(now);
         self.seen.contains(nonce)
     }
 
-    fn insert(&mut self, nonce: [u8; CLIENT_NONCE_LEN]) {
-        self.prune();
+    fn insert(&mut self, nonce: [u8; CLIENT_NONCE_LEN], now: Instant) {
+        self.prune(now);
         while self.seen.len() >= self.capacity.get() {
             let Some((oldest, _)) = self.order.pop_front() else {
                 break;
@@ -339,13 +382,16 @@ impl ReplayHistory {
             self.seen.remove(&oldest);
         }
         if self.seen.insert(nonce) {
-            self.order.push_back((nonce, Instant::now()));
+            self.order.push_back((nonce, now));
         }
     }
 
-    fn prune(&mut self) {
+    fn prune(&mut self, now: Instant) {
         while let Some((nonce, inserted)) = self.order.front() {
-            if inserted.elapsed() < REPLAY_TTL {
+            if now
+                .checked_duration_since(*inserted)
+                .is_none_or(|elapsed| elapsed < REPLAY_TTL)
+            {
                 break;
             }
             let nonce = *nonce;

@@ -4,6 +4,7 @@ mod error;
 mod frame;
 mod ids;
 mod noise;
+mod rate_limit;
 mod replay;
 
 pub use codec::{ClientHello, ServerHello};
@@ -12,10 +13,11 @@ pub use error::{Error, Result};
 pub use frame::DataFrame;
 pub use ids::{ProfileId, SessionId};
 pub use noise::{
-    ClientHandshake, CookiePolicy, HandshakeOutput, HandshakeStep, IdentityKeyPair,
-    ProfileRegistry, PublicKey, ServerHandshake, DEFAULT_HANDSHAKE_STATE_CAPACITY,
+    ClientHandshake, CookiePolicy, HandshakeActivation, HandshakeOutput, HandshakeStep,
+    IdentityKeyPair, ProfileRegistry, PublicKey, ServerHandshake, DEFAULT_HANDSHAKE_STATE_CAPACITY,
     NOISE_PROTOCOL_NAME,
 };
+pub use rate_limit::HandshakeRateLimiter;
 pub use replay::{ReplayError, ReplayWindow};
 
 pub const PROTOCOL_VERSION: u8 = 1;
