@@ -1064,6 +1064,82 @@ target_bits_per_second = 1000000000
     }
 
     #[test]
+    fn distributed_listener_artifacts_are_retrieved_with_secure_scp() {
+        let directory = TestDir::new();
+        let remote = directory
+            .path()
+            .join("remote/tests/load/.runtime/internet-receiver");
+        fs::create_dir_all(&remote).unwrap();
+        fs::write(remote.join("iperf-server-0.json"), "{\"receiver\":true}").unwrap();
+        let raw = directory.path().join("client/raw");
+        fs::create_dir_all(&raw).unwrap();
+        let fake_bin = directory.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let scp_log = directory.path().join("scp.log");
+        let scp = fake_bin.join("scp");
+        fs::write(
+            &scp,
+            r#"#!/usr/bin/env python3
+import glob
+import json
+import os
+import pathlib
+import shutil
+import sys
+pathlib.Path(os.environ["SCP_LOG"]).write_text(json.dumps(sys.argv[1:]))
+source, destination = sys.argv[-2:]
+for path in glob.glob(source.split(":", 1)[1]):
+    shutil.copy(path, pathlib.Path(destination) / pathlib.Path(path).name)
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&scp).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&scp, permissions).unwrap();
+        }
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg("source \"$LOAD_HARNESS\"; MODE=distributed; RAW_DIR=$CLIENT_RAW; collect_listener_results")
+            .env("LOAD_HARNESS", harness())
+            .env("CLIENT_RAW", &raw)
+            .env("SCP_LOG", &scp_log)
+            .env("BEARNET_LOAD_INTERNET_SSH", "root@internet")
+            .env(
+                "BEARNET_LOAD_INTERNET_ROOT",
+                directory.path().join("remote"),
+            )
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(raw.join("iperf-server-0.json")).unwrap(),
+            "{\"receiver\":true}"
+        );
+        let invocation = fs::read_to_string(scp_log).unwrap();
+        assert!(invocation.contains("BatchMode=yes"), "{invocation}");
+        assert!(
+            invocation.contains("StrictHostKeyChecking=yes"),
+            "{invocation}"
+        );
+        assert!(
+            invocation.contains("internet-receiver/iperf-server-*.json"),
+            "{invocation}"
+        );
+    }
+
+    #[test]
     fn aggregate_uses_receiver_data_and_loaded_scoped_measurements() {
         let directory = TestDir::new();
         let raw = directory.path().join("raw");
@@ -1133,6 +1209,8 @@ target_bits_per_second = 1000000000
             .arg(aggregate_script)
             .arg(&raw)
             .arg("1")
+            .arg("--expected-profiles")
+            .arg("1")
             .output()
             .unwrap();
 
@@ -1163,6 +1241,110 @@ target_bits_per_second = 1000000000
             value["samples"][0]["memory_by_host"][1]["host"],
             "server-host"
         );
+    }
+
+    fn write_complete_profile(raw: &Path, index: usize) {
+        fs::write(
+            raw.join(format!("iperf-{index}.json")),
+            json!({"end": {
+                "sum": {"bytes": 1000, "bits_per_second": 8000.0, "sender": true},
+                "sum_received": {
+                    "start": 0, "end": 1, "seconds": 1,
+                    "bytes": 50, "bits_per_second": 400.0, "sender": false
+                }
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            raw.join(format!("iperf-server-{index}.json")),
+            json!({
+                "intervals": [{"sum": {
+                    "start": 0, "end": 1, "seconds": 1,
+                    "bytes": 50, "bits_per_second": 400.0,
+                    "packets": 2, "omitted": false, "sender": false
+                }}],
+                "end": {"sum_received": {
+                    "start": 0, "end": 1, "seconds": 1,
+                    "bytes": 50, "bits_per_second": 400.0,
+                    "lost_packets": 0, "packets": 2, "sender": false
+                }}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            raw.join(format!("loaded-ping-{index}.log")),
+            "64 bytes: time=2.5 ms\n1 packets transmitted, 1 received, 0% packet loss\n",
+        )
+        .unwrap();
+    }
+
+    fn write_memory_scopes(raw: &Path) {
+        for (role, bytes) in [("client", 100000), ("server", 200000)] {
+            fs::write(
+                raw.join(format!("memory-{role}.jsonl")),
+                format!("{{\"elapsed_seconds\":1,\"duration_microseconds\":1000000,\"host\":\"{role}-host\",\"role\":\"{role}\",\"memory_bytes\":{bytes}}}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn aggregate_rejects_missing_profiles_and_stale_session_count() {
+        let directory = TestDir::new();
+        let raw = directory.path().join("raw");
+        fs::create_dir(&raw).unwrap();
+        for index in 0..99 {
+            write_complete_profile(&raw, index);
+        }
+        write_memory_scopes(&raw);
+        fs::write(raw.join("sessions-established"), "100\n").unwrap();
+        let output = Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/aggregate.py"))
+            .arg(&raw)
+            .arg("1")
+            .arg("--expected-profiles")
+            .arg("100")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("missing"));
+    }
+
+    #[test]
+    fn aggregate_rejects_duplicate_and_unexpected_profile_ids() {
+        let directory = TestDir::new();
+        let raw = directory.path().join("raw");
+        fs::create_dir(&raw).unwrap();
+        write_complete_profile(&raw, 0);
+        write_memory_scopes(&raw);
+        fs::write(raw.join("sessions-established"), "1\n").unwrap();
+        fs::copy(raw.join("iperf-0.json"), raw.join("iperf-00.json")).unwrap();
+        let aggregate = || {
+            Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/aggregate.py"))
+                .arg(&raw)
+                .arg("1")
+                .arg("--expected-profiles")
+                .arg("1")
+                .output()
+                .unwrap()
+        };
+        let duplicate = aggregate();
+        assert!(!duplicate.status.success());
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("duplicate"));
+
+        fs::remove_file(raw.join("iperf-00.json")).unwrap();
+        fs::write(
+            raw.join("loaded-ping-1.log"),
+            "1 packets transmitted, 1 received\n",
+        )
+        .unwrap();
+        let unexpected = aggregate();
+        assert!(!unexpected.status.success());
+        assert!(String::from_utf8_lossy(&unexpected.stderr).contains("unexpected"));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
+import argparse
 import json
 import pathlib
 import re
-import sys
 
 MEASURED = "measured"
 NOT_MEASURED = "not-measured"
@@ -60,10 +60,39 @@ def memory_samples(path, role):
     return samples, complete
 
 
-def main(raw_directory, duration):
+def artifact_paths(raw, prefix, suffix, expected_profiles, kind):
+    expected = set(range(expected_profiles))
+    found = {}
+    pattern = re.compile(rf"^{re.escape(prefix)}(\d+){re.escape(suffix)}$")
+    for path in raw.iterdir():
+        match = pattern.fullmatch(path.name)
+        if match is None:
+            continue
+        index = int(match.group(1))
+        if index not in expected:
+            raise ValueError(f"unexpected {kind} artifact id {index}")
+        if index in found:
+            raise ValueError(f"duplicate {kind} artifact id {index}")
+        if not path.is_file():
+            raise ValueError(f"invalid {kind} artifact id {index}")
+        found[index] = path
+    missing = sorted(expected - found.keys())
+    if missing:
+        raise ValueError(f"missing {kind} artifact ids: {missing}")
+    return [found[index] for index in sorted(found)]
+
+
+def main(raw_directory, duration, expected_profiles):
     raw = pathlib.Path(raw_directory)
-    client_paths = sorted(raw.glob("iperf-[0-9]*.json"))
-    profile_count = len(client_paths)
+    client_paths = artifact_paths(raw, "iperf-", ".json", expected_profiles, "client")
+    artifact_paths(raw, "iperf-server-", ".json", expected_profiles, "listener")
+    loaded_paths = artifact_paths(raw, "loaded-ping-", ".log", expected_profiles, "loaded-ping")
+    sessions_established = int((raw / "sessions-established").read_text())
+    if sessions_established != expected_profiles:
+        raise ValueError(
+            f"stale sessions-established: expected {expected_profiles}, got {sessions_established}"
+        )
+    profile_count = expected_profiles
     intervals = []
     forward_bytes = 0
     forward_bps = 0
@@ -139,7 +168,6 @@ def main(raw_directory, duration):
 
     rtt_values = []
     rtt_valid = True
-    loaded_paths = sorted(raw.glob("loaded-ping-*.log"))
     if len(loaded_paths) != profile_count or profile_count == 0:
         rtt_valid = False
     for path in loaded_paths:
@@ -222,7 +250,7 @@ def main(raw_directory, duration):
         combined_memory_peak = None
 
     aggregate = {
-        "sessions_established": int((raw / "sessions-established").read_text()),
+        "sessions_established": sessions_established,
         "throughput": {
             "forward_bits_per_second": overall_forward_bps,
             "reverse_bits_per_second": None,
@@ -248,6 +276,14 @@ def main(raw_directory, duration):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: aggregate.py <raw-directory> <duration-seconds>")
-    main(sys.argv[1], int(sys.argv[2]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("raw_directory")
+    parser.add_argument("duration", type=int)
+    parser.add_argument("--expected-profiles", type=int, required=True)
+    arguments = parser.parse_args()
+    if not 1 <= arguments.expected_profiles <= 100 or arguments.duration < 1:
+        parser.error("expected profiles must be in 1..=100 and duration must be positive")
+    try:
+        main(arguments.raw_directory, arguments.duration, arguments.expected_profiles)
+    except ValueError as error:
+        raise SystemExit(f"artifact validation failed: {error}") from error

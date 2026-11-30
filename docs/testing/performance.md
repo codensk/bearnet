@@ -75,7 +75,7 @@ The `/proc/sys` remount is confined to the disposable container. Remove the cont
 The results directory separates `raw/` from the human-readable `summary.txt`:
 
 - `raw/iperf-N.json` is the untouched client iperf3 JSON. Receiver end totals come from `end.sum_received` with `sender: false`, never sender-side `end.sum`.
-- `raw/iperf-server-N.json` is the listener-side JSON used for receiver intervals and totals. Each interval must have `sender: false`, valid direction, complete duration, and receiver totals that match the client.
+- `raw/iperf-server-N.json` is the listener-side JSON used for receiver intervals and totals. On separate hosts the Internet role writes it to `tests/load/.runtime/internet-receiver`, and the client securely retrieves it before aggregation. Each interval must have `sender: false`, valid direction, complete duration, and receiver totals that match the client.
 - `raw/ping-N.log` proves startup session connectivity only. `raw/loaded-ping-N.log` measures RTT during iperf3 and is the sole RTT source.
 - `raw/memory-client.jsonl` and `raw/memory-server.jsonl` record host-scoped, role-scoped RSS and actual duration once per second. A distributed client retrieves the server file from the server role.
 - `raw/aggregate.json` is the typed, nonsecret input to report generation.
@@ -86,6 +86,8 @@ Top-level report members are `schema_version`, `status`, `host`, `configuration`
 Units are explicit in field names: bytes (`*_bytes`), bits per second (`*_bits_per_second`), microseconds (`rtt_microseconds`, `duration_microseconds`), seconds (`duration_seconds`, `elapsed_seconds`), and loss basis points (`loss.basis_points`). One basis point is 0.01%. `memory_bytes` is the maximum complete sampled sum of client/server process RSS, not a system-wide allocation proof. Every sample also carries `memory_by_host`; missing host data makes the combined value `null`. RTT is the mean of loaded ping replies with `rtt_scope: "under-load"`. UDP loss is reported by iperf3, not inferred from BearNet counter gaps.
 
 Unmeasured reverse throughput is `null` with `reverse_status: "not-measured"`. Missing loss, RTT, or memory is `null` with `unverified`, never a fabricated zero. A measured zero loss remains `0` with `status: "measured"`. Smoke `PASS` requires complete measured receiver, loss, loaded-RTT, and client/server memory evidence; incomplete evidence fails before `PASS`.
+
+`aggregate.py --expected-profiles` always comes from validated TOML, never from the number of files present. Client, listener, and loaded-ping artifacts must each contain exactly IDs `0..expected-1`. Missing, duplicate (including leading-zero aliases), unexpected, or non-file artifacts and stale `sessions-established` values are rejected before report generation. Thus 99 complete profiles cannot satisfy a 100-profile configuration.
 
 ## Real-host distributed and formal procedure
 
@@ -120,6 +122,8 @@ sudo tests/load/run-udp.sh --config tests/load/formal.toml \
   --clients 100 --duration 900s --distributed --role client --nic eth0 --formal
 ```
 
+Set `BEARNET_LOAD_INTERNET_SSH` (for example `root@internet`) and `BEARNET_LOAD_INTERNET_ROOT` on the client. Listener JSON is retrieved from `$BEARNET_LOAD_INTERNET_ROOT/tests/load/.runtime/internet-receiver/iperf-server-*.json` using `scp -q -o BatchMode=yes -o StrictHostKeyChecking=yes`. Host keys must already be provisioned and verified; passwords and other secrets are neither accepted nor logged. As an alternative, `BEARNET_LOAD_INTERNET_RECEIVER_DIR` may name an explicitly verified pre-copied local directory. It must not be a symlink and every expected listener file must be a regular, non-symlink file; the aggregator still rejects unexpected IDs.
+
 Set `BEARNET_LOAD_SERVER_SSH` (for example `root@server`) and `BEARNET_LOAD_SERVER_ROOT` (the repository path) on the client so it can retrieve `tests/load/.runtime/server-memory.jsonl` after load. The server samples continuously until cleanup, and aggregation uses the latest duration-sized window so startup time cannot displace the client's loaded measurement window. `BEARNET_LOAD_SERVER_MEMORY_FILE` may instead name an already securely copied local file. Missing server memory remains `null` and prevents formal acceptance.
 
 The Internet role's one-shot listeners exit after their tests. Stop the server role with Ctrl-C after the client writes its report. Private copied profiles are removed by each role's cleanup; remove the administrator's original generated private bundle as well. A formal `PASS` requires all real hosts to pass preflight plus exactly 900 complete one-second receiver samples, 100 active profiles, at least 1 Gbit/s receiver-side aggregate, measured receiver loss, loaded RTT, and complete client/server memory samples. Short samples, inactive profiles, low receiver throughput, mismatched execution, or missing measurements return failure/unverified without printing `PASS`.
@@ -153,12 +157,12 @@ The final Linux/arm64 Docker smoke established all 100 profiles and produced 15 
 ```text
 sessions_established: 100
 offered_bits_per_second: 10000000
-receiver_forward_bits_per_second: 10016825
+receiver_forward_bits_per_second: 10017151
 receiver_reverse_bits_per_second: null (not-measured)
 loss_packets: 0 (measured)
 loss_basis_points: 0 (measured)
-loaded_rtt_microseconds: 3317 (measured under load)
-peak_memory_bytes: 508121088 (client and server scopes, measured)
+loaded_rtt_microseconds: 3323 (measured under load)
+peak_memory_bytes: 508137472 (client and server scopes, measured)
 ```
 
 The run left zero test processes, no namespaces, and no private profile directory. This 15-second, configured-rate smoke is not a 1 Gbit/s claim. Native x86_64 Linux, external networks, and the distributed real-host roles were not available for live verification in this environment.

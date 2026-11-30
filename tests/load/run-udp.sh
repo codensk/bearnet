@@ -29,6 +29,7 @@ SERVER_BIN=${BEARNET_SERVER_BIN:-$ROOT_DIR/target/debug/bearnet-server}
 RUNTIME_DIR=$SCRIPT_DIR/.runtime
 RESULT_DIR=$RUNTIME_DIR/results-$$
 RAW_DIR=$RESULT_DIR/raw
+INTERNET_RECEIVER_DIR=$RUNTIME_DIR/internet-receiver
 GENERATED_DIR=$RESULT_DIR/generated
 WORK_DIR=$GENERATED_DIR/private
 CLIENTS=100
@@ -331,11 +332,14 @@ parse_arguments() {
 }
 
 start_iperf_servers() {
-    local index port
+    local index port receiver_dir=$RAW_DIR
+    if [[ $MODE == distributed && $ROLE == internet ]]; then
+        receiver_dir=$INTERNET_RECEIVER_DIR
+    fi
     for ((index = 0; index < CLIENTS; index++)); do
         port=$((5201 + index))
         start_group "$INTERNET_NS" iperf3 -s --json --bind "$INTERNET_IPV4" -p "$port" -1 \
-            >"$RAW_DIR/iperf-server-$index.json" 2>&1
+            >"$receiver_dir/iperf-server-$index.json" 2>&1
     done
     wait_for_iperf_ports
 }
@@ -422,6 +426,35 @@ verify_sessions() {
     printf '%d\n' "$established" >"$RAW_DIR/sessions-established"
 }
 
+collect_listener_results() {
+    local index source
+    if [[ $MODE != distributed ]]; then
+        return 0
+    fi
+    rm -f -- "$RAW_DIR"/iperf-server-*.json
+    if [[ -n ${BEARNET_LOAD_INTERNET_RECEIVER_DIR:-} ]]; then
+        if [[ ! -d $BEARNET_LOAD_INTERNET_RECEIVER_DIR || -L $BEARNET_LOAD_INTERNET_RECEIVER_DIR ]]; then
+            netns_error "verified Internet receiver directory is unavailable"
+            return 1
+        fi
+        for ((index = 0; index < CLIENTS; index++)); do
+            source=$BEARNET_LOAD_INTERNET_RECEIVER_DIR/iperf-server-$index.json
+            if [[ ! -f $source || -L $source ]]; then
+                netns_error "missing or unsafe listener artifact: $source"
+                return 1
+            fi
+            cp -- "$source" "$RAW_DIR/iperf-server-$index.json"
+        done
+    elif [[ -n ${BEARNET_LOAD_INTERNET_SSH:-} && -n ${BEARNET_LOAD_INTERNET_ROOT:-} ]]; then
+        scp -q -o BatchMode=yes -o StrictHostKeyChecking=yes -- \
+            "$BEARNET_LOAD_INTERNET_SSH:$BEARNET_LOAD_INTERNET_ROOT/tests/load/.runtime/internet-receiver/iperf-server-*.json" \
+            "$RAW_DIR/"
+    else
+        netns_error "distributed listener evidence requires BEARNET_LOAD_INTERNET_SSH/ROOT or a verified receiver directory"
+        return 1
+    fi
+}
+
 run_iperf_clients() {
     local index ip port pid rate
     local load_pids=()
@@ -463,6 +496,7 @@ run_iperf_clients() {
         return 1
     fi
     if [[ $MODE == distributed ]]; then
+        collect_listener_results
         if [[ -n ${BEARNET_LOAD_SERVER_MEMORY_FILE:-} ]]; then
             cp "$BEARNET_LOAD_SERVER_MEMORY_FILE" "$RAW_DIR/memory-server.jsonl"
         elif [[ -n ${BEARNET_LOAD_SERVER_SSH:-} && -n ${BEARNET_LOAD_SERVER_ROOT:-} ]]; then
@@ -475,7 +509,7 @@ run_iperf_clients() {
 }
 
 aggregate_results() {
-    python3 "$SCRIPT_DIR/aggregate.py" "$RAW_DIR" "$DURATION"
+    python3 "$SCRIPT_DIR/aggregate.py" "$RAW_DIR" "$DURATION" --expected-profiles "$CLIENTS"
     if ((FORMAL == 0)); then
         python3 - "$RAW_DIR/aggregate.json" "$DURATION" "$CLIENTS" <<'PY'
 import json
@@ -602,6 +636,8 @@ run_distributed() {
             return 1
             ;;
         internet)
+            mkdir -p "$INTERNET_RECEIVER_DIR"
+            rm -f -- "$INTERNET_RECEIVER_DIR"/iperf-server-*.json
             start_iperf_servers
             log "Internet role ready on a dedicated real host"
             for pid in "${PROCESS_GROUPS[@]}"; do
