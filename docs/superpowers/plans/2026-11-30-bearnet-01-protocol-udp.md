@@ -215,11 +215,11 @@ git commit -m "feat: add BearNet secure session state"
 - Consumes: all public protocol state from Tasks 1–4.
 - Produces: `ClientConfig { profile, server_addr, mode: TransportMode::UdpOnly, limits }`.
 - Produces: `UdpClient::connect(config) -> Result<UdpClient>`, `send_ip(&mut self, &[u8]) -> Result<()>`, `recv_ip(&mut self) -> Result<Vec<u8>>`, `metrics(&self) -> ClientMetrics`, `close(self)`.
-- Produces: `ClientMetrics { rtt, handshake_rtt, bytes_in, bytes_out, packets_lost, reconnects, transport }`.
+- Produces: `ClientMetrics { rtt, handshake_rtt, bytes_in, bytes_out, packets_lost, reconnects, transport }`; `rtt` is an explicitly heuristic path sample taken at most once per outbound datagram, and `packets_lost` is exact local send/ingress-drop accounting, never counter-gap/ACK inference.
 
 - [ ] **Step 1: Write failing Tokio client tests against an in-process server**
 
-Assert handshake RTT is measured, malformed UDP does not reach IP output, idle keepalive works with paused time, a valid authenticated migration updates the path, an unauthenticated migration does not, and queue saturation returns a bounded backpressure error.
+Assert handshake RTT is measured, malformed UDP does not reach IP output, idle keepalive works with paused time, a valid authenticated migration updates the path, an unauthenticated migration does not, and queue saturation returns a bounded backpressure error. Add close-during-handshake and data-during-rekey tests: shutdown remains responsive and valid old-session IP is still delivered while a fresh handshake proceeds. Prove local ingress overflow never calls network `on_loss`, one send yields at most one heuristic RTT sample, and reordered/rekey counters create no fictitious loss.
 
 - [ ] **Step 2: Run client-core tests to verify failure**
 
@@ -228,7 +228,7 @@ Expected: FAIL because `UdpClient` is not implemented.
 
 - [ ] **Step 3: Implement bounded Tokio UDP channels and metrics**
 
-Use a single socket owner task, bounded IP ingress/egress channels, atomic/counter-based metrics and explicit shutdown. Do not create an unbounded task or channel per packet. Reconnect creates fresh session keys before routes can be considered active by later clients.
+Use a single socket owner task, bounded IP ingress/egress channels, atomic/counter-based metrics and explicit shutdown. Implement rekey/reconnect as a cancellable owner state that continues polling shutdown and old-session data instead of nesting a blocking socket receive loop. Do not create an unbounded task or channel per packet. Reconnect creates fresh session keys before routes can be considered active by later clients. Consume the RTT timestamp after at most one heuristic sample per send, never call network `on_loss` for local overflow, and do not infer network loss from counter gaps in v1.
 
 - [ ] **Step 4: Run client and protocol regression tests**
 
