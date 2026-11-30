@@ -1,0 +1,11 @@
+{
+  "description": "BearNet v1 ClientHello without a cookie; all multibyte integers are big-endian",
+  "message_type": 1,
+  "version": 1,
+  "cipher_suite": 1,
+  "session_id": "0102030405060708",
+  "client_nonce": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+  "cookie": null,
+  "noise_message": "deadbeef",
+  "wire": "0101010102030405060708101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f00000004deadbeef"
+}

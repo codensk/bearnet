@@ -1,0 +1,11 @@
+{
+  "description": "BearNet v1 ServerHello with a 32-byte cookie and a Noise message; all multibyte integers are big-endian",
+  "message_type": 2,
+  "version": 1,
+  "cipher_suite": 1,
+  "session_id": "1112131415161718",
+  "client_nonce": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "cookie": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "noise_message": "cafebabe",
+  "wire": "0201011112131415161718808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f0020404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f0004cafebabe"
+}

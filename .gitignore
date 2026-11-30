@@ -1,3 +1,7 @@
 .worktrees/
 .superpowers/
 .DS_Store
+/target/
+*.rs.bk
+*.profraw
+tests/e2e/.runtime/
