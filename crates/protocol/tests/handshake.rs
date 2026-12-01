@@ -1,7 +1,7 @@
 use bearnet_protocol::{
-    ClientHandshake, ClientHello, CookieIssuer, CookiePolicy, Error, HandshakeActivation,
+    ClientHandshake, ClientHello, Cookie, CookieIssuer, CookiePolicy, Error, HandshakeActivation,
     HandshakeOutput, HandshakeStep, IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey,
-    ServerHandshake, ServerHello, SessionId,
+    ServerHandshake, ServerHello, Session, SessionEvent, SessionId,
 };
 use std::{
     collections::HashMap,
@@ -27,6 +27,10 @@ impl ProfileRegistry for Registry {
 
     fn profile_by_public_key(&self, public_key: &PublicKey) -> Option<ProfileId> {
         self.profiles.get(public_key).copied()
+    }
+
+    fn registry_generation(&self) -> u64 {
+        1
     }
 }
 
@@ -59,7 +63,125 @@ fn complete(step: HandshakeStep) -> (Vec<u8>, HandshakeOutput) {
     match step {
         HandshakeStep::Complete { response, output } => (response, output),
         HandshakeStep::CookieRequired { .. } => panic!("expected a completed handshake"),
+        HandshakeStep::CachedResponse { .. } => panic!("expected a new completed handshake"),
     }
+}
+
+fn exchange_for_replay(
+    server: &mut ServerHandshake,
+    registry: &Registry,
+    client: IdentityKeyPair,
+    policy: CookiePolicy,
+    now: Instant,
+    wall: std::time::SystemTime,
+) -> (Vec<u8>, HandshakeOutput, HandshakeOutput, CookieIssuer) {
+    let (handshake, initial) =
+        ClientHandshake::start(registry.server.public_key(), client).unwrap();
+    let issuer = CookieIssuer::from_secret([0x51; 32], Duration::from_secs(30));
+    let mut request = initial;
+    let mut verified = None;
+    if policy == CookiePolicy::RequireCookie {
+        let (session_id, client_nonce) = match server
+            .accept_from_at(test_source(), &request, registry, None, now)
+            .unwrap()
+        {
+            HandshakeStep::CookieRequired {
+                session_id,
+                client_nonce,
+            } => (session_id, client_nonce),
+            HandshakeStep::Complete { .. } => panic!("cookie-free handshake was not challenged"),
+            HandshakeStep::CachedResponse { .. } => panic!("unexpected cached response"),
+        };
+        let cookie = issuer
+            .issue(test_source(), session_id, &client_nonce, wall)
+            .unwrap();
+        let challenge = ServerHello {
+            session_id,
+            client_nonce,
+            cookie: Some(*cookie.as_bytes()),
+            noise_message: Vec::new(),
+        };
+        let mut encoded = Vec::new();
+        challenge.encode(&mut encoded).unwrap();
+        request = handshake.retry(&encoded).unwrap();
+        let decoded = ClientHello::decode(&request).unwrap();
+        verified = Some(
+            issuer
+                .verify(
+                    test_source(),
+                    decoded.session_id,
+                    &decoded.client_nonce,
+                    decoded.cookie.as_ref().unwrap(),
+                    wall,
+                )
+                .unwrap(),
+        );
+    }
+    let (response, server_output) = complete(
+        server
+            .accept_from_at(test_source(), &request, registry, verified, now)
+            .unwrap(),
+    );
+    let client_output = handshake.finish(&response).unwrap();
+    (request, client_output, server_output, issuer)
+}
+
+fn begin_exchange_for_replay(
+    server: &mut ServerHandshake,
+    registry: &Registry,
+    client: IdentityKeyPair,
+    policy: CookiePolicy,
+    now: Instant,
+    wall: std::time::SystemTime,
+) -> (ClientHandshake, Vec<u8>, CookieIssuer) {
+    let (handshake, mut request) =
+        ClientHandshake::start(registry.server.public_key(), client).unwrap();
+    let issuer = CookieIssuer::from_secret([0x51; 32], Duration::from_secs(30));
+    if policy == CookiePolicy::RequireCookie {
+        let (session_id, client_nonce) = match server
+            .accept_from_at(test_source(), &request, registry, None, now)
+            .unwrap()
+        {
+            HandshakeStep::CookieRequired {
+                session_id,
+                client_nonce,
+            } => (session_id, client_nonce),
+            HandshakeStep::Complete { .. } => panic!("cookie-free handshake was not challenged"),
+            HandshakeStep::CachedResponse { .. } => panic!("unexpected cached response"),
+        };
+        let cookie = issuer
+            .issue(test_source(), session_id, &client_nonce, wall)
+            .unwrap();
+        let challenge = ServerHello {
+            session_id,
+            client_nonce,
+            cookie: Some(*cookie.as_bytes()),
+            noise_message: Vec::new(),
+        };
+        let mut encoded = Vec::new();
+        challenge.encode(&mut encoded).unwrap();
+        request = handshake.retry(&encoded).unwrap();
+    }
+    (handshake, request, issuer)
+}
+
+fn verified_request_cookie(
+    issuer: &CookieIssuer,
+    request: &[u8],
+    wall: std::time::SystemTime,
+) -> Option<Cookie> {
+    let decoded = ClientHello::decode(request).unwrap();
+    decoded.cookie.as_ref().map(|cookie| {
+        issuer
+            .verify(
+                test_source(),
+                decoded.session_id,
+                &decoded.client_nonce,
+                cookie,
+                wall,
+            )
+            .unwrap()
+    })
 }
 
 #[test]
@@ -124,6 +246,7 @@ fn cookie_challenge_retry_is_bounded_and_preserves_the_handshake() {
             client_nonce,
         } => (session_id, client_nonce),
         HandshakeStep::Complete { .. } => panic!("cookie-free handshake was not challenged"),
+        HandshakeStep::CachedResponse { .. } => panic!("unexpected cached response"),
     };
     assert_eq!(server.state_len(), 0);
 
@@ -198,21 +321,76 @@ fn wrong_server_key_is_silent() {
 }
 
 #[test]
-fn replayed_client_hello_is_rejected_without_a_response() {
+fn replayed_client_hello_within_cache_window_returns_only_cached_response() {
     let (registry, client, _, _, _) = registry_with_two_profiles();
     let (_, request) = ClientHandshake::start(registry.server.public_key(), client).unwrap();
     let mut server = ServerHandshake::new(CookiePolicy::AllowCookieless);
 
-    complete(
+    let (response, _) = complete(
         server
             .accept_from(test_source(), &request, &registry, None)
             .unwrap(),
     );
-    assert!(matches!(
-        server.accept_from(test_source(), &request, &registry, None),
-        Err(Error::Replay)
-    ));
+    match server
+        .accept_from(test_source(), &request, &registry, None)
+        .unwrap()
+    {
+        HandshakeStep::CachedResponse { response: cached } => assert_eq!(cached, response),
+        HandshakeStep::Complete { .. } => panic!("replayed hello created a new generation"),
+        HandshakeStep::CookieRequired { .. } => panic!("replayed hello was challenged"),
+    }
     assert_eq!(server.state_len(), 1);
+}
+
+#[test]
+fn lost_final_response_uses_cache_then_allows_a_fresh_handshake() {
+    for policy in [CookiePolicy::AllowCookieless, CookiePolicy::RequireCookie] {
+        let (registry, client, _, _, _) = registry_with_two_profiles();
+        let mut server = ServerHandshake::new(policy);
+        let now = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let (client_handshake, request, issuer) =
+            begin_exchange_for_replay(&mut server, &registry, client.clone(), policy, now, wall);
+        let verified = verified_request_cookie(&issuer, &request, wall);
+        let (response, original) = complete(
+            server
+                .accept_from_at(test_source(), &request, &registry, verified, now)
+                .unwrap(),
+        );
+
+        let duplicate_at = now + Duration::from_secs(14);
+        let duplicate_wall = wall + Duration::from_secs(14);
+        let verified = verified_request_cookie(&issuer, &request, duplicate_wall);
+        let cached = match server
+            .accept_from_at(test_source(), &request, &registry, verified, duplicate_at)
+            .unwrap()
+        {
+            HandshakeStep::CachedResponse { response } => response,
+            HandshakeStep::Complete { .. } => panic!("duplicate created a second generation"),
+            HandshakeStep::CookieRequired { .. } => panic!("duplicate was challenged again"),
+        };
+        assert_eq!(cached, response);
+        client_handshake.finish(&cached).unwrap();
+        assert_eq!(server.state_len(), 1);
+
+        let expired_at = now + Duration::from_secs(15);
+        let expired_wall = wall + Duration::from_secs(15);
+        let verified = verified_request_cookie(&issuer, &request, expired_wall);
+        assert!(matches!(
+            server.accept_from_at(test_source(), &request, &registry, verified, expired_at),
+            Err(Error::Replay)
+        ));
+        let (_, _, fresh, _) = exchange_for_replay(
+            &mut server,
+            &registry,
+            client,
+            policy,
+            expired_at,
+            expired_wall,
+        );
+        assert_ne!(fresh.session_id, original.session_id);
+        assert_eq!(server.state_len(), 2);
+    }
 }
 
 #[test]
@@ -390,6 +568,117 @@ fn replay_after_ttl_expiry_is_only_pending_transport_proof() {
         replayed.activation,
         HandshakeActivation::ServerPendingTransportProof
     );
+}
+
+#[test]
+fn retired_generation_replay_cannot_activate_captured_data_with_real_aead() {
+    for policy in [CookiePolicy::AllowCookieless, CookiePolicy::RequireCookie] {
+        for eviction in [true, false] {
+            let (registry, client, _, _, _) = registry_with_two_profiles();
+            let mut handshake =
+                ServerHandshake::with_state_capacity(policy, NonZeroUsize::new(1).unwrap());
+            let now = Instant::now();
+            let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let (old_request, old_client, old_server, issuer) =
+                exchange_for_replay(&mut handshake, &registry, client.clone(), policy, now, wall);
+            let old_receive_key = old_server.receive_key;
+            let old_session_id = old_server.session_id;
+            let mut client_session = Session::new(old_client, now);
+            let mut server_session = Session::new(old_server, now);
+            let captured = client_session.seal_ip(b"captured old IP", now).unwrap();
+            assert!(matches!(
+                server_session.open_data(&captured, now),
+                Ok(SessionEvent::IpPacket(_))
+            ));
+
+            let (_, new_client, new_server, _) = exchange_for_replay(
+                &mut handshake,
+                &registry,
+                client.clone(),
+                policy,
+                now + Duration::from_secs(1),
+                wall + Duration::from_secs(1),
+            );
+            let current_session_id = new_server.session_id;
+            assert_ne!(current_session_id, old_session_id);
+            client_session
+                .rotate(new_client, now + Duration::from_secs(1))
+                .unwrap();
+            server_session
+                .rotate(new_server, now + Duration::from_secs(1))
+                .unwrap();
+            let current_proof = client_session
+                .seal_ip(b"current proof", now + Duration::from_secs(1))
+                .unwrap();
+            assert!(matches!(
+                server_session.open_data(&current_proof, now + Duration::from_secs(1)),
+                Ok(SessionEvent::IpPacket(_))
+            ));
+            assert_eq!(server_session.session_id(), current_session_id);
+
+            let expired = now + Duration::from_secs(7);
+            assert!(server_session.open_data(&captured, expired).is_err());
+            let replayed_at = if eviction {
+                expired
+            } else {
+                now + Duration::from_secs(301)
+            };
+            let replayed_wall = if eviction {
+                wall + Duration::from_secs(7)
+            } else {
+                wall + Duration::from_secs(301)
+            };
+            let replay_hello = ClientHello::decode(&old_request).unwrap();
+            let verified = replay_hello.cookie.as_ref().and_then(|cookie| {
+                issuer
+                    .verify(
+                        test_source(),
+                        replay_hello.session_id,
+                        &replay_hello.client_nonce,
+                        cookie,
+                        replayed_wall,
+                    )
+                    .ok()
+            });
+            match handshake.accept_from_at(
+                test_source(),
+                &old_request,
+                &registry,
+                verified,
+                replayed_at,
+            ) {
+                Ok(step) => {
+                    let (_, replayed) = complete(step);
+                    assert_ne!(replayed.receive_key, old_receive_key);
+                    assert_eq!(replayed.session_id, old_session_id);
+                    server_session.rotate(replayed, replayed_at).unwrap();
+                }
+                Err(Error::InvalidCookie) if policy == CookiePolicy::RequireCookie && !eviction => {
+                }
+                Err(error) => panic!("replay failed unexpectedly: {error}"),
+            }
+
+            assert!(server_session
+                .open_data(&captured, replayed_at + Duration::from_secs(1))
+                .is_err());
+            assert_eq!(server_session.session_id(), current_session_id);
+            let current = client_session
+                .seal_ip(
+                    b"current keys remain active",
+                    replayed_at + Duration::from_secs(1),
+                )
+                .unwrap();
+            match server_session
+                .open_data(&current, replayed_at + Duration::from_secs(1))
+                .unwrap()
+            {
+                SessionEvent::IpPacket(packet) => {
+                    assert_eq!(packet, b"current keys remain active")
+                }
+                event => panic!("expected current IP traffic, got {event:?}"),
+            }
+        }
+    }
 }
 
 #[test]

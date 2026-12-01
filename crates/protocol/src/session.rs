@@ -1,6 +1,7 @@
 use crate::{
     pacing::{CongestionConfig, CongestionController},
     padding::{self, PaddingError, PaddingPolicy, MAX_PADDING_LEN},
+    telemetry::{self, ControlMessage, PathProbe, PathTelemetry},
     DataFrame, HandshakeActivation, HandshakeOutput, ProfileId, ReplayError, ReplayWindow,
     SessionId,
 };
@@ -44,11 +45,14 @@ impl Default for SessionLimits {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SessionEvent {
     IpPacket(Vec<u8>),
     Rekey,
     Keepalive(DataFrame),
+    Ping(PathProbe),
+    PathSample(crate::PathSample),
+    TelemetryIgnored,
     Closed,
 }
 
@@ -65,6 +69,8 @@ pub enum SessionError {
     EmptyIpPacket,
     InvalidHandshake,
     InvalidLimits,
+    InvalidControl,
+    Telemetry,
 }
 
 impl fmt::Display for SessionError {
@@ -83,6 +89,8 @@ impl fmt::Display for SessionError {
                 formatter.write_str("key rotation handshake is not compatible")
             }
             Self::InvalidLimits => formatter.write_str("session limits are invalid"),
+            Self::InvalidControl => formatter.write_str("authenticated control payload is invalid"),
+            Self::Telemetry => formatter.write_str("path telemetry is unavailable"),
         }
     }
 }
@@ -96,6 +104,7 @@ pub struct Session {
     old_receive: Option<OldReceive>,
     limits: SessionLimits,
     congestion: CongestionController,
+    telemetry: PathTelemetry,
     last_received: Instant,
     last_sent: Instant,
     closed: bool,
@@ -140,6 +149,7 @@ impl Session {
             old_receive: None,
             limits,
             congestion,
+            telemetry: PathTelemetry::default(),
             last_received: now,
             last_sent: now,
             closed: false,
@@ -184,8 +194,53 @@ impl Session {
         self.seal(packet, now)
     }
 
+    pub fn next_path_ping(&mut self, now: Instant) -> Result<Option<DataFrame>, SessionError> {
+        if self.closed {
+            return Err(SessionError::Closed);
+        }
+        let Some(active) = self.active.as_ref() else {
+            return Ok(None);
+        };
+        if now
+            .checked_duration_since(active.started_at)
+            .is_none_or(|elapsed| elapsed < telemetry::PING_INTERVAL)
+        {
+            return Ok(None);
+        }
+        let Some(probe) = self
+            .telemetry
+            .ping(now)
+            .map_err(|_| SessionError::Telemetry)?
+        else {
+            return Ok(None);
+        };
+        self.seal_control(ControlMessage::Ping, probe, now)
+            .map(Some)
+    }
+
+    pub fn seal_pong(&mut self, probe: PathProbe, now: Instant) -> Result<DataFrame, SessionError> {
+        self.seal_control(ControlMessage::Pong, probe, now)
+    }
+
+    pub fn expire_path_telemetry(&mut self, now: Instant) -> usize {
+        self.telemetry.expire(now)
+    }
+
+    pub fn cancel_path_ping(&mut self) {
+        self.telemetry.cancel_latest();
+    }
+
     fn seal_empty_control(&mut self, now: Instant) -> Result<DataFrame, SessionError> {
         self.seal(&[], now)
+    }
+
+    fn seal_control(
+        &mut self,
+        message: ControlMessage,
+        probe: PathProbe,
+        now: Instant,
+    ) -> Result<DataFrame, SessionError> {
+        self.seal(&telemetry::encode_control(message, probe), now)
     }
 
     fn seal(&mut self, packet: &[u8], now: Instant) -> Result<DataFrame, SessionError> {
@@ -288,6 +343,19 @@ impl Session {
             self.last_received = now;
             if packet.is_empty() {
                 return Ok(SessionEvent::Keepalive(frame.clone()));
+            }
+            if let Some((message, probe)) = telemetry::decode_control(&packet) {
+                return Ok(match message {
+                    ControlMessage::Ping => SessionEvent::Ping(probe),
+                    ControlMessage::Pong => self
+                        .telemetry
+                        .on_pong(probe, now)
+                        .map(SessionEvent::PathSample)
+                        .unwrap_or(SessionEvent::TelemetryIgnored),
+                });
+            }
+            if packet.first() == Some(&0) {
+                return Err(SessionError::InvalidControl);
             }
             return Ok(SessionEvent::IpPacket(packet));
         }
@@ -396,6 +464,7 @@ impl Session {
         let active = self.active.as_mut().expect("promoted key state exists");
         active.started_at = now;
         active.sent_bytes = 0;
+        self.telemetry = PathTelemetry::default();
     }
 
     fn expire_old_key(&mut self, now: Instant) {
@@ -492,8 +561,8 @@ enum ReceiveTarget {
 }
 
 fn take_keys(output: &mut HandshakeOutput) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
-    let send_key = Zeroizing::new(output.send_key);
-    let receive_key = Zeroizing::new(output.receive_key);
+    let send_key = Zeroizing::new(std::mem::take(&mut output.send_key));
+    let receive_key = Zeroizing::new(std::mem::take(&mut output.receive_key));
     output.send_key.zeroize();
     output.receive_key.zeroize();
     (send_key, receive_key)
@@ -522,7 +591,7 @@ fn padding_error(error: PaddingError) -> SessionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HandshakeActivation, HandshakeOutput, ProfileId, SessionId};
+    use crate::{HandshakeActivation, HandshakeOutput, ProfileId, PublicKey, SessionId};
     use std::time::Instant;
     use uuid::Uuid;
 
@@ -532,6 +601,8 @@ mod tests {
             send_key: [send_key; 32],
             receive_key: [receive_key; 32],
             profile_id: ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff)),
+            client_public_key: PublicKey::from_bytes([0x33; 32]),
+            registry_generation: 0,
             activation,
         }
     }
@@ -549,6 +620,16 @@ mod tests {
             Err(SessionError::CounterExhausted)
         );
         assert_eq!(session.active.as_mut().unwrap().send_counter, u64::MAX);
+    }
+
+    #[test]
+    fn dropping_unconsumed_handshake_output_zeroizes_directional_keys() {
+        let mut output = output(1, 2, HandshakeActivation::ServerPendingTransportProof);
+
+        output.zeroize_keys();
+
+        assert!(output.send_key.iter().all(|byte| *byte == 0));
+        assert!(output.receive_key.iter().all(|byte| *byte == 0));
     }
 
     #[test]

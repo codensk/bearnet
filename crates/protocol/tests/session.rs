@@ -1,6 +1,6 @@
 use bearnet_protocol::{
-    DataFrame, HandshakeActivation, HandshakeOutput, PaddingPolicy, ProfileId, ReplayError,
-    Session, SessionError, SessionEvent, SessionId, SessionLimits,
+    DataFrame, HandshakeActivation, HandshakeOutput, PaddingPolicy, ProfileId, PublicKey,
+    ReplayError, Session, SessionError, SessionEvent, SessionId, SessionLimits,
 };
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -20,6 +20,8 @@ fn output(
         send_key: [send_key; 32],
         receive_key: [receive_key; 32],
         profile_id: ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff)),
+        client_public_key: PublicKey::from_bytes([0x33; 32]),
+        registry_generation: 0,
         activation,
     }
 }

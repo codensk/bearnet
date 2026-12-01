@@ -350,14 +350,20 @@ sample_memory() {
     local limit=$3
     shift 3
     local pids=("$@")
-    local elapsed=0 pid rss total host now previous
+    local elapsed=0 pid rss total host now previous next_sample remaining_us sleep_seconds
     local duration_microseconds
     host=$(hostname)
     previous=${EPOCHREALTIME//./}
     : >"$output"
     while ((limit == 0 || elapsed < limit)); do
         elapsed=$((elapsed + 1))
-        sleep 1
+        next_sample=$((previous + 1000000))
+        now=${EPOCHREALTIME//./}
+        remaining_us=$((next_sample - now))
+        if ((remaining_us > 0)); then
+            printf -v sleep_seconds '%d.%06d' "$((remaining_us / 1000000))" "$((remaining_us % 1000000))"
+            sleep "$sleep_seconds"
+        fi
         now=${EPOCHREALTIME//./}
         duration_microseconds=$((now - previous))
         previous=$now
@@ -370,6 +376,43 @@ sample_memory() {
         done
         printf '{"elapsed_seconds":%d,"duration_microseconds":%d,"host":"%s","role":"%s","memory_bytes":%d}\n' \
             "$elapsed" "$duration_microseconds" "$host" "$role" "$((total * 1024))" >>"$output"
+    done
+}
+
+tunnel_pid_alive() {
+    local pid=$1 stat
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    stat=$(ps -o stat= -p "$pid") || return 1
+    [[ $stat != *Z* && $stat != *X* ]]
+}
+
+monitor_tunnel_pids() {
+    local output=$1 limit=$2
+    local elapsed=0 index pid alive_csv server_alive
+    : >"$output"
+    while ((limit == 0 || elapsed < limit)); do
+        sleep 1
+        elapsed=$((elapsed + 1))
+        alive_csv=""
+        for index in "${!CLIENT_PIDS[@]}"; do
+            pid=${CLIENT_PIDS[$index]}
+            if ! tunnel_pid_alive "$pid"; then
+                netns_error "tunnel profile $index exited during load (pid $pid)"
+                return 1
+            fi
+            alive_csv+="${alive_csv:+,}$index"
+        done
+        server_alive=null
+        if [[ -n $SERVER_PID ]]; then
+            if ! tunnel_pid_alive "$SERVER_PID"; then
+                netns_error "server tunnel exited during load (pid $SERVER_PID)"
+                return 1
+            fi
+            server_alive=true
+        fi
+        printf '{"elapsed_seconds":%d,"alive_profile_ids":[%s],"server_alive":%s}\n' \
+            "$elapsed" "$alive_csv" "$server_alive" >>"$output"
     done
 }
 
@@ -455,6 +498,22 @@ collect_listener_results() {
     fi
 }
 
+collect_server_memory() {
+    if [[ -n ${BEARNET_LOAD_SERVER_MEMORY_FILE:-} ]]; then
+        if [[ ! -f $BEARNET_LOAD_SERVER_MEMORY_FILE || -L $BEARNET_LOAD_SERVER_MEMORY_FILE ]]; then
+            netns_error "unsafe or missing pre-copied server memory file"
+            return 1
+        fi
+        cp -- "$BEARNET_LOAD_SERVER_MEMORY_FILE" "$RAW_DIR/memory-server.jsonl"
+    elif [[ -n ${BEARNET_LOAD_SERVER_SSH:-} && -n ${BEARNET_LOAD_SERVER_ROOT:-} ]]; then
+        scp -q -o BatchMode=yes -o StrictHostKeyChecking=yes -- \
+            "$BEARNET_LOAD_SERVER_SSH:$BEARNET_LOAD_SERVER_ROOT/tests/load/.runtime/server-memory.jsonl" \
+            "$RAW_DIR/memory-server.jsonl"
+    else
+        : >"$RAW_DIR/memory-server.jsonl"
+    fi
+}
+
 run_iperf_clients() {
     local index ip port pid rate
     local load_pids=()
@@ -468,6 +527,10 @@ run_iperf_clients() {
             >"$RAW_DIR/iperf-$index.json" 2>&1
         load_pids+=("$TRACKED_PID")
     done
+    monitor_tunnel_pids "$RAW_DIR/tunnel-status.jsonl" "$DURATION" &
+    pid=$!
+    PIDS+=("$pid")
+    load_pids+=("$pid")
     sample_memory client "$RAW_DIR/memory-client.jsonl" "$DURATION" "${CLIENT_PIDS[@]}" &
     pid=$!
     PIDS+=("$pid")
@@ -497,14 +560,7 @@ run_iperf_clients() {
     fi
     if [[ $MODE == distributed ]]; then
         collect_listener_results
-        if [[ -n ${BEARNET_LOAD_SERVER_MEMORY_FILE:-} ]]; then
-            cp "$BEARNET_LOAD_SERVER_MEMORY_FILE" "$RAW_DIR/memory-server.jsonl"
-        elif [[ -n ${BEARNET_LOAD_SERVER_SSH:-} && -n ${BEARNET_LOAD_SERVER_ROOT:-} ]]; then
-            scp -q "$BEARNET_LOAD_SERVER_SSH:$BEARNET_LOAD_SERVER_ROOT/tests/load/.runtime/server-memory.jsonl" \
-                "$RAW_DIR/memory-server.jsonl"
-        else
-            : >"$RAW_DIR/memory-server.jsonl"
-        fi
+        collect_server_memory
     fi
 }
 
@@ -517,6 +573,21 @@ import sys
 report = json.load(open(sys.argv[1]))
 duration = int(sys.argv[2])
 profiles = int(sys.argv[3])
+def bounded_activity(samples, profile_id, field):
+    active = 0
+    longest = 0
+    current = 0
+    for sample in samples:
+        value = sample["profile_progress"][profile_id][field]
+        present = value is not None and (field == "loaded_rtt_microseconds" or value > 0)
+        if present:
+            active += 1
+            current = 0
+        else:
+            current += 1
+            longest = max(longest, current)
+    return active * 10 >= len(samples) * 9 and longest <= 3
+
 complete = (
     report["sessions_established"] == profiles
     and len(report["samples"]) == duration
@@ -530,7 +601,13 @@ complete = (
         and sample["forward_bytes"] is not None
         and sample["memory_bytes"] is not None
         and {entry["role"] for entry in sample["memory_by_host"] if entry["memory_bytes"] is not None} == {"client", "server"}
+        and len(sample["profile_progress"]) == profiles
         for sample in report["samples"]
+    )
+    and all(
+        bounded_activity(report["samples"], profile_id, "receiver_bytes")
+        and bounded_activity(report["samples"], profile_id, "loaded_rtt_microseconds")
+        for profile_id in range(profiles)
     )
 )
 if not complete:

@@ -5,7 +5,7 @@ use crate::{
 };
 use bearnet_protocol::{
     ClientHello, CookieIssuer, DataFrame, HandshakeOutput, HandshakeStep, IdentityKeyPair,
-    ServerHandshake, ServerHello,
+    ServerHandshake, ServerHello, COOKIE_ROTATION_INTERVAL,
 };
 use std::{
     cmp::Ordering, collections::BinaryHeap, fmt, future::Future, io, net::SocketAddr, sync::Arc,
@@ -102,6 +102,7 @@ enum ShardCommand {
 pub enum ServerError {
     Io(io::Error),
     Config(ConfigError),
+    Cookie,
     Worker,
 }
 
@@ -110,6 +111,7 @@ impl fmt::Display for ServerError {
         match self {
             Self::Io(error) => write!(formatter, "server I/O failed: {error}"),
             Self::Config(error) => write!(formatter, "server configuration is invalid: {error}"),
+            Self::Cookie => formatter.write_str("cookie secret management failed"),
             Self::Worker => formatter.write_str("server worker stopped unexpectedly"),
         }
     }
@@ -120,7 +122,7 @@ impl std::error::Error for ServerError {
         match self {
             Self::Io(error) => Some(error),
             Self::Config(error) => Some(error),
-            Self::Worker => None,
+            Self::Cookie | Self::Worker => None,
         }
     }
 }
@@ -140,6 +142,7 @@ impl From<ConfigError> for ServerError {
 pub type Result<T> = std::result::Result<T, ServerError>;
 
 pub async fn run(config: ServerConfig, shutdown: CancellationToken) -> Result<()> {
+    config.validate()?;
     let device = TunDevice::open(&config.tun_name)?;
     run_with_device(config, device, shutdown).await
 }
@@ -149,6 +152,7 @@ pub async fn run_with_device<D: IpDevice>(
     device: D,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    config.validate()?;
     let socket = bind_udp(config.listen_addr).await?;
     run_with_socket(config, socket, device, shutdown).await
 }
@@ -159,6 +163,7 @@ pub async fn run_with_socket<D: IpDevice>(
     device: D,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    config.validate()?;
     let socket = Arc::new(socket);
     run_with_socket_and_sender(config, Arc::clone(&socket), device, socket, shutdown).await
 }
@@ -170,6 +175,7 @@ pub async fn run_with_socket_and_sender<D: IpDevice, S: DatagramSender>(
     sender: Arc<S>,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    config.validate()?;
     let queue_capacity = config.queue_capacity.get();
     let shard_count = config.shard_count.get();
     let (forwarder, tun_packets, udp_packets) = Forwarder::new(config)?;
@@ -313,7 +319,9 @@ async fn run_udp_worker(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let mut handshake = ServerHandshake::new(forwarder.cookie_policy());
-    let mut cookies = CookieIssuer::new(COOKIE_LIFETIME);
+    let mut cookies = CookieIssuer::new(COOKIE_LIFETIME).map_err(|_| ServerError::Cookie)?;
+    let mut rotation = tokio::time::interval(COOKIE_ROTATION_INTERVAL);
+    rotation.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let identity = forwarder.identity();
     let context = UdpContext {
         socket,
@@ -325,6 +333,10 @@ async fn run_udp_worker(
     loop {
         let (len, source) = tokio::select! {
             _ = shutdown.cancelled() => break Ok(()),
+            _ = rotation.tick() => {
+                cookies.rotate_if_due(now()).map_err(|_| ServerError::Cookie)?;
+                continue;
+            }
             received = context.socket.recv_from(&mut buffer) => received?,
         };
         tokio::select! {
@@ -418,6 +430,12 @@ fn handle_handshake(
             let mut response = Vec::new();
             if challenge.encode(&mut response).is_ok() && response.len() <= message.len() {
                 let shard = context.forwarder.table().shard_index(session_id);
+                context.forwarder.queue_response(shard, source, response);
+            }
+        }
+        HandshakeStep::CachedResponse { response } => {
+            if response.len() <= message.len() {
+                let shard = context.forwarder.table().shard_index(hello.session_id);
                 context.forwarder.queue_response(shard, source, response);
             }
         }
@@ -578,4 +596,84 @@ fn bind_reuse_port(address: SocketAddr) -> io::Result<UdpSocket> {
 
 fn now() -> std::time::Instant {
     TokioInstant::now().into_std()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{PublicConfig, StaticProfile},
+        Forwarder,
+    };
+    use bearnet_protocol::{ClientHandshake, CookiePolicy, ProfileId, ProfileRegistry, PublicKey};
+    use uuid::Uuid;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_same_id_reissue_drops_old_handshake_and_response() {
+        let old_client = IdentityKeyPair::generate().unwrap();
+        let profile_id = ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff));
+        let tunnel_ips = vec!["10.0.0.2".parse().unwrap()];
+        let old_profile = StaticProfile {
+            id: profile_id,
+            public_key: old_client.public_key(),
+            tunnel_ips: tunnel_ips.clone(),
+        };
+        let config = crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "bearnet-test0",
+            IdentityKeyPair::generate().unwrap(),
+            vec![old_profile],
+        )
+        .unwrap();
+        let public = config.public_config();
+        let identity = config.identity.clone();
+        let registry = RegistryView {
+            identity: &identity,
+            public: &public,
+        };
+        let (client_handshake, request) =
+            ClientHandshake::start(registry.server_identity().public_key(), old_client).unwrap();
+        let mut server_handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let (response, output) = match server_handshake
+            .accept_from(
+                "127.0.0.1:10000".parse().unwrap(),
+                &request,
+                &registry,
+                None,
+            )
+            .unwrap()
+        {
+            HandshakeStep::Complete { response, output } => (response, output),
+            HandshakeStep::CookieRequired { .. } => panic!("unexpected cookie challenge"),
+            HandshakeStep::CachedResponse { .. } => panic!("unexpected cached response"),
+        };
+        client_handshake.finish(&response).unwrap();
+
+        let (forwarder, _tun_rx, mut udp_rx) = Forwarder::new(config).unwrap();
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        command_tx
+            .try_send(ShardCommand::Handshake {
+                output,
+                peer: "127.0.0.1:10000".parse().unwrap(),
+                response,
+                request_len: request.len(),
+            })
+            .unwrap();
+        let replacement = StaticProfile {
+            id: profile_id,
+            public_key: PublicKey::from_bytes([0x77; 32]),
+            tunnel_ips,
+        };
+        forwarder
+            .apply_public_config(PublicConfig::new(vec![replacement]).unwrap())
+            .await
+            .unwrap();
+        let queued = command_rx.recv().await.unwrap();
+
+        handle_shard_command(0, queued, &forwarder).await;
+
+        assert_eq!(forwarder.table().active_count().await, 0);
+        assert_eq!(forwarder.table().pending_count().await, 0);
+        assert!(udp_rx.try_recv().is_err());
+    }
 }

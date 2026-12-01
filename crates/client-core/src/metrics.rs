@@ -9,8 +9,8 @@ const NO_RTT: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClientMetrics {
-    /// Latest heuristic path RTT, sampled at most once per outbound datagram.
-    /// This is not a delivery acknowledgement or an exact round-trip measurement.
+    /// Latest authenticated telemetry RTT or application-reply heuristic metric.
+    /// Application-reply heuristics are not delivery acknowledgements or congestion feedback.
     pub rtt: Option<Duration>,
     pub handshake_rtt: Option<Duration>,
     pub bytes_in: u64,
@@ -120,7 +120,7 @@ fn load_duration(value: &AtomicU64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bearnet_protocol::{HandshakeActivation, HandshakeOutput, ProfileId, SessionId};
+    use bearnet_protocol::{HandshakeActivation, HandshakeOutput, ProfileId, PublicKey, SessionId};
     use std::time::Instant;
     use uuid::Uuid;
 
@@ -131,6 +131,8 @@ mod tests {
                 send_key: [0x11; 32],
                 receive_key: [0x22; 32],
                 profile_id: ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff)),
+                client_public_key: PublicKey::from_bytes([0x33; 32]),
+                registry_generation: 0,
                 activation: HandshakeActivation::ClientReady,
             },
             Instant::now(),

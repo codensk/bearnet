@@ -19,7 +19,9 @@ use tokio::{
 const QUEUE_CAPACITY: usize = 64;
 const MAX_DATAGRAM_LEN: usize = 65_551;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_FRESH_AFTER: Duration = Duration::from_secs(15);
 const KEEPALIVE_TICK: Duration = Duration::from_millis(50);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -157,6 +159,7 @@ struct HandshakeExchange {
     request: Vec<u8>,
     target: SocketAddr,
     started: TokioInstant,
+    attempt_started: TokioInstant,
     retried: bool,
     needs_send: bool,
 }
@@ -165,18 +168,20 @@ impl HandshakeExchange {
     fn new(profile: &ClientProfile, target: SocketAddr) -> Result<Self> {
         let (handshake, request) =
             ClientHandshake::start(profile.server_public_key, profile.identity.clone())?;
+        let started = TokioInstant::now();
         Ok(Self {
             handshake,
             request,
             target,
-            started: TokioInstant::now(),
+            started,
+            attempt_started: started,
             retried: false,
             needs_send: true,
         })
     }
 
     fn deadline(&self) -> TokioInstant {
-        self.started + HANDSHAKE_TIMEOUT
+        self.attempt_started + HANDSHAKE_TIMEOUT
     }
 }
 
@@ -189,6 +194,38 @@ enum HandshakePurpose {
 struct BackgroundHandshake {
     exchange: HandshakeExchange,
     purpose: HandshakePurpose,
+    backoff: RetryBackoff,
+    retry_at: Option<TokioInstant>,
+    fresh_on_retry: bool,
+}
+
+struct RetryBackoff {
+    next: Duration,
+}
+
+impl Default for RetryBackoff {
+    fn default() -> Self {
+        Self {
+            next: Duration::from_millis(250),
+        }
+    }
+}
+
+impl RetryBackoff {
+    fn next_delay(&mut self) -> Duration {
+        let current = self.next;
+        self.next = self.next.saturating_mul(2).min(MAX_RETRY_BACKOFF);
+        current
+    }
+}
+
+fn schedule_retry(background: &mut BackgroundHandshake) {
+    if background.exchange.started.elapsed() >= HANDSHAKE_FRESH_AFTER {
+        background.fresh_on_retry = true;
+    }
+    let delay = background.backoff.next_delay();
+    background.retry_at = Some(TokioInstant::now() + delay);
+    background.exchange.needs_send = true;
 }
 
 async fn perform_handshake(
@@ -263,6 +300,9 @@ async fn run_owner(
             background = Some(BackgroundHandshake {
                 exchange,
                 purpose: HandshakePurpose::Reconnect,
+                backoff: RetryBackoff::default(),
+                retry_at: None,
+                fresh_on_retry: false,
             });
         } else if background.is_none() && pending.is_none() && session.rekey_due(now()) {
             let exchange = match HandshakeExchange::new(&config.profile, active_path) {
@@ -272,13 +312,15 @@ async fn run_owner(
             background = Some(BackgroundHandshake {
                 exchange,
                 purpose: HandshakePurpose::Rekey,
+                backoff: RetryBackoff::default(),
+                retry_at: None,
+                fresh_on_retry: false,
             });
         }
 
-        if background
-            .as_ref()
-            .is_some_and(|background| background.exchange.needs_send)
-        {
+        if background.as_ref().is_some_and(|background| {
+            background.exchange.needs_send && background.retry_at.is_none()
+        }) {
             let sent = {
                 let exchange = &background.as_ref().expect("handshake exists").exchange;
                 tokio::select! {
@@ -289,13 +331,13 @@ async fn run_owner(
             match sent {
                 Ok(sent) => {
                     metrics.add_bytes_out(sent);
-                    background
-                        .as_mut()
-                        .expect("handshake exists")
-                        .exchange
-                        .needs_send = false;
+                    let exchange = &mut background.as_mut().expect("handshake exists").exchange;
+                    exchange.needs_send = false;
+                    exchange.attempt_started = TokioInstant::now();
                 }
-                Err(_) => break,
+                Err(_) => {
+                    schedule_retry(background.as_mut().expect("handshake exists"));
+                }
             }
             continue;
         }
@@ -309,6 +351,7 @@ async fn run_owner(
         };
         let handshake_deadline = background
             .as_ref()
+            .filter(|background| !background.exchange.needs_send)
             .map(|background| background.exchange.deadline());
         let handshake_wait = async move {
             match handshake_deadline {
@@ -316,10 +359,33 @@ async fn run_owner(
                 None => std::future::pending::<()>().await,
             }
         };
+        let retry_deadline = background
+            .as_ref()
+            .and_then(|background| background.retry_at);
+        let retry_wait = async move {
+            match retry_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             _ = &mut shutdown => break,
-            () = handshake_wait, if handshake_deadline.is_some() => break,
+            () = handshake_wait, if handshake_deadline.is_some() => {
+                schedule_retry(background.as_mut().expect("handshake exists"));
+            }
+            () = retry_wait, if retry_deadline.is_some() => {
+                let background = background.as_mut().expect("handshake exists");
+                if background.fresh_on_retry {
+                    let target = background.exchange.target;
+                    match HandshakeExchange::new(&config.profile, target) {
+                        Ok(exchange) => background.exchange = exchange,
+                        Err(_) => break,
+                    }
+                    background.fresh_on_retry = false;
+                }
+                background.retry_at = None;
+            }
             received = socket.recv_from(&mut buffer) => {
                 let Ok((len, source)) = received else {
                     break;
@@ -332,18 +398,38 @@ async fn run_owner(
                             active_path = source;
                             metrics.add_reconnect();
                         }
-                        if let Some(sent_at) = last_sent_at.take() {
-                            if let Some(rtt) = received_at.checked_duration_since(sent_at) {
-                                metrics.record_rtt(rtt);
+                        match event {
+                            SessionEvent::IpPacket(packet) => {
+                                if let Some(sent_at) = last_sent_at.take() {
+                                    if let Some(rtt) = received_at.checked_duration_since(sent_at) {
+                                        metrics.record_rtt(rtt);
+                                    }
+                                }
+                                if incoming.try_send(packet).is_err() {
+                                    metrics.add_packets_lost(1);
+                                }
                             }
+                            SessionEvent::Ping(probe) => {
+                                if let Ok(frame) = session.seal_pong(probe, received_at) {
+                                    let mut encoded = Vec::new();
+                                    if frame.encode(&mut encoded).is_ok() {
+                                        match socket.send_to(&encoded, active_path).await {
+                                            Ok(sent) => metrics.add_bytes_out(sent),
+                                            Err(_) => metrics.add_packets_lost(1),
+                                        }
+                                    }
+                                }
+                            }
+                            SessionEvent::PathSample(sample) => {
+                                session.congestion_mut().on_ack_sample(sample);
+                                metrics.record_rtt(sample.rtt);
+                            }
+                            SessionEvent::Keepalive(_)
+                            | SessionEvent::TelemetryIgnored
+                            | SessionEvent::Rekey
+                            | SessionEvent::Closed => {}
                         }
                         metrics.refresh_pacing_rate(&session);
-
-                        if let SessionEvent::IpPacket(packet) = event {
-                            if incoming.try_send(packet).is_err() {
-                                metrics.add_packets_lost(1);
-                            }
-                        }
                         continue;
                     }
                 }
@@ -458,6 +544,25 @@ async fn run_owner(
                     Ok(_) => {}
                     Err(_) => break,
                 }
+                let sampled_at = now();
+                if session.expire_path_telemetry(sampled_at) > 0 {
+                    session.congestion_mut().on_loss(sampled_at);
+                    metrics.refresh_pacing_rate(&session);
+                }
+                if let Ok(Some(frame)) = session.next_path_ping(sampled_at) {
+                    let mut encoded = Vec::new();
+                    if frame.encode(&mut encoded).is_err() {
+                        session.cancel_path_ping();
+                    } else {
+                        match socket.send_to(&encoded, active_path).await {
+                            Ok(sent) => metrics.add_bytes_out(sent),
+                            Err(_) => {
+                                session.cancel_path_ping();
+                                metrics.add_packets_lost(1);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -467,4 +572,18 @@ async fn run_owner(
 
 fn now() -> Instant {
     TokioInstant::now().into_std()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RetryBackoff;
+    use std::time::Duration;
+
+    #[test]
+    fn retry_backoff_is_bounded_exponential() {
+        let mut backoff = RetryBackoff::default();
+        for expected in [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000] {
+            assert_eq!(backoff.next_delay(), Duration::from_millis(expected));
+        }
+    }
 }

@@ -32,13 +32,15 @@ fn config(profiles: Vec<StaticProfile>) -> ServerConfig {
     .unwrap()
 }
 
-fn outputs(session_id: u64, profile_id: ProfileId) -> (Session, HandshakeOutput) {
+fn outputs(session_id: u64, profile: &StaticProfile) -> (Session, HandshakeOutput) {
     let client = Session::new(
         HandshakeOutput {
             session_id: SessionId(session_id),
             send_key: [0x22; 32],
             receive_key: [0x11; 32],
-            profile_id,
+            profile_id: profile.id,
+            client_public_key: profile.public_key,
+            registry_generation: 1,
             activation: HandshakeActivation::ClientReady,
         },
         Instant::now(),
@@ -47,7 +49,9 @@ fn outputs(session_id: u64, profile_id: ProfileId) -> (Session, HandshakeOutput)
         session_id: SessionId(session_id),
         send_key: [0x11; 32],
         receive_key: [0x22; 32],
-        profile_id,
+        profile_id: profile.id,
+        client_public_key: profile.public_key,
+        registry_generation: 1,
         activation: HandshakeActivation::ServerPendingTransportProof,
     };
     (client, server)
@@ -147,8 +151,8 @@ async fn two_pending_sessions_use_distinct_shards() {
     let second = profile(1);
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (_, first_output) = outputs(0, first.id);
-    let (_, second_output) = outputs(1, second.id);
+    let (_, first_output) = outputs(0, &first);
+    let (_, second_output) = outputs(1, &second);
 
     table
         .insert_pending(
@@ -187,7 +191,7 @@ async fn old_handshake_cannot_displace_an_active_session_before_transport_proof(
     let (forwarder, _tun_rx, _udp_rx) = Forwarder::new(config).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut first_client, first_server) = outputs(10, registered.id);
+    let (mut first_client, first_server) = outputs(10, &registered);
     forwarder
         .accept_handshake(first_server, peer, now)
         .await
@@ -201,7 +205,7 @@ async fn old_handshake_cannot_displace_an_active_session_before_transport_proof(
         Some(SessionId(10))
     );
 
-    let (mut replay_client, replay_output) = outputs(11, registered.id);
+    let (mut replay_client, replay_output) = outputs(11, &registered);
     forwarder
         .accept_handshake(replay_output, peer, now)
         .await

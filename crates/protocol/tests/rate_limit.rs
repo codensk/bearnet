@@ -24,6 +24,10 @@ impl ProfileRegistry for Registry {
     fn profile_by_public_key(&self, public_key: &PublicKey) -> Option<ProfileId> {
         self.profiles.get(public_key).copied()
     }
+
+    fn registry_generation(&self) -> u64 {
+        1
+    }
 }
 
 fn registry() -> (Registry, IdentityKeyPair) {
@@ -89,6 +93,7 @@ fn challenge(step: HandshakeStep) -> (SessionId, [u8; 32]) {
             client_nonce,
         } => (session_id, client_nonce),
         HandshakeStep::Complete { .. } => panic!("expected a cookie challenge"),
+        HandshakeStep::CachedResponse { .. } => panic!("unexpected cached response"),
     }
 }
 

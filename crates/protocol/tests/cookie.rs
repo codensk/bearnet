@@ -1,7 +1,7 @@
 use bearnet_protocol::{CookieIssuer, Error, SessionId};
 use std::{
     net::SocketAddr,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const SECRET: [u8; 32] = [0x11; 32];
@@ -137,14 +137,43 @@ fn rotation_accepts_only_current_and_previous_secrets() {
     let mut issuer = CookieIssuer::from_secret(SECRET, Duration::from_secs(30));
     let first = issuer.issue(source(), SESSION_ID, &NONCE, now()).unwrap();
 
-    issuer.rotate();
+    issuer.rotate().unwrap();
     issuer
         .verify(source(), SESSION_ID, &NONCE, first.as_bytes(), now())
         .unwrap();
     let second = issuer.issue(source(), SESSION_ID, &NONCE, now()).unwrap();
     assert_ne!(first, second);
 
-    issuer.rotate();
+    issuer.rotate().unwrap();
+    assert!(matches!(
+        issuer.verify(source(), SESSION_ID, &NONCE, first.as_bytes(), now()),
+        Err(Error::InvalidCookie)
+    ));
+    issuer
+        .verify(source(), SESSION_ID, &NONCE, second.as_bytes(), now())
+        .unwrap();
+}
+
+#[test]
+fn automatic_rotation_is_every_fifteen_seconds_and_retains_one_previous() {
+    let started = Instant::now();
+    let mut issuer = CookieIssuer::from_secret_at(SECRET, Duration::from_secs(30), started);
+    let first = issuer.issue(source(), SESSION_ID, &NONCE, now()).unwrap();
+    assert!(!issuer
+        .rotate_if_due(started + Duration::from_secs(14))
+        .unwrap());
+    assert!(issuer
+        .rotate_if_due(started + Duration::from_secs(15))
+        .unwrap());
+    issuer
+        .verify(source(), SESSION_ID, &NONCE, first.as_bytes(), now())
+        .unwrap();
+    let second = issuer.issue(source(), SESSION_ID, &NONCE, now()).unwrap();
+    assert_ne!(first, second);
+
+    assert!(issuer
+        .rotate_if_due(started + Duration::from_secs(30))
+        .unwrap());
     assert!(matches!(
         issuer.verify(source(), SESSION_ID, &NONCE, first.as_bytes(), now()),
         Err(Error::InvalidCookie)

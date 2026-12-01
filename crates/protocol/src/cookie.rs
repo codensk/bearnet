@@ -15,6 +15,8 @@ const MAX_MAC_INPUT_LEN: usize = 1 + EXPIRY_LEN + 8 + CLIENT_NONCE_LEN + 1 + 16 
 
 type CookieMac = Blake2sMac<U24>;
 
+pub const COOKIE_ROTATION_INTERVAL: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cookie([u8; COOKIE_LEN]);
 
@@ -28,26 +30,50 @@ pub struct CookieIssuer {
     current: Zeroizing<[u8; 32]>,
     previous: Option<Zeroizing<[u8; 32]>>,
     lifetime: Duration,
+    last_rotation: std::time::Instant,
 }
 
 impl CookieIssuer {
-    pub fn new(lifetime: Duration) -> Self {
-        Self::from_secret(random_secret(), lifetime)
+    pub fn new(lifetime: Duration) -> Result<Self> {
+        Ok(Self::from_secret(random_secret()?, lifetime))
     }
 
     pub fn from_secret(secret: [u8; 32], lifetime: Duration) -> Self {
+        Self::from_secret_at(secret, lifetime, std::time::Instant::now())
+    }
+
+    pub fn from_secret_at(secret: [u8; 32], lifetime: Duration, now: std::time::Instant) -> Self {
         Self {
             current: Zeroizing::new(secret),
             previous: None,
             lifetime,
+            last_rotation: now,
         }
     }
 
-    pub fn rotate(&mut self) {
-        self.previous = Some(std::mem::replace(
-            &mut self.current,
-            Zeroizing::new(random_secret()),
-        ));
+    pub fn rotate(&mut self) -> Result<()> {
+        let now = std::time::Instant::now();
+        self.rotate_with(random_secret)?;
+        self.last_rotation = now;
+        Ok(())
+    }
+
+    pub fn rotate_if_due(&mut self, now: std::time::Instant) -> Result<bool> {
+        if now
+            .checked_duration_since(self.last_rotation)
+            .is_none_or(|elapsed| elapsed < COOKIE_ROTATION_INTERVAL)
+        {
+            return Ok(false);
+        }
+        self.rotate()?;
+        self.last_rotation = now;
+        Ok(true)
+    }
+
+    fn rotate_with(&mut self, generate: impl FnOnce() -> Result<[u8; 32]>) -> Result<()> {
+        let next = generate()?;
+        self.previous = Some(std::mem::replace(&mut self.current, Zeroizing::new(next)));
+        Ok(())
     }
 
     pub fn issue(
@@ -108,12 +134,12 @@ impl CookieIssuer {
     }
 }
 
-fn random_secret() -> [u8; 32] {
+fn random_secret() -> Result<[u8; 32]> {
     let mut secret = [0; 32];
     OsRng
         .try_fill_bytes(&mut secret)
-        .expect("operating system randomness is unavailable");
-    secret
+        .map_err(|_| Error::RandomnessUnavailable)?;
+    Ok(secret)
 }
 
 fn unix_seconds(time: SystemTime) -> Result<u64> {
@@ -166,4 +192,29 @@ fn mac_input(
     position += 2;
 
     (input, position)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_failure_is_controlled_and_preserves_the_current_secret() {
+        let source: SocketAddr = "192.0.2.10:51820".parse().unwrap();
+        let mut issuer = CookieIssuer::from_secret([0x11; 32], Duration::from_secs(30));
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let cookie = issuer
+            .issue(source, SessionId(7), &[0x22; 32], now)
+            .unwrap();
+
+        let error = issuer
+            .rotate_with(|| Err(Error::RandomnessUnavailable))
+            .unwrap_err();
+
+        assert_eq!(error, Error::RandomnessUnavailable);
+        assert!(!format!("{error} {error:?}").contains("11111111"));
+        issuer
+            .verify(source, SessionId(7), &[0x22; 32], cookie.as_bytes(), now)
+            .unwrap();
+    }
 }

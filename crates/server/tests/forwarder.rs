@@ -5,8 +5,8 @@ use bearnet_protocol::{
     SessionId, SessionLimits,
 };
 use bearnet_server::{
-    run_with_device, run_with_socket, run_with_socket_and_sender, DatagramSender, Forwarder,
-    IpDevice, PublicConfig, ServerConfig, StaticProfile,
+    run_with_device, run_with_socket, run_with_socket_and_sender, ConfigError, DatagramSender,
+    Forwarder, IpDevice, PublicConfig, ServerConfig, ServerError, StaticProfile,
 };
 use std::{
     future::Future,
@@ -191,14 +191,16 @@ fn config(profiles: Vec<StaticProfile>) -> ServerConfig {
     .unwrap()
 }
 
-fn outputs(session_id: u64, profile_id: ProfileId, now: Instant) -> (Session, HandshakeOutput) {
+fn outputs(session_id: u64, profile: &StaticProfile, now: Instant) -> (Session, HandshakeOutput) {
     (
         Session::new(
             HandshakeOutput {
                 session_id: SessionId(session_id),
                 send_key: [0x22; 32],
                 receive_key: [0x11; 32],
-                profile_id,
+                profile_id: profile.id,
+                client_public_key: profile.public_key,
+                registry_generation: 1,
                 activation: HandshakeActivation::ClientReady,
             },
             now,
@@ -207,7 +209,9 @@ fn outputs(session_id: u64, profile_id: ProfileId, now: Instant) -> (Session, Ha
             session_id: SessionId(session_id),
             send_key: [0x11; 32],
             receive_key: [0x22; 32],
-            profile_id,
+            profile_id: profile.id,
+            client_public_key: profile.public_key,
+            registry_generation: 1,
             activation: HandshakeActivation::ServerPendingTransportProof,
         },
     )
@@ -301,8 +305,8 @@ async fn valid_ipv4_and_ipv6_packets_are_decrypted_and_forwarded() {
         Forwarder::new(config(vec![v4_profile.clone(), v6_profile.clone()])).unwrap();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
     let now = Instant::now();
-    let (mut v4_client, v4_server) = outputs(0, v4_profile.id, now);
-    let (mut v6_client, v6_server) = outputs(1, v6_profile.id, now);
+    let (mut v4_client, v4_server) = outputs(0, &v4_profile, now);
+    let (mut v6_client, v6_server) = outputs(1, &v6_profile, now);
 
     activate(
         &forwarder,
@@ -342,7 +346,7 @@ async fn key_only_profile_cannot_inject_arbitrary_source_addresses() {
         Forwarder::new(config(vec![registered.clone()])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut client, server) = outputs(0, registered.id, now);
+    let (mut client, server) = outputs(0, &registered, now);
     forwarder.accept_handshake(server, peer, now).await.unwrap();
     let packet = ipv4(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(10, 0, 0, 254));
     let frame = client.seal_ip(&packet, now).unwrap();
@@ -361,7 +365,7 @@ async fn key_only_profile_cannot_spoof_another_profiles_address() {
         Forwarder::new(config(vec![key_only.clone(), victim])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut client, server) = outputs(0, key_only.id, now);
+    let (mut client, server) = outputs(0, &key_only, now);
     forwarder.accept_handshake(server, peer, now).await.unwrap();
     let packet = ipv4(Ipv4Addr::new(10, 0, 0, 3), Ipv4Addr::new(10, 0, 0, 254));
     let frame = client.seal_ip(&packet, now).unwrap();
@@ -380,7 +384,7 @@ async fn malformed_authenticated_inner_packet_is_dropped_and_counted() {
         Forwarder::new(config(vec![registered.clone()])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut client, server) = outputs(0, registered.id, now);
+    let (mut client, server) = outputs(0, &registered, now);
     forwarder.accept_handshake(server, peer, now).await.unwrap();
     let malformed = client.seal_ip(&[0x45, 0, 0], now).unwrap();
 
@@ -411,7 +415,7 @@ async fn slow_tun_reader_cannot_grow_the_queue_without_bound() {
     let (forwarder, mut tun_rx, _udp_rx) = Forwarder::new(config).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut client, server) = outputs(0, registered.id, now);
+    let (mut client, server) = outputs(0, &registered, now);
     forwarder.accept_handshake(server, peer, now).await.unwrap();
 
     for _ in 0..2 {
@@ -434,7 +438,7 @@ async fn authenticated_keepalive_is_not_written_to_tun() {
         Forwarder::new(config(vec![registered.clone()])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut client, server) = outputs(0, registered.id, now);
+    let (mut client, server) = outputs(0, &registered, now);
     forwarder.accept_handshake(server, peer, now).await.unwrap();
     let frame = match client
         .next_keepalive(now + Duration::from_secs(25))
@@ -463,8 +467,8 @@ async fn revoked_profile_is_removed_without_stopping_another_session() {
         Forwarder::new(config(vec![first.clone(), second.clone()])).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut first_client, first_server) = outputs(0, first.id, now);
-    let (mut second_client, second_server) = outputs(1, second.id, now);
+    let (mut first_client, first_server) = outputs(0, &first, now);
+    let (mut second_client, second_server) = outputs(1, &second, now);
     activate(
         &forwarder,
         &mut first_client,
@@ -525,7 +529,7 @@ async fn tun_egress_reserves_session_pacing_credit() {
     let (forwarder, mut tun_rx, mut udp_rx) = Forwarder::new(config).unwrap();
     let now = Instant::now();
     let peer: SocketAddr = "127.0.0.1:10000".parse().unwrap();
-    let (mut client, server) = outputs(0, registered.id, now);
+    let (mut client, server) = outputs(0, &registered, now);
     activate(&forwarder, &mut client, server, client_ip.into(), peer, now).await;
     assert!(tun_rx.try_recv().is_ok());
     let packet = ipv4(Ipv4Addr::new(10, 0, 0, 1), client_ip);
@@ -775,6 +779,23 @@ async fn blocked_handshake_response_does_not_stall_receive_dispatch_or_cancellat
         .unwrap()
         .is_ok());
     second_handshake.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_programmatic_config_is_rejected_before_udp_allocation() {
+    let (device, _tun_tx, _tun_rx) = MockIpDevice::new();
+    let mut config = config(Vec::new());
+    config.listen_addr = "192.0.2.1:0".parse().unwrap();
+    config.queue_capacity = NonZeroUsize::new(4_097).unwrap();
+
+    let error = run_with_device(config, device, CancellationToken::new())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        ServerError::Config(ConfigError::InvalidRuntimeOption("queue_capacity"))
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]

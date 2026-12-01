@@ -9,14 +9,14 @@ use snow::{
     Builder, HandshakeState,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fmt,
     net::SocketAddr,
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const NOISE_PROTOCOL_NAME: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 pub const DEFAULT_HANDSHAKE_STATE_CAPACITY: usize = 1_024;
@@ -25,6 +25,7 @@ const PROFILE_PAYLOAD_LEN: usize = 16;
 const CLIENT_IK_NOISE_LEN: usize = 96;
 const PROLOGUE_LEN: usize = 2 + 8 + CLIENT_NONCE_LEN;
 const REPLAY_TTL: Duration = Duration::from_secs(300);
+const FINAL_RESPONSE_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct IdentityKeyPair {
@@ -95,6 +96,7 @@ impl PublicKey {
 pub trait ProfileRegistry {
     fn server_identity(&self) -> &IdentityKeyPair;
     fn profile_by_public_key(&self, public_key: &PublicKey) -> Option<ProfileId>;
+    fn registry_generation(&self) -> u64;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +116,22 @@ pub struct HandshakeOutput {
     pub send_key: [u8; 32],
     pub receive_key: [u8; 32],
     pub profile_id: ProfileId,
+    pub client_public_key: PublicKey,
+    pub registry_generation: u64,
     pub activation: HandshakeActivation,
+}
+
+impl HandshakeOutput {
+    pub(crate) fn zeroize_keys(&mut self) {
+        self.send_key.zeroize();
+        self.receive_key.zeroize();
+    }
+}
+
+impl Drop for HandshakeOutput {
+    fn drop(&mut self) {
+        self.zeroize_keys();
+    }
 }
 
 impl fmt::Debug for HandshakeOutput {
@@ -123,6 +140,7 @@ impl fmt::Debug for HandshakeOutput {
             .debug_struct("HandshakeOutput")
             .field("session_id", &self.session_id)
             .field("profile_id", &self.profile_id)
+            .field("registry_generation", &self.registry_generation)
             .field("activation", &self.activation)
             .finish_non_exhaustive()
     }
@@ -137,12 +155,16 @@ pub enum HandshakeStep {
         response: Vec<u8>,
         output: HandshakeOutput,
     },
+    CachedResponse {
+        response: Vec<u8>,
+    },
 }
 
 pub struct ClientHandshake {
     state: HandshakeState,
     session_id: SessionId,
     client_nonce: [u8; CLIENT_NONCE_LEN],
+    client_public_key: PublicKey,
     first_noise_message: Vec<u8>,
 }
 
@@ -158,6 +180,7 @@ impl ClientHandshake {
             .map_err(|_| Error::Handshake)?;
         let session_id = SessionId(u64::from_be_bytes(session_id));
         let prologue = prologue(session_id, &client_nonce);
+        let client_public_key = client.public_key();
 
         let mut state = Builder::new(noise_params()?)
             .local_private_key(&client.private)
@@ -183,6 +206,7 @@ impl ClientHandshake {
                 state,
                 session_id,
                 client_nonce,
+                client_public_key,
                 first_noise_message,
             },
             message,
@@ -241,6 +265,8 @@ impl ClientHandshake {
             send_key,
             receive_key,
             profile_id,
+            client_public_key: self.client_public_key,
+            registry_generation: 0,
             activation: HandshakeActivation::ClientReady,
         })
     }
@@ -274,7 +300,7 @@ impl ServerHandshake {
             cookie_policy,
             replay: ReplayHistory {
                 capacity,
-                seen: HashSet::new(),
+                seen: HashMap::new(),
                 order: VecDeque::new(),
             },
             rate_limiter,
@@ -314,6 +340,12 @@ impl ServerHandshake {
         let hello = ClientHello::decode(message)?;
         if hello.noise_message.len() != CLIENT_IK_NOISE_LEN {
             return Err(Error::Handshake);
+        }
+        if let Some(response) =
+            self.replay
+                .cached_response(&hello.client_nonce, source, message, now)
+        {
+            return Ok(HandshakeStep::CachedResponse { response });
         }
         if self.replay.contains(&hello.client_nonce, now) {
             return Err(Error::Replay);
@@ -370,7 +402,13 @@ impl ServerHandshake {
         let mut response_message = Vec::new();
         response.encode(&mut response_message)?;
         let (initiator_key, responder_key) = state.dangerously_get_raw_split();
-        self.replay.insert(hello.client_nonce, now);
+        self.replay.insert(
+            hello.client_nonce,
+            now,
+            source,
+            message.to_vec(),
+            response_message.clone(),
+        );
 
         Ok(HandshakeStep::Complete {
             response: response_message,
@@ -379,6 +417,8 @@ impl ServerHandshake {
                 send_key: responder_key,
                 receive_key: initiator_key,
                 profile_id,
+                client_public_key: client_public,
+                registry_generation: registry.registry_generation(),
                 activation: HandshakeActivation::ServerPendingTransportProof,
             },
         })
@@ -387,17 +427,52 @@ impl ServerHandshake {
 
 struct ReplayHistory {
     capacity: NonZeroUsize,
-    seen: HashSet<[u8; CLIENT_NONCE_LEN]>,
+    seen: HashMap<[u8; CLIENT_NONCE_LEN], ReplayEntry>,
     order: VecDeque<([u8; CLIENT_NONCE_LEN], Instant)>,
 }
 
+struct ReplayEntry {
+    request: Vec<u8>,
+    response: Vec<u8>,
+    source: SocketAddr,
+    inserted_at: Instant,
+}
+
 impl ReplayHistory {
-    fn contains(&mut self, nonce: &[u8; CLIENT_NONCE_LEN], now: Instant) -> bool {
+    fn cached_response(
+        &mut self,
+        nonce: &[u8; CLIENT_NONCE_LEN],
+        source: SocketAddr,
+        request: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
         self.prune(now);
-        self.seen.contains(nonce)
+        let entry = self.seen.get(nonce)?;
+        if entry.source == source
+            && entry.request == request
+            && now
+                .checked_duration_since(entry.inserted_at)
+                .is_some_and(|elapsed| elapsed < FINAL_RESPONSE_CACHE_TTL)
+        {
+            Some(entry.response.clone())
+        } else {
+            None
+        }
     }
 
-    fn insert(&mut self, nonce: [u8; CLIENT_NONCE_LEN], now: Instant) {
+    fn contains(&mut self, nonce: &[u8; CLIENT_NONCE_LEN], now: Instant) -> bool {
+        self.prune(now);
+        self.seen.contains_key(nonce)
+    }
+
+    fn insert(
+        &mut self,
+        nonce: [u8; CLIENT_NONCE_LEN],
+        now: Instant,
+        source: SocketAddr,
+        request: Vec<u8>,
+        response: Vec<u8>,
+    ) {
         self.prune(now);
         while self.seen.len() >= self.capacity.get() {
             let Some((oldest, _)) = self.order.pop_front() else {
@@ -405,7 +480,13 @@ impl ReplayHistory {
             };
             self.seen.remove(&oldest);
         }
-        if self.seen.insert(nonce) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.seen.entry(nonce) {
+            entry.insert(ReplayEntry {
+                request,
+                response,
+                source,
+                inserted_at: now,
+            });
             self.order.push_back((nonce, now));
         }
     }

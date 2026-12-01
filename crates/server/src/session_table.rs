@@ -11,6 +11,8 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock as AsyncRwLock};
 
+const PENDING_FIRST_HANDSHAKE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Clone)]
 pub struct SessionTable {
     inner: Arc<Inner>,
@@ -176,7 +178,7 @@ impl SessionTable {
                     session_id,
                     Alias {
                         pending: true,
-                        expires_at: None,
+                        expires_at: now.checked_add(PENDING_FIRST_HANDSHAKE_TTL),
                     },
                 )]),
                 active: false,
@@ -240,6 +242,7 @@ impl SessionTable {
             return true;
         }
         alias.pending = false;
+        alias.expires_at = None;
         state.active = true;
 
         let shard = self.shard(proved);

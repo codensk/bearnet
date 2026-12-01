@@ -12,6 +12,7 @@ pub enum Error {
     InvalidCookie,
     CookieExpired,
     RateLimited,
+    RandomnessUnavailable,
 }
 
 impl fmt::Display for Error {
@@ -27,6 +28,7 @@ impl fmt::Display for Error {
             Self::InvalidCookie => "cookie authentication failed",
             Self::CookieExpired => "cookie has expired",
             Self::RateLimited => "handshake attempt rate limit exceeded",
+            Self::RandomnessUnavailable => "operating system randomness is unavailable",
         };
         formatter.write_str(message)
     }

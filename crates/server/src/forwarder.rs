@@ -143,9 +143,13 @@ impl Forwarder {
     ) -> Result<SessionId, SessionTableError> {
         let _control = self.control.lock().await;
         let profile_id = output.profile_id;
-        let profile = self
-            .public_config()
+        let public = self.public_config();
+        if public.generation != output.registry_generation {
+            return Err(SessionTableError::Revoked);
+        }
+        let profile = public
             .profile(profile_id)
+            .filter(|profile| profile.public_key == output.client_public_key)
             .cloned()
             .ok_or(SessionTableError::Revoked)?;
         self.table
@@ -153,9 +157,13 @@ impl Forwarder {
             .await
     }
 
-    pub async fn apply_public_config(&self, public: PublicConfig) -> Result<(), ConfigError> {
+    pub async fn apply_public_config(&self, mut public: PublicConfig) -> Result<(), ConfigError> {
         let _control = self.control.lock().await;
         let previous = self.public_config();
+        public.generation = previous
+            .generation
+            .checked_add(1)
+            .ok_or(ConfigError::RegistryGenerationExhausted)?;
         let changed = previous
             .profiles()
             .filter(|profile| public.profile(profile.id) != Some(profile))
@@ -255,7 +263,30 @@ impl Forwarder {
                     }
                 }
             }
-            SessionEvent::Rekey | SessionEvent::Closed => {}
+            SessionEvent::Ping(probe) => {
+                let frame = match state.session.seal_pong(probe, now) {
+                    Ok(frame) => frame,
+                    Err(_) => return,
+                };
+                let mut encoded = Vec::new();
+                if frame.encode(&mut encoded).is_err() {
+                    return;
+                }
+                let outbound = OutboundDatagram {
+                    peer: state.peer,
+                    bytes: encoded,
+                    not_before: None,
+                };
+                if self.udp_sink.try_send(outbound).is_err() {
+                    counters
+                        .queue_drops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            SessionEvent::PathSample(sample) => {
+                state.session.congestion_mut().on_ack_sample(sample);
+            }
+            SessionEvent::TelemetryIgnored | SessionEvent::Rekey | SessionEvent::Closed => {}
         }
     }
 
@@ -335,6 +366,22 @@ impl Forwarder {
             if state.revoked {
                 continue;
             }
+            let pending_expired = !state.active
+                && state
+                    .aliases
+                    .get(&state.session.session_id())
+                    .is_some_and(|alias| {
+                        alias.pending
+                            && alias.expires_at.is_some_and(|expires| {
+                                now.checked_duration_since(expires).is_some()
+                            })
+                    });
+            if pending_expired {
+                state.session.close();
+                drop(state);
+                self.table.remove_if_closed(&entry).await;
+                continue;
+            }
             self.table.expire_old_aliases(&entry, &mut state, now).await;
             let event = match state.session.next_keepalive(now) {
                 Ok(event) => event,
@@ -372,8 +419,34 @@ impl Forwarder {
                 Some(SessionEvent::Closed) => {
                     drop(state);
                     self.table.remove_if_closed(&entry).await;
+                    continue;
                 }
                 _ => {}
+            }
+            if state.session.expire_path_telemetry(now) > 0 {
+                state.session.congestion_mut().on_loss(now);
+            }
+            let frame = match state.session.next_path_ping(now) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => continue,
+                Err(_) => continue,
+            };
+            let mut encoded = Vec::new();
+            if frame.encode(&mut encoded).is_err() {
+                state.session.cancel_path_ping();
+                continue;
+            }
+            let counters = self.metrics.shard(self.table.shard_index(frame.session_id));
+            let outbound = OutboundDatagram {
+                peer: state.peer,
+                bytes: encoded,
+                not_before: None,
+            };
+            if self.udp_sink.try_send(outbound).is_err() {
+                state.session.cancel_path_ping();
+                counters
+                    .queue_drops
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -435,4 +508,148 @@ fn ipv6_packet_info(packet: &[u8]) -> Option<IpPacketInfo> {
         source: IpAddr::V6(Ipv6Addr::from(source)),
         destination: IpAddr::V6(Ipv6Addr::from(destination)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ServerConfig, StaticProfile};
+    use bearnet_protocol::{HandshakeActivation, PublicKey, Session};
+    use uuid::Uuid;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initial_pending_handshake_expires_independently_of_idle_timeout() {
+        let profile_id = ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff));
+        let client_public_key = PublicKey::from_bytes([0x44; 32]);
+        let profile = StaticProfile {
+            id: profile_id,
+            public_key: client_public_key,
+            tunnel_ips: vec!["10.0.0.2".parse().unwrap()],
+        };
+        let config = ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "bearnet-test0",
+            IdentityKeyPair::generate().unwrap(),
+            vec![profile],
+        )
+        .unwrap();
+        let (forwarder, _tun_rx, _udp_rx) = Forwarder::new(config).unwrap();
+        let output = |session_id| HandshakeOutput {
+            session_id,
+            send_key: [0x11; 32],
+            receive_key: [0x22; 32],
+            profile_id,
+            client_public_key,
+            registry_generation: 1,
+            activation: HandshakeActivation::ServerPendingTransportProof,
+        };
+        let now = Instant::now();
+        let peer = "127.0.0.1:10000".parse().unwrap();
+        forwarder
+            .accept_handshake(output(SessionId(1)), peer, now)
+            .await
+            .unwrap();
+        let shard = forwarder.table().shard_index(SessionId(1));
+
+        forwarder
+            .maintenance_shard(shard, now + std::time::Duration::from_secs(14))
+            .await;
+        assert_eq!(forwarder.table().pending_count().await, 1);
+        forwarder
+            .maintenance_shard(shard, now + std::time::Duration::from_secs(15))
+            .await;
+        assert_eq!(forwarder.table().pending_count().await, 0);
+        assert_eq!(forwarder.table().active_count().await, 0);
+
+        forwarder
+            .accept_handshake(
+                output(SessionId(2)),
+                peer,
+                now + std::time::Duration::from_secs(15),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forwarder.table().pending_count().await, 1);
+        forwarder.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn server_worker_uses_authenticated_pong_samples_for_pacing() {
+        let profile_id = ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff));
+        let client_public_key = PublicKey::from_bytes([0x44; 32]);
+        let profile = StaticProfile {
+            id: profile_id,
+            public_key: client_public_key,
+            tunnel_ips: vec!["10.0.0.2".parse().unwrap()],
+        };
+        let mut config = ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "bearnet-test0",
+            IdentityKeyPair::generate().unwrap(),
+            vec![profile],
+        )
+        .unwrap();
+        config.session_limits.congestion = bearnet_protocol::CongestionConfig {
+            initial_rate_bytes_per_second: 6_400,
+            minimum_rate_bytes_per_second: 100,
+            maximum_rate_bytes_per_second: 100_000,
+            burst_bytes: 65_536,
+        };
+        let (forwarder, mut tun_rx, mut udp_rx) = Forwarder::new(config).unwrap();
+        let now = Instant::now();
+        let peer = "127.0.0.1:10000".parse().unwrap();
+        let mut client = Session::new(
+            HandshakeOutput {
+                session_id: SessionId(77),
+                send_key: [0x22; 32],
+                receive_key: [0x11; 32],
+                profile_id,
+                client_public_key,
+                registry_generation: 1,
+                activation: HandshakeActivation::ClientReady,
+            },
+            now,
+        );
+        let server = HandshakeOutput {
+            session_id: SessionId(77),
+            send_key: [0x11; 32],
+            receive_key: [0x22; 32],
+            profile_id,
+            client_public_key,
+            registry_generation: 1,
+            activation: HandshakeActivation::ServerPendingTransportProof,
+        };
+        forwarder.accept_handshake(server, peer, now).await.unwrap();
+        let mut packet = vec![0_u8; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20_u16.to_be_bytes());
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 254]);
+        let proof = client.seal_ip(&packet, now).unwrap();
+        forwarder.handle_frame(peer, &proof, now).await;
+        assert!(tun_rx.try_recv().is_ok());
+        let entry = forwarder.table().lookup(SessionId(77)).await.unwrap();
+
+        for offset in [1, 2] {
+            let sent = now + std::time::Duration::from_secs(offset);
+            forwarder
+                .maintenance_shard(forwarder.table().shard_index(SessionId(77)), sent)
+                .await;
+            let outbound = udp_rx.try_recv().unwrap();
+            let frame = DataFrame::decode(&outbound.bytes).unwrap();
+            let probe = match client.open_data(&frame, sent).unwrap() {
+                SessionEvent::Ping(probe) => probe,
+                event => panic!("expected server ping, got {event:?}"),
+            };
+            let pong = client.seal_pong(probe, sent).unwrap();
+            forwarder
+                .handle_frame(peer, &pong, sent + std::time::Duration::from_millis(10))
+                .await;
+        }
+
+        let state = entry.state.lock().await;
+        assert!(state.session.congestion().rate_bytes_per_second() > 6_400);
+        drop(state);
+        forwarder.close().await;
+    }
 }

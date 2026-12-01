@@ -32,6 +32,7 @@ pub struct PublicConfig {
     profiles: HashMap<ProfileId, StaticProfile>,
     profile_ids: HashMap<PublicKey, ProfileId>,
     routes: HashMap<IpAddr, ProfileId>,
+    pub(crate) generation: u64,
 }
 
 impl PublicConfig {
@@ -56,6 +57,7 @@ impl PublicConfig {
             profiles: by_id,
             profile_ids,
             routes,
+            generation: 1,
         })
     }
 
@@ -225,6 +227,10 @@ impl ProfileRegistry for RegistryView<'_> {
     fn profile_by_public_key(&self, public_key: &PublicKey) -> Option<ProfileId> {
         self.public.profile_id(public_key)
     }
+
+    fn registry_generation(&self) -> u64 {
+        self.public.generation
+    }
 }
 
 #[derive(Debug)]
@@ -239,6 +245,7 @@ pub enum ConfigError {
     DuplicateProfileId,
     DuplicateProfileKey,
     DuplicateTunnelAddress,
+    RegistryGenerationExhausted,
 }
 
 impl fmt::Display for ConfigError {
@@ -271,6 +278,9 @@ impl fmt::Display for ConfigError {
             Self::DuplicateProfileId => formatter.write_str("duplicate profile identifier"),
             Self::DuplicateProfileKey => formatter.write_str("duplicate profile public key"),
             Self::DuplicateTunnelAddress => formatter.write_str("duplicate tunnel IP address"),
+            Self::RegistryGenerationExhausted => {
+                formatter.write_str("registry generation is exhausted")
+            }
         }
     }
 }

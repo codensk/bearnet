@@ -2,7 +2,7 @@ use bearnet_client_core::{ClientConfig, ClientError, ClientProfile, TransportMod
 use bearnet_protocol::{
     ClientHello, CongestionConfig, CookieIssuer, CookiePolicy, DataFrame, HandshakeOutput,
     HandshakeStep, IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey, ServerHandshake,
-    ServerHello, Session, SessionEvent, SessionLimits,
+    ServerHello, Session, SessionError, SessionEvent, SessionLimits,
 };
 use std::{
     net::SocketAddr,
@@ -30,6 +30,10 @@ impl ProfileRegistry for Registry {
 
     fn profile_by_public_key(&self, public_key: &PublicKey) -> Option<ProfileId> {
         (public_key == &self.client_public).then_some(self.profile_id)
+    }
+
+    fn registry_generation(&self) -> u64 {
+        1
     }
 }
 
@@ -102,18 +106,22 @@ async fn send_frame(socket: &UdpSocket, frame: &DataFrame, target: SocketAddr) {
     socket.send_to(&encoded, target).await.unwrap();
 }
 
+async fn recv_hello(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut buffer = vec![0; MAX_DATAGRAM_LEN];
+    loop {
+        let (len, source) = socket.recv_from(&mut buffer).await.unwrap();
+        if ClientHello::decode(&buffer[..len]).is_ok() {
+            return (buffer[..len].to_vec(), source);
+        }
+    }
+}
+
 async fn accept_request(
     socket: &UdpSocket,
     handshake: &mut ServerHandshake,
     registry: &Registry,
 ) -> (Vec<u8>, HandshakeOutput, SocketAddr) {
-    let mut buffer = vec![0; MAX_DATAGRAM_LEN];
-    let (request, source) = loop {
-        let (len, source) = socket.recv_from(&mut buffer).await.unwrap();
-        if ClientHello::decode(&buffer[..len]).is_ok() {
-            break (buffer[..len].to_vec(), source);
-        }
-    };
+    let (request, source) = recv_hello(socket).await;
     let step = handshake
         .accept_from(source, &request, registry, None)
         .unwrap();
@@ -150,9 +158,25 @@ async fn activate_and_reply(
     expected: &[u8],
     reply: &[u8],
 ) {
-    let (frame, received_from) = recv_frame(socket).await;
-    assert_eq!(received_from, source);
-    open_ip(session, &frame, expected);
+    loop {
+        let (frame, received_from) = recv_frame(socket).await;
+        assert_eq!(received_from, source);
+        match session.open_data(&frame, now()) {
+            Ok(SessionEvent::IpPacket(packet)) => {
+                assert_eq!(packet, expected);
+                break;
+            }
+            Ok(SessionEvent::Ping(probe)) => {
+                if session.is_active() {
+                    let pong = session.seal_pong(probe, now()).unwrap();
+                    send_frame(socket, &pong, source).await;
+                }
+            }
+            Ok(_) => {}
+            Err(SessionError::WrongSessionId) => continue,
+            Err(error) => panic!("cannot activate transport proof: {error}"),
+        }
+    }
     assert!(session.is_active());
     let response = session.seal_ip(reply, now()).unwrap();
     send_frame(socket, &response, source).await;
@@ -275,12 +299,24 @@ async fn idle_keepalive_uses_paused_time_and_is_not_application_ip() {
         let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
         let (mut session, source) = accept_client(&socket, &mut handshake, &registry, limits).await;
         activate_and_reply(&socket, &mut session, source, b"proof", b"ready").await;
-        let (frame, received_from) = recv_frame(&socket).await;
-        assert_eq!(received_from, source);
-        match session.open_data(&frame, now()).unwrap() {
-            SessionEvent::Keepalive(received) => assert_eq!(received, frame),
-            event => panic!("expected keepalive, got {event:?}"),
+        let mut received_keepalive = false;
+        for _ in 0..32 {
+            let (frame, received_from) = recv_frame(&socket).await;
+            assert_eq!(received_from, source);
+            match session.open_data(&frame, now()).unwrap() {
+                SessionEvent::Keepalive(received) => {
+                    assert_eq!(received, frame);
+                    received_keepalive = true;
+                    break;
+                }
+                SessionEvent::Ping(probe) => {
+                    let pong = session.seal_pong(probe, now()).unwrap();
+                    send_frame(&socket, &pong, source).await;
+                }
+                _ => {}
+            }
         }
+        assert!(received_keepalive, "keepalive was not received");
         let response = match session.next_keepalive(now()).unwrap() {
             Some(SessionEvent::Keepalive(frame)) => frame,
             event => panic!("server did not produce keepalive: {event:?}"),
@@ -551,6 +587,121 @@ async fn old_session_ip_is_delivered_while_rekey_handshake_is_pending() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn lost_rekey_responses_retry_without_killing_the_old_session() {
+    let limits = SessionLimits {
+        rekey_bytes: 6,
+        ..SessionLimits::default()
+    };
+    let (socket, _alternate) = bind_server().await;
+    let (config, registry) = config(socket.local_addr().unwrap(), limits);
+    let (lost_tx, lost_rx) = tokio::sync::oneshot::channel();
+    let (first_retry_tx, first_retry_rx) = tokio::sync::oneshot::channel();
+    let (second_retry_tx, second_retry_rx) = tokio::sync::oneshot::channel();
+    let (third_retry_tx, third_retry_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let (mut first, source) = accept_client(&socket, &mut handshake, &registry, limits).await;
+        activate_and_reply(&socket, &mut first, source, b"proof", b"ready").await;
+        let (trigger, _) = recv_frame(&socket).await;
+        open_ip(&mut first, &trigger, b"trigger");
+        let (first_rekey_request, rekey_source) = recv_hello(&socket).await;
+        assert_eq!(rekey_source, source);
+        let first_rekey_nonce = ClientHello::decode(&first_rekey_request)
+            .unwrap()
+            .client_nonce;
+        let (_, output) = match handshake
+            .accept_from(source, &first_rekey_request, &registry, None)
+            .unwrap()
+        {
+            HandshakeStep::Complete { response, output } => (response, output),
+            _ => panic!("rekey did not complete"),
+        };
+        let first_rekey_id = output.session_id;
+        lost_tx.send(()).unwrap();
+        let old = first.seal_ip(b"old after lost response", now()).unwrap();
+        send_frame(&socket, &old, source).await;
+
+        let (request, retry_source) = recv_hello(&socket).await;
+        assert_eq!(retry_source, source);
+        let retry_hello = ClientHello::decode(&request).unwrap();
+        assert_eq!(retry_hello.session_id, first_rekey_id);
+        assert_eq!(retry_hello.client_nonce, first_rekey_nonce);
+        first_retry_tx.send(()).unwrap();
+        let old = first.seal_ip(b"old during retry backoff", now()).unwrap();
+        send_frame(&socket, &old, source).await;
+
+        let (request, retry_source) = recv_hello(&socket).await;
+        assert_eq!(retry_source, source);
+        let retry_hello = ClientHello::decode(&request).unwrap();
+        assert_eq!(retry_hello.session_id, first_rekey_id);
+        assert_eq!(retry_hello.client_nonce, first_rekey_nonce);
+        second_retry_tx.send(()).unwrap();
+
+        let (request, retry_source) = recv_hello(&socket).await;
+        assert_eq!(retry_source, source);
+        let fresh_hello = ClientHello::decode(&request).unwrap();
+        assert_ne!(fresh_hello.session_id, first_rekey_id);
+        assert_ne!(fresh_hello.client_nonce, first_rekey_nonce);
+        let (response, output) = match handshake
+            .accept_from(source, &request, &registry, None)
+            .unwrap()
+        {
+            HandshakeStep::Complete { response, output } => (response, output),
+            _ => panic!("fresh retry did not complete"),
+        };
+        let mut second = Session::with_limits(output, limits, now()).unwrap();
+        third_retry_tx.send(()).unwrap();
+        socket.send_to(&response, source).await.unwrap();
+        activate_and_reply(
+            &socket,
+            &mut second,
+            source,
+            b"new after retry",
+            b"rekey recovered",
+        )
+        .await;
+    });
+
+    let mut client = connect(config).await;
+    client.send_ip(b"proof").await.unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"ready");
+    client.send_ip(b"trigger").await.unwrap();
+    timeout(TEST_TIMEOUT, lost_rx).await.unwrap().unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"old after lost response");
+    let previous_handshake = client.metrics().handshake_rtt;
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(5_250)).await;
+    tokio::time::resume();
+    timeout(TEST_TIMEOUT, first_retry_rx)
+        .await
+        .expect("first lost response was not retried")
+        .unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"old during retry backoff");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(5_500)).await;
+    tokio::time::resume();
+    timeout(TEST_TIMEOUT, second_retry_rx)
+        .await
+        .expect("second lost response was not retried")
+        .unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(5_500)).await;
+    tokio::time::resume();
+    timeout(TEST_TIMEOUT, third_retry_rx)
+        .await
+        .expect("expired response cache did not trigger a fresh handshake")
+        .unwrap();
+    wait_for_handshake_completion(&client, previous_handshake).await;
+    client.send_ip(b"new after retry").await.unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"rekey recovered");
+    client.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn one_send_produces_at_most_one_heuristic_rtt_sample() {
     let (socket, _alternate) = bind_server().await;
     let (config, registry) = config(socket.local_addr().unwrap(), SessionLimits::default());
@@ -584,6 +735,71 @@ async fn one_send_produces_at_most_one_heuristic_rtt_sample() {
     assert_eq!(client.metrics().rtt, first_rtt);
     client.close().await;
     server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn authenticated_ping_pong_drives_production_delay_adaptation() {
+    let limits = SessionLimits {
+        congestion: CongestionConfig {
+            initial_rate_bytes_per_second: 6_400,
+            minimum_rate_bytes_per_second: 100,
+            maximum_rate_bytes_per_second: 100_000,
+            burst_bytes: 65_536,
+        },
+        ..SessionLimits::default()
+    };
+    let (socket, _alternate) = bind_server().await;
+    let (config, registry) = config(socket.local_addr().unwrap(), limits);
+    let server = tokio::spawn(async move {
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let (mut session, source) = accept_client(&socket, &mut handshake, &registry, limits).await;
+        activate_and_reply(&socket, &mut session, source, b"proof", b"ready").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ping = session.next_path_ping(now()).unwrap().unwrap();
+        send_frame(&socket, &ping, source).await;
+        let mut server_sample = false;
+        for _ in 0..4 {
+            let (frame, _) = recv_frame(&socket).await;
+            match session.open_data(&frame, now()).unwrap() {
+                SessionEvent::PathSample(_) => {
+                    server_sample = true;
+                    break;
+                }
+                SessionEvent::Ping(probe) => {
+                    let pong = session.seal_pong(probe, now()).unwrap();
+                    send_frame(&socket, &pong, source).await;
+                }
+                event => panic!("expected server telemetry, got {event:?}"),
+            }
+        }
+        assert!(server_sample, "client did not answer the server ping");
+        for _ in 0..3 {
+            let (ping, _) = recv_frame(&socket).await;
+            let probe = match session.open_data(&ping, now()).unwrap() {
+                SessionEvent::Ping(probe) => probe,
+                event => panic!("expected client ping, got {event:?}"),
+            };
+            let pong = session.seal_pong(probe, now()).unwrap();
+            send_frame(&socket, &pong, source).await;
+        }
+    });
+
+    let mut client = connect(config).await;
+    client.send_ip(b"proof").await.unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"ready");
+    timeout(Duration::from_secs(6), server)
+        .await
+        .expect("client did not exchange authenticated telemetry")
+        .unwrap();
+    timeout(TEST_TIMEOUT, async {
+        while client.metrics().pacing_rate_bytes_per_second == 6_400 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("authenticated path samples did not adapt pacing");
+    assert_ne!(client.metrics().pacing_rate_bytes_per_second, 6_400);
+    client.close().await;
 }
 
 #[tokio::test(flavor = "current_thread")]

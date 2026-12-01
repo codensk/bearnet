@@ -82,6 +82,56 @@ def artifact_paths(raw, prefix, suffix, expected_profiles, kind):
     return [found[index] for index in sorted(found)]
 
 
+def loaded_ping_samples(path, duration):
+    text = path.read_text()
+    transmitted = re.search(r"(\d+) packets transmitted", text)
+    if not transmitted or int(transmitted.group(1)) != duration:
+        raise ValueError(f"loaded connectivity has the wrong duration: {path.name}")
+    replies = {}
+    for match in re.finditer(r"icmp_seq=(\d+)[^\n]*time=([0-9.]+) ms", text):
+        sequence = int(match.group(1))
+        if sequence in replies:
+            raise ValueError(f"duplicate loaded connectivity interval: {path.name}")
+        replies[sequence] = round(float(match.group(2)) * 1000)
+    if any(sequence < 1 or sequence > duration for sequence in replies):
+        raise ValueError(f"missing or stale loaded connectivity interval: {path.name}")
+    return {sequence - 1: value for sequence, value in replies.items()}
+
+
+def validate_bounded_activity(receiver_progress, loaded_samples, duration, profile_index):
+    required = (duration * 9 + 9) // 10
+    receiver_active = 0
+    loaded_active = 0
+    receiver_gap = 0
+    loaded_gap = 0
+    for interval_index in range(duration):
+        received = receiver_progress[interval_index]["receiver_bytes"]
+        if received is None:
+            raise ValueError(
+                f"missing receiver progress for profile {profile_index} in interval {interval_index + 1}"
+            )
+        if received > 0:
+            receiver_active += 1
+            receiver_gap = 0
+        else:
+            receiver_gap += 1
+        loaded = loaded_samples.get(interval_index)
+        if loaded is not None:
+            loaded_active += 1
+            loaded_gap = 0
+        else:
+            loaded_gap += 1
+        gap = max(receiver_gap, loaded_gap)
+        if gap > 3:
+            raise ValueError(f"inactivity gap of {gap} seconds for profile {profile_index}")
+    if receiver_active == 0:
+        raise ValueError(f"zero progress for profile {profile_index}")
+    if receiver_active < required:
+        raise ValueError(f"receiver progress below 90% for profile {profile_index}")
+    if loaded_active < required:
+        raise ValueError(f"loaded connectivity below 90% for profile {profile_index}")
+
+
 def main(raw_directory, duration, expected_profiles):
     raw = pathlib.Path(raw_directory)
     client_paths = artifact_paths(raw, "iperf-", ".json", expected_profiles, "client")
@@ -100,6 +150,7 @@ def main(raw_directory, duration, expected_profiles):
     observed_packets = 0
     forward_valid = profile_count > 0
     loss_valid = forward_valid
+    receiver_progress = {}
 
     for client_path in client_paths:
         index = client_path.stem.rsplit("-", 1)[-1]
@@ -133,6 +184,10 @@ def main(raw_directory, duration, expected_profiles):
         if not isinstance(server_intervals, list):
             forward_valid = False
             continue
+        profile_index = int(index)
+        progress = []
+        cumulative_bytes = 0
+        receiver_progress[profile_index] = progress
         for interval_index, interval in enumerate(server_intervals):
             total = interval.get("sum", {})
             seconds = total.get("seconds")
@@ -143,6 +198,12 @@ def main(raw_directory, duration, expected_profiles):
                 and isinstance(total.get("bytes"), int)
                 and isinstance(total.get("bits_per_second"), (int, float))
             )
+            if valid:
+                cumulative_bytes += total["bytes"]
+            progress.append({
+                "receiver_bytes": total["bytes"] if valid else None,
+                "receiver_total_bytes": cumulative_bytes if valid else None,
+            })
             while len(intervals) <= interval_index:
                 intervals.append({"profiles": 0, "bits_per_second": 0, "bytes": 0, "durations": [], "valid": True})
             aggregate = intervals[interval_index]
@@ -153,6 +214,11 @@ def main(raw_directory, duration, expected_profiles):
                 aggregate["durations"].append(round(seconds * 1_000_000))
             else:
                 aggregate["valid"] = False
+
+    for profile_index in range(profile_count):
+        progress = receiver_progress.get(profile_index, [])
+        if len(progress) < duration:
+            raise ValueError(f"missing receiver progress for profile {profile_index}")
 
     memory = {}
     memory_complete = True
@@ -167,22 +233,24 @@ def main(raw_directory, duration, expected_profiles):
         memory_complete = memory_complete and complete and len(samples) >= duration
 
     rtt_values = []
-    rtt_valid = True
-    if len(loaded_paths) != profile_count or profile_count == 0:
-        rtt_valid = False
+    loaded_samples = {}
     for path in loaded_paths:
-        text = path.read_text()
-        transmitted = re.search(r"(\d+) packets transmitted", text)
-        replies = [float(value) for value in re.findall(r"time=([0-9.]+) ms", text)]
-        if not transmitted or int(transmitted.group(1)) != duration or not replies:
-            rtt_valid = False
-        rtt_values.extend(replies)
-    if not rtt_values:
-        rtt_valid = False
+        profile_index = int(path.stem.rsplit("-", 1)[-1])
+        replies = loaded_ping_samples(path, duration)
+        loaded_samples[profile_index] = replies
+        rtt_values.extend(replies.values())
+    rtt_valid = len(loaded_samples) == profile_count and bool(rtt_values)
+    for profile_index in range(profile_count):
+        validate_bounded_activity(
+            receiver_progress[profile_index],
+            loaded_samples.get(profile_index, {}),
+            duration,
+            profile_index,
+        )
 
     samples = []
     combined_memory_peak = None
-    for index in range(max(len(intervals), duration)):
+    for index in range(duration):
         elapsed = index + 1
         interval = intervals[index] if index < len(intervals) else None
         interval_complete = (
@@ -215,6 +283,16 @@ def main(raw_directory, duration, expected_profiles):
             combined_memory_peak = max(combined_memory_peak or 0, combined_memory)
         if not sample_memory_complete:
             combined_memory = None
+        profile_progress = []
+        for profile_index in range(profile_count):
+            progress = receiver_progress.get(profile_index, [])
+            receiver = progress[index] if index < len(progress) else {}
+            profile_progress.append({
+                "profile_id": profile_index,
+                "receiver_bytes": receiver.get("receiver_bytes"),
+                "receiver_total_bytes": receiver.get("receiver_total_bytes"),
+                "loaded_rtt_microseconds": loaded_samples.get(profile_index, {}).get(index),
+            })
         samples.append({
             "elapsed_seconds": elapsed,
             "duration_microseconds": round(sum(interval["durations"]) / len(interval["durations"])) if interval_complete else None,
@@ -224,6 +302,7 @@ def main(raw_directory, duration, expected_profiles):
             "reverse_bytes": None,
             "memory_bytes": combined_memory,
             "memory_by_host": hosts,
+            "profile_progress": profile_progress,
         })
 
     if not forward_valid or len(intervals) < duration:
@@ -264,7 +343,7 @@ def main(raw_directory, duration, expected_profiles):
             "basis_points": round(lost_packets * 10_000 / observed_packets) if loss_valid and observed_packets > 0 else None,
             "status": MEASURED if loss_valid and observed_packets > 0 else UNVERIFIED,
         },
-        "rtt_microseconds": round(sum(rtt_values) * 1000 / len(rtt_values)) if rtt_valid else None,
+        "rtt_microseconds": round(sum(rtt_values) / len(rtt_values)) if rtt_valid else None,
         "rtt_status": MEASURED if rtt_valid else UNVERIFIED,
         "rtt_scope": "under-load" if rtt_valid else None,
         "memory_bytes": combined_memory_peak,

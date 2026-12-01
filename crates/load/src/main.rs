@@ -12,7 +12,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const REPORT_VERSION: u32 = 2;
+const REPORT_VERSION: u32 = 3;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MIN_FORMAL_LINK_BITS_PER_SECOND: u64 = 2_500_000_000;
 const MIN_FORMAL_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -130,6 +130,15 @@ struct HostMemorySample {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct ProfileProgress {
+    profile_id: u64,
+    receiver_bytes: u64,
+    receiver_total_bytes: u64,
+    loaded_rtt_microseconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct MetricSample {
     elapsed_seconds: u64,
     duration_microseconds: Option<u64>,
@@ -139,6 +148,7 @@ struct MetricSample {
     reverse_bytes: Option<u64>,
     memory_bytes: Option<u64>,
     memory_by_host: Vec<HostMemorySample>,
+    profile_progress: Vec<ProfileProgress>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -498,6 +508,11 @@ fn validate_formal_results(config: &LoadConfig, raw: &RawResults) -> Result<(), 
             ));
         }
     }
+    let mut previous_totals = vec![0_u64; config.profiles];
+    let mut receiver_active = vec![0_usize; config.profiles];
+    let mut loaded_active = vec![0_usize; config.profiles];
+    let mut receiver_gaps = vec![0_usize; config.profiles];
+    let mut loaded_gaps = vec![0_usize; config.profiles];
     for (index, sample) in raw.samples.iter().enumerate() {
         if sample.elapsed_seconds != index as u64 + 1
             || sample
@@ -514,12 +529,76 @@ fn validate_formal_results(config: &LoadConfig, raw: &RawResults) -> Result<(), 
         {
             return Err("formal samples contain missing receiver or memory data".to_owned());
         }
+        if sample.profile_progress.len() != config.profiles {
+            return Err(format!(
+                "formal sample {} does not contain every profile",
+                index + 1
+            ));
+        }
+        let mut seen = vec![false; config.profiles];
+        for progress in &sample.profile_progress {
+            let profile_id = progress.profile_id as usize;
+            if profile_id >= config.profiles || seen[profile_id] {
+                return Err(format!(
+                    "formal sample {} has an invalid profile identifier",
+                    index + 1
+                ));
+            }
+            let expected = previous_totals[profile_id]
+                .checked_add(progress.receiver_bytes)
+                .ok_or_else(|| "formal profile receiver total overflowed".to_owned())?;
+            if progress.receiver_total_bytes != expected {
+                return Err(format!(
+                    "formal sample {} has inconsistent cumulative receiver progress for profile {profile_id}",
+                    index + 1
+                ));
+            }
+            if progress.receiver_bytes > 0 {
+                receiver_active[profile_id] += 1;
+                receiver_gaps[profile_id] = 0;
+            } else {
+                receiver_gaps[profile_id] += 1;
+            }
+            if progress.loaded_rtt_microseconds.is_some() {
+                loaded_active[profile_id] += 1;
+                loaded_gaps[profile_id] = 0;
+            } else {
+                loaded_gaps[profile_id] += 1;
+            }
+            let gap = receiver_gaps[profile_id].max(loaded_gaps[profile_id]);
+            if gap > 3 {
+                return Err(format!(
+                    "formal sample {} has an inactivity gap of {gap} seconds for profile {profile_id}",
+                    index + 1
+                ));
+            }
+            seen[profile_id] = true;
+            previous_totals[profile_id] = expected;
+        }
         for role in ["client", "server"] {
             if !sample.memory_by_host.iter().any(|memory| {
                 memory.role == role && memory.memory_bytes.is_some() && !memory.host.is_empty()
             }) {
                 return Err(format!("formal sample {} lacks {role} memory", index + 1));
             }
+        }
+    }
+    let required = (raw.samples.len() * 9).div_ceil(10);
+    for profile_id in 0..config.profiles {
+        if receiver_active[profile_id] == 0 {
+            return Err(format!(
+                "formal acceptance has zero progress for profile {profile_id}"
+            ));
+        }
+        if receiver_active[profile_id] < required {
+            return Err(format!(
+                "formal acceptance requires receiver progress in at least 90% of intervals for profile {profile_id}"
+            ));
+        }
+        if loaded_active[profile_id] < required {
+            return Err(format!(
+                "formal acceptance requires loaded connectivity in at least 90% of intervals for profile {profile_id}"
+            ));
         }
     }
     Ok(())
@@ -833,6 +912,10 @@ target_bits_per_second = 1000000000
                 "memory_by_host": [
                     {"host": "client-host", "role": "client", "memory_bytes": 1048576},
                     {"host": "server-host", "role": "server", "memory_bytes": 1048576}
+                ],
+                "profile_progress": [
+                    {"profile_id": 0, "receiver_bytes": 50, "receiver_total_bytes": 50, "loaded_rtt_microseconds": 2500},
+                    {"profile_id": 1, "receiver_bytes": 50, "receiver_total_bytes": 50, "loaded_rtt_microseconds": 2500}
                 ]
             }]
         }))
@@ -853,7 +936,13 @@ target_bits_per_second = 1000000000
                     "memory_by_host": [
                         {"host": "client-host", "role": "client", "memory_bytes": 100000},
                         {"host": "server-host", "role": "server", "memory_bytes": 200000}
-                    ]
+                    ],
+                    "profile_progress": (0..100).map(|profile_id| json!({
+                        "profile_id": profile_id,
+                        "receiver_bytes": bits_per_second / 800,
+                        "receiver_total_bytes": elapsed_seconds * bits_per_second / 800,
+                        "loaded_rtt_microseconds": 2500
+                    })).collect::<Vec<_>>()
                 })
             })
             .collect::<Vec<_>>();
@@ -909,6 +998,37 @@ target_bits_per_second = 1000000000
     }
 
     #[test]
+    fn formal_acceptance_allows_isolated_loss_with_bounded_activity() {
+        let directory = TestDir::new();
+        let config = load_config(&formal_config_path(&directory)).unwrap();
+        let mut isolated = formal_results(900, 100, 1_100_000_000);
+        isolated.samples[10].profile_progress[99].receiver_bytes = 0;
+        isolated.samples[10].profile_progress[99].receiver_total_bytes =
+            isolated.samples[9].profile_progress[99].receiver_total_bytes;
+        for index in 11..isolated.samples.len() {
+            isolated.samples[index].profile_progress[99].receiver_total_bytes -=
+                isolated.samples[index].profile_progress[99].receiver_bytes;
+        }
+        isolated.samples[10].profile_progress[99].loaded_rtt_microseconds = None;
+
+        validate_formal_results(&config, &isolated).unwrap();
+    }
+
+    #[test]
+    fn formal_acceptance_rejects_inactive_profile_despite_aggregate_totals() {
+        let directory = TestDir::new();
+        let config = load_config(&formal_config_path(&directory)).unwrap();
+        let mut zero_progress = formal_results(900, 100, 1_100_000_000);
+        for index in 10..14 {
+            zero_progress.samples[index].profile_progress[99].receiver_bytes = 0;
+            zero_progress.samples[index].profile_progress[99].receiver_total_bytes =
+                zero_progress.samples[index - 1].profile_progress[99].receiver_total_bytes;
+            zero_progress.samples[index].profile_progress[99].loaded_rtt_microseconds = None;
+        }
+        assert!(validate_formal_results(&config, &zero_progress).is_err());
+    }
+
+    #[test]
     fn unmeasured_values_are_null_with_explicit_status() {
         let directory = TestDir::new();
         let mut raw = formal_results(1, 2, 400);
@@ -953,7 +1073,7 @@ target_bits_per_second = 1000000000
         .unwrap();
         let value: Value = serde_json::from_str(&report).unwrap();
 
-        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["schema_version"], 3);
         for pointer in [
             "/host/name",
             "/host/kernel",
@@ -1140,6 +1260,104 @@ for path in glob.glob(source.split(":", 1)[1]):
     }
 
     #[test]
+    fn server_memory_scp_is_strict_and_crosses_filesystems() {
+        if !Path::new("/dev/shm").is_dir() {
+            return;
+        }
+        let directory = TestDir::new();
+        let remote_root = Path::new("/dev/shm").join(format!(
+            "bearnet-server-memory-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let remote = remote_root.join("tests/load/.runtime/server-memory.jsonl");
+        fs::create_dir_all(remote.parent().unwrap()).unwrap();
+        fs::write(&remote, "{\"memory\":123}\n").unwrap();
+        let raw = directory.path().join("client/raw");
+        fs::create_dir_all(&raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                fs::metadata(&remote).unwrap().dev(),
+                fs::metadata(&raw).unwrap().dev()
+            );
+        }
+        let fake_bin = directory.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let scp_log = directory.path().join("scp.log");
+        let scp = fake_bin.join("scp");
+        fs::write(
+            &scp,
+            r#"#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import shutil
+import sys
+pathlib.Path(os.environ["SCP_LOG"]).write_text(json.dumps(sys.argv[1:]))
+source, destination = sys.argv[-2:]
+shutil.copyfile(source.split(":", 1)[1], destination)
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&scp).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&scp, permissions).unwrap();
+        }
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg("source \"$LOAD_HARNESS\"; MODE=distributed; RAW_DIR=$CLIENT_RAW; collect_server_memory")
+            .env("LOAD_HARNESS", harness())
+            .env("CLIENT_RAW", &raw)
+            .env("SCP_LOG", &scp_log)
+            .env("BEARNET_LOAD_SERVER_SSH", "root@server")
+            .env("BEARNET_LOAD_SERVER_ROOT", &remote_root)
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(raw.join("memory-server.jsonl")).unwrap(),
+            "{\"memory\":123}\n"
+        );
+        let invocation = fs::read_to_string(scp_log).unwrap();
+        assert!(invocation.contains("BatchMode=yes"), "{invocation}");
+        assert!(
+            invocation.contains("StrictHostKeyChecking=yes"),
+            "{invocation}"
+        );
+
+        #[cfg(unix)]
+        {
+            let unsafe_copy = directory.path().join("unsafe-memory.jsonl");
+            std::os::unix::fs::symlink(&remote, &unsafe_copy).unwrap();
+            let rejected = Command::new("bash")
+                .arg("-c")
+                .arg("source \"$LOAD_HARNESS\"; MODE=distributed; RAW_DIR=$CLIENT_RAW; collect_server_memory")
+                .env("LOAD_HARNESS", harness())
+                .env("CLIENT_RAW", &raw)
+                .env("BEARNET_LOAD_SERVER_MEMORY_FILE", unsafe_copy)
+                .output()
+                .unwrap();
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("unsafe"));
+        }
+        fs::remove_dir_all(remote_root).unwrap();
+    }
+
+    #[test]
     fn aggregate_uses_receiver_data_and_loaded_scoped_measurements() {
         let directory = TestDir::new();
         let raw = directory.path().join("raw");
@@ -1200,7 +1418,7 @@ for path in glob.glob(source.split(":", 1)[1]):
         .unwrap();
         fs::write(
             raw.join("loaded-ping-0.log"),
-            "64 bytes: time=2.5 ms\n1 packets transmitted, 1 received, 0% packet loss\n",
+            "64 bytes from 10.200.0.2: icmp_seq=1 ttl=64 time=2.5 ms\n1 packets transmitted, 1 received, 0% packet loss\n",
         )
         .unwrap();
         let aggregate_script =
@@ -1275,7 +1493,7 @@ for path in glob.glob(source.split(":", 1)[1]):
         .unwrap();
         fs::write(
             raw.join(format!("loaded-ping-{index}.log")),
-            "64 bytes: time=2.5 ms\n1 packets transmitted, 1 received, 0% packet loss\n",
+            "64 bytes from 10.200.0.2: icmp_seq=1 ttl=64 time=2.5 ms\n1 packets transmitted, 1 received, 0% packet loss\n",
         )
         .unwrap();
     }
@@ -1288,6 +1506,148 @@ for path in glob.glob(source.split(":", 1)[1]):
             )
             .unwrap();
         }
+    }
+
+    fn write_profile_activity(
+        raw: &Path,
+        index: usize,
+        duration: usize,
+        zero_intervals: &[usize],
+        missing_loaded: &[usize],
+    ) {
+        let intervals = (1..=duration)
+            .map(|second| {
+                let inactive = zero_intervals.contains(&second);
+                json!({"sum": {
+                    "start": second - 1, "end": second, "seconds": 1,
+                    "bytes": if inactive { 0 } else { 50 },
+                    "bits_per_second": if inactive { 0.0 } else { 400.0 },
+                    "packets": 2, "omitted": false, "sender": false
+                }})
+            })
+            .collect::<Vec<_>>();
+        let total_bytes = 50 * (duration - zero_intervals.len());
+        let total = json!({
+            "start": 0, "end": duration, "seconds": duration,
+            "bytes": total_bytes, "bits_per_second": 400.0,
+            "lost_packets": 0, "packets": 2, "sender": false
+        });
+        fs::write(
+            raw.join(format!("iperf-{index}.json")),
+            json!({"end": {"sum_received": total}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            raw.join(format!("iperf-server-{index}.json")),
+            json!({"intervals": intervals, "end": {"sum_received": total}}).to_string(),
+        )
+        .unwrap();
+        let mut log = String::new();
+        for sequence in 1..=duration {
+            if !missing_loaded.contains(&sequence) {
+                log.push_str(&format!(
+                    "64 bytes from 10.200.0.2: icmp_seq={sequence} ttl=64 time=2.5 ms\n"
+                ));
+            }
+        }
+        log.push_str(&format!(
+            "{duration} packets transmitted, {} received, 0% packet loss\n",
+            duration - missing_loaded.len()
+        ));
+        fs::write(raw.join(format!("loaded-ping-{index}.log")), log).unwrap();
+    }
+
+    fn write_memory_scopes_for_duration(raw: &Path, duration: usize) {
+        for (role, bytes) in [("client", 100000), ("server", 200000)] {
+            let mut records = String::new();
+            for elapsed_seconds in 1..=duration {
+                records.push_str(&format!("{{\"elapsed_seconds\":{elapsed_seconds},\"duration_microseconds\":1000000,\"host\":\"{role}-host\",\"role\":\"{role}\",\"memory_bytes\":{bytes}}}\n"));
+            }
+            fs::write(raw.join(format!("memory-{role}.jsonl")), records).unwrap();
+        }
+    }
+
+    #[test]
+    fn aggregate_tolerates_isolated_loss_and_rejects_long_gaps() {
+        let directory = TestDir::new();
+        let raw = directory.path().join("raw-isolated");
+        fs::create_dir(&raw).unwrap();
+        write_profile_activity(&raw, 0, 15, &[11], &[11]);
+        write_memory_scopes_for_duration(&raw, 15);
+        fs::write(raw.join("sessions-established"), "1\n").unwrap();
+        let aggregate = |directory: &Path, duration: usize| {
+            Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/aggregate.py"))
+                .arg(directory)
+                .arg(duration.to_string())
+                .arg("--expected-profiles")
+                .arg("1")
+                .output()
+                .unwrap()
+        };
+        let isolated = aggregate(&raw, 15);
+        assert!(
+            isolated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&isolated.stderr)
+        );
+        let value: Value =
+            serde_json::from_slice(&fs::read(raw.join("aggregate.json")).unwrap()).unwrap();
+        assert_eq!(value["samples"].as_array().unwrap().len(), 15);
+        assert_eq!(
+            value["samples"][10]["profile_progress"][0]["receiver_bytes"],
+            0
+        );
+        assert!(value["samples"][10]["profile_progress"][0]["loaded_rtt_microseconds"].is_null());
+
+        let gap_raw = directory.path().join("raw-gap");
+        fs::create_dir(&gap_raw).unwrap();
+        write_profile_activity(&gap_raw, 0, 100, &[41, 42, 43, 44], &[41, 42, 43, 44]);
+        write_memory_scopes_for_duration(&gap_raw, 100);
+        fs::write(gap_raw.join("sessions-established"), "1\n").unwrap();
+        let gap = aggregate(&gap_raw, 100);
+        assert!(!gap.status.success());
+        assert!(String::from_utf8_lossy(&gap.stderr).contains("gap of 4 seconds"));
+    }
+
+    #[test]
+    fn aggregate_rejects_zero_progress_and_stale_loaded_intervals() {
+        let directory = TestDir::new();
+        let raw = directory.path().join("raw");
+        fs::create_dir(&raw).unwrap();
+        for index in 0..100 {
+            write_complete_profile(&raw, index);
+        }
+        write_memory_scopes(&raw);
+        fs::write(raw.join("sessions-established"), "100\n").unwrap();
+        let aggregate = || {
+            Command::new("python3")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/aggregate.py"))
+                .arg(&raw)
+                .arg("1")
+                .arg("--expected-profiles")
+                .arg("100")
+                .output()
+                .unwrap()
+        };
+        let inactive = raw.join("iperf-server-99.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&inactive).unwrap()).unwrap();
+        value["intervals"][0]["sum"]["bytes"] = json!(0);
+        value["intervals"][0]["sum"]["bits_per_second"] = json!(0.0);
+        fs::write(&inactive, value.to_string()).unwrap();
+        let zero_progress = aggregate();
+        assert!(!zero_progress.status.success());
+        assert!(String::from_utf8_lossy(&zero_progress.stderr).contains("zero progress"));
+
+        write_complete_profile(&raw, 99);
+        fs::write(
+            raw.join("loaded-ping-99.log"),
+            "64 bytes from 10.200.0.2: icmp_seq=2 ttl=64 time=2.5 ms\n1 packets transmitted, 1 received, 0% packet loss\n",
+        )
+        .unwrap();
+        let stale_loaded = aggregate();
+        assert!(!stale_loaded.status.success());
+        assert!(String::from_utf8_lossy(&stale_loaded.stderr).contains("loaded connectivity"));
     }
 
     #[test]
@@ -1345,6 +1705,223 @@ for path in glob.glob(source.split(":", 1)[1]):
         let unexpected = aggregate();
         assert!(!unexpected.status.success());
         assert!(String::from_utf8_lossy(&unexpected.stderr).contains("unexpected"));
+    }
+
+    #[test]
+    fn load_monitor_rejects_any_tunnel_pid_exit() {
+        let directory = TestDir::new();
+        let output_path = directory.path().join("tunnel-status.jsonl");
+        let wrapper = directory.write(
+            "monitor.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+sleep 30 & first=$!
+sleep 30 & second=$!
+trap 'kill "$first" "$second" 2>/dev/null || true' EXIT
+CLIENT_PIDS=("$first" "$second")
+SERVER_PID=""
+kill "$second"
+wait "$second" 2>/dev/null || true
+monitor_tunnel_pids "$OUTPUT" 2
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(wrapper)
+            .env("LOAD_HARNESS", harness())
+            .env("OUTPUT", output_path)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("tunnel profile 1 exited"));
+    }
+
+    #[test]
+    fn aggregate_bounds_samples_to_the_configured_duration() {
+        let directory = TestDir::new();
+        let raw = directory.path().join("raw");
+        fs::create_dir(&raw).unwrap();
+        write_complete_profile(&raw, 0);
+        write_memory_scopes(&raw);
+        fs::write(raw.join("sessions-established"), "1\n").unwrap();
+        let server = raw.join("iperf-server-0.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&server).unwrap()).unwrap();
+        value["intervals"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"sum": {
+                "start": 1, "end": 1.25, "seconds": 0.25,
+                "bytes": 1228, "bits_per_second": 4904.0,
+                "packets": 1, "omitted": false, "sender": false
+            }}));
+        fs::write(&server, value.to_string()).unwrap();
+
+        let output = Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/load/aggregate.py"))
+            .arg(&raw)
+            .arg("1")
+            .arg("--expected-profiles")
+            .arg("1")
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let aggregate: Value =
+            serde_json::from_slice(&fs::read(raw.join("aggregate.json")).unwrap()).unwrap();
+        assert_eq!(aggregate["samples"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memory_sampling_uses_one_second_cadence_with_slow_pid_reads() {
+        let directory = TestDir::new();
+        let output_path = directory.path().join("memory.jsonl");
+        let fake_bin = directory.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let awk = fake_bin.join("awk");
+        fs::write(&awk, "#!/bin/sh\nsleep 0.05\nexec /usr/bin/awk \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&awk).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&awk, permissions).unwrap();
+        }
+        let wrapper = directory.write(
+            "memory-cadence.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+sample_memory client "$OUTPUT" 3 "$$" "$$" "$$" "$$"
+python3 - "$OUTPUT" <<'PY'
+import json
+import sys
+records = [json.loads(line) for line in open(sys.argv[1])]
+assert len(records) == 3
+assert all(900_000 <= record["duration_microseconds"] <= 1_100_000 for record in records), records
+PY
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(wrapper)
+            .env("LOAD_HARNESS", harness())
+            .env("OUTPUT", output_path)
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn memory_sampling_does_not_catch_up_after_an_overrun() {
+        let directory = TestDir::new();
+        let output_path = directory.path().join("memory-overrun.jsonl");
+        let fake_bin = directory.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let count = directory.path().join("awk-count");
+        let awk = fake_bin.join("awk");
+        fs::write(
+            &awk,
+            "#!/usr/bin/env bash\ncount=0\n[[ -f $FAKE_AWK_COUNT ]] && read -r count < \"$FAKE_AWK_COUNT\"\ncount=$((count + 1))\nprintf '%s\\n' \"$count\" > \"$FAKE_AWK_COUNT\"\nif ((count <= 4)); then sleep 0.3; else sleep 0.05; fi\nexec /usr/bin/awk \"$@\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&awk).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&awk, permissions).unwrap();
+        }
+        let wrapper = directory.write(
+            "memory-overrun.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+sample_memory client "$OUTPUT" 3 "$$" "$$" "$$" "$$"
+python3 - "$OUTPUT" <<'PY'
+import json
+import sys
+records = [json.loads(line) for line in open(sys.argv[1])]
+assert len(records) == 3
+valid = [900_000 <= record["duration_microseconds"] <= 1_100_000 for record in records]
+assert valid.count(False) == 1, records
+assert valid.count(True) == 2, records
+PY
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(wrapper)
+            .env("LOAD_HARNESS", harness())
+            .env("OUTPUT", output_path)
+            .env("FAKE_AWK_COUNT", count)
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn memory_sampling_does_not_spawn_python_per_interval() {
+        let directory = TestDir::new();
+        let output_path = directory.path().join("memory-no-python.jsonl");
+        let fake_bin = directory.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let python = fake_bin.join("python3");
+        fs::write(&python, "#!/bin/sh\nexit 97\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&python).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&python, permissions).unwrap();
+        }
+        let wrapper = directory.write(
+            "memory-no-python.sh",
+            r#"set -euo pipefail
+source "$LOAD_HARNESS"
+sample_memory client "$OUTPUT" 2 "$$" "$$" "$$" "$$"
+/usr/bin/python3 - "$OUTPUT" <<'PY'
+import json
+import sys
+records = [json.loads(line) for line in open(sys.argv[1])]
+assert len(records) == 2
+assert all(900_000 <= record["duration_microseconds"] <= 1_100_000 for record in records), records
+PY
+"#,
+        );
+        let output = Command::new("bash")
+            .arg(wrapper)
+            .env("LOAD_HARNESS", harness())
+            .env("OUTPUT", output_path)
+            .env(
+                "PATH",
+                format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
