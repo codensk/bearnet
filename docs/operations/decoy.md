@@ -1,0 +1,64 @@
+# Caddy HTTPS decoy frontend
+
+## Configuration contract
+
+`scripts/render-caddyfile.sh <output>` validates the following environment and renders a Caddyfile. The output file and the `caddy/` snippet directory must be kept together. The rendered configuration is mode 0600 because it contains the private gateway path.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `BEARNET_DOMAIN` | DNS name for automatic ACME; empty selects no-domain mode | Empty |
+| `BEARNET_HTTPS_PORT` | Public HTTPS listener | `443` |
+| `BEARNET_GATEWAY_ADDR` | Existing Task 2 plaintext HTTP gateway, as `host:port` or `http://host:port` | Required |
+| `BEARNET_WEBSOCKET_PATH` | Exact private gateway path, without a query or fragment | Required |
+| `BEARNET_DECOY_URL` | HTTPS origin only; paths, queries, fragments, userinfo, and plaintext HTTP are rejected | Required |
+| `BEARNET_ADMIN_PORT` | Reserved loopback port for the future control service | `8443` |
+
+The HTTPS and admin ports must differ. Keep the production listener on TCP/443. Caddy handles only TLS 1.3, does not redirect or serve an application over open HTTP, and disables its access logs. Automatic ACME requires public DNS for the selected domain and reachable ACME challenge ports. Challenge traffic is not an HTTP application fallback.
+
+For no-domain mode, the renderer creates `bearnet-self-signed.pem` and `bearnet-self-signed.key` beside the output with mode 0600, then prints `BEARNET_CERTIFICATE_SHA256=<64 lowercase hex>`. This is the SHA-256 digest of the DER leaf certificate expected by the HTTPS client. Existing certificate files are reused so rerendering does not change client pins. Back up the pair securely; deleting or replacing it requires distributing the new fingerprint. The private key is never printed.
+
+Example invocation:
+
+```bash
+export BEARNET_DOMAIN=example.com
+export BEARNET_HTTPS_PORT=443
+export BEARNET_GATEWAY_ADDR=http://127.0.0.1:18081
+export BEARNET_WEBSOCKET_PATH=/replace-with-a-private-path
+export BEARNET_DECOY_URL=https://decoy.example
+export BEARNET_ADMIN_PORT=8443
+scripts/render-caddyfile.sh /etc/bearnet-frontend/Caddyfile
+caddy validate --config /etc/bearnet-frontend/Caddyfile
+```
+
+Copy `deploy/caddy/*.snippet` to `/etc/bearnet-frontend/caddy/` first. Run Caddy with the resulting Caddyfile; no plaintext HTTP listener or separate production service is installed by these scripts.
+
+## Routing and privacy
+
+Only the exact `BEARNET_WEBSOCKET_PATH` is sent to `BEARNET_GATEWAY_ADDR`. The existing gateway performs method, upgrade, subprotocol, nonce, and bearer-credential validation. Every invalid request uses its ordinary decoy fallback; other paths go directly to the decoy. Caddy uses HTTP/1.1 to the gateway and applies `Cache-Control: no-store` to ordinary gateway responses; a `101` protocol switch is inherently non-cacheable.
+
+The decoy proxy preserves the request method and target, streams request and response bodies without configured buffering, does not follow redirects, and uses the upstream Host and TLS SNI. It removes `Authorization` and `Proxy-Authorization` before contacting the decoy. Caddy's reverse proxy removes standard and connection-nominated hop-by-hop headers. VPN and future admin responses are marked non-cacheable.
+
+Access logs are discarded rather than recording private paths or credentials. Caddy's application logger deletes authorization/cookie fields and replaces every request URI so upstream errors retain useful diagnostics without private paths or profile queries. Do not enable Caddy `log_credentials`, debug request dumps, or TLS secret logging. The frontend never disables upstream TLS verification and does not forge certificates, use domain fronting, or bypass target restrictions.
+
+`admin.snippet` only defines the future loopback admin routing and no-store/no-access-log contract. It is not invoked by `Caddyfile.template`: no admin listener, control backend, authentication integration, or public admin route exists in this task. A later control-plane implementation must invoke it only on its separate TLS-protected port, never on a decoy path.
+
+## Decoy suitability preflight
+
+Run `scripts/check-decoy.sh <url>` before selecting an origin. It makes one bounded HTTPS GET, does not follow redirects or use an environment proxy, validates the normal system TLS chain, and streams response data to `/dev/null` instead of retaining the body.
+
+- `0`: suitable response, including relative redirects and ordinary hop-by-hop/chunked behavior.
+- `10`: DNS resolution or TLS validation failed.
+- `11`: an absolute HTTP(S) or scheme-relative redirect would move a browser away from the frontend origin.
+- `12`: invalid configuration, timeout, rejected response, unsolicited protocol upgrade, or another unsafe/unsupported proxy response.
+
+The check does not bypass authentication, robots rules, geographic restrictions, or other target controls. A target returning an authorization error is unsuitable. Relative redirects are left unchanged so the browser remains on the public frontend; absolute redirect targets are never followed.
+
+## Verification
+
+```bash
+bats tests/decoy/check-decoy.bats
+caddy validate --config tests/decoy/Caddyfile.test
+tests/decoy/smoke.sh
+```
+
+The smoke test uses local fixtures and the real gateway library. It checks browser traffic, decoy-equivalent invalid gateway behavior, a binary WebSocket echo through the gateway's UDP relay, large and delayed responses, Host/SNI, TLS 1.3, certificate pinning data, hop-by-hop removal, and secret/path absence from Caddy logs. All fixture processes and files are removed on exit.

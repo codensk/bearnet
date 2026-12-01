@@ -1,0 +1,42 @@
+{
+	admin off
+	auto_https disable_redirects
+	log {
+		format filter {
+			request>headers>Authorization delete
+			request>headers>Proxy-Authorization delete
+			request>headers>Cookie delete
+			resp_headers>Set-Cookie delete
+			request>uri replace "[redacted]"
+			wrap json
+		}
+	}
+}
+
+import ../../deploy/caddy/decoy.snippet
+import ../../deploy/caddy/admin.snippet
+
+https://localhost:18443 {
+	tls internal {
+		protocols tls1.3 tls1.3
+	}
+	log {
+		output discard
+	}
+
+	@bearnet_gateway path "/test-only-private"
+	handle @bearnet_gateway {
+		reverse_proxy http://127.0.0.1:18081 {
+			header_down Cache-Control no-store
+			header_down -Expires
+		}
+	}
+	import bearnet_decoy https://localhost:19443
+}
+
+https://localhost:18445 {
+	tls internal {
+		protocols tls1.3 tls1.3
+	}
+	import bearnet_admin
+}

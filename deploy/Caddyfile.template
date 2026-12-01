@@ -1,0 +1,43 @@
+{
+	admin off
+	auto_https disable_redirects
+	log {
+		format filter {
+			request>headers>Authorization delete
+			request>headers>Proxy-Authorization delete
+			request>headers>Cookie delete
+			resp_headers>Set-Cookie delete
+			request>uri replace "[redacted]"
+			wrap json
+		}
+	}
+}
+
+import caddy/decoy.snippet
+import caddy/admin.snippet
+
+@BEARNET_SITE_ADDRESS@ {
+    @BEARNET_TLS_CONFIG@
+	log {
+		output discard
+	}
+
+	@bearnet_gateway path "@BEARNET_WEBSOCKET_PATH@"
+	handle @bearnet_gateway {
+		reverse_proxy @BEARNET_GATEWAY_ADDR@ {
+			lb_retries 0
+			header_up -Proxy-Authorization
+			header_down Cache-Control no-store
+			header_down Pragma no-cache
+			header_down -Expires
+			transport http {
+				versions 1.1
+				dial_timeout 3s
+				response_header_timeout 10s
+				network_proxy none
+			}
+		}
+	}
+
+	import bearnet_decoy @BEARNET_DECOY_URL@
+}

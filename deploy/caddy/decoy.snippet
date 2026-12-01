@@ -1,0 +1,16 @@
+(bearnet_decoy) {
+	handle {
+		reverse_proxy {args[0]} {
+			lb_retries 0
+			header_up Host {upstream_hostport}
+			header_up -Authorization
+			header_up -Proxy-Authorization
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 10s
+				tls_timeout 5s
+				network_proxy none
+			}
+		}
+	}
+}
