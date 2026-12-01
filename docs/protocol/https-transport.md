@@ -31,8 +31,8 @@ The successful response is HTTP 101 and selects `Sec-WebSocket-Protocol: bearnet
 
 Each complete WebSocket binary message contains exactly one complete BearNet wire message. Text messages are not BearNet messages.
 
-- During connection establishment, binary messages carry the unchanged ClientHello and ServerHello encodings, including the optional stateless cookie challenge and retry.
-- After authentication, binary messages carry unchanged BearNet DataFrame encodings. Protected IP packets, rekey generations, keepalives, and authenticated Ping/Pong control payloads therefore retain their existing semantics.
+- During initial connection establishment and every subsequent rekey or reconnect, binary messages carry unchanged ClientHello and ServerHello encodings, including the optional stateless cookie challenge and retry.
+- Binary messages also carry unchanged BearNet DataFrame encodings under the established session lifecycle. During later Hello exchanges, DataFrames and authenticated Ping/Pong telemetry continue under any still-valid established session; generation promotion or session replacement follows the BearNet v1 lifecycle. Protected IP packets, keepalives, and authenticated control payloads retain their existing semantics, and Hello messages are never treated as application data.
 - WebSocket ping/pong, TCP delivery, and arbitrary application data are not BearNet path acknowledgements or loss evidence. Only authenticated BearNet Pong messages matching outstanding probes produce path samples.
 
 BearNet does not retransmit inner IP packets as reliable WebSocket messages. Transport shutdown is bounded and never waits indefinitely for a peer close response; it closes the bounded application channels and erases session keys through the existing session lifecycle.

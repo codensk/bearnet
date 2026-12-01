@@ -59,7 +59,7 @@ impl fmt::Debug for HttpsConfig {
         formatter
             .debug_struct("HttpsConfig")
             .field("endpoint", &self.endpoint.origin().ascii_serialization())
-            .field("websocket_path", &self.websocket_path)
+            .field("websocket_path", &"[redacted]")
             .field("credential", &"[redacted]")
             .field("certificate_sha256", &self.certificate_sha256)
             .finish()

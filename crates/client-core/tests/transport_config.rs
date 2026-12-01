@@ -94,9 +94,23 @@ fn certificate_pin_must_be_exactly_32_hex_encoded_bytes() {
 }
 
 #[test]
-fn debug_and_errors_never_expose_credential_material() {
-    let debug = format!("{:?}", config());
-    assert!(!debug.contains(VALID_CREDENTIAL));
+fn debug_and_errors_never_expose_secret_material() {
+    let config = HttpsConfig::new(
+        "https://endpoint-userinfo-marker@vpn.example/endpoint-path-marker",
+        "/profiles/websocket-path-marker",
+        VALID_CREDENTIAL,
+        None,
+    )
+    .unwrap();
+    let debug = format!("{config:?}");
+    for marker in [
+        VALID_CREDENTIAL,
+        "endpoint-userinfo-marker",
+        "endpoint-path-marker",
+        "websocket-path-marker",
+    ] {
+        assert!(!debug.contains(marker), "Debug exposed marker {marker:?}");
+    }
 
     let invalid_credential = "credential-material-that-must-not-be-logged";
     let error =
