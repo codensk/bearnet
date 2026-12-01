@@ -151,9 +151,9 @@ BearNet v1 has no ACK frames. The measured fix therefore stops passing heuristic
 
 Client pacing no longer adapts to arbitrary data-path replies. The final implementation adds authenticated Ping/Pong path telemetry inside the existing AEAD session: matching nonces provide RTT samples, bounded reorder-tolerant timeouts provide loss evidence, and unsent/local-backpressure probes are cancelled without an outcome. This restored production delay/loss adaptation without reinstating heuristic `on_ack_sample` feedback. These are functional Linux/arm64 namespace measurements, not external-network or formal-hardware results.
 
-## Verified 100-profile smoke baseline
+## Historical Linux/arm64 smoke baseline
 
-The final Linux/arm64 Docker smoke established all 100 profiles and produced 15 complete receiver samples. Actual schema-2 summary:
+The earlier Linux/arm64 Docker smoke established all 100 profiles and produced 15 complete receiver samples. Historical schema-2 summary:
 
 ```text
 sessions_established: 100
@@ -166,4 +166,21 @@ loaded_rtt_microseconds: 3323 (measured under load)
 peak_memory_bytes: 508137472 (client and server scopes, measured)
 ```
 
-The run left zero test processes, no namespaces, and no private profile directory. This 15-second, configured-rate smoke is not a 1 Gbit/s claim. Native x86_64 Linux, external networks, and the distributed real-host roles were not available for live verification in this environment.
+That historical run left zero test processes, no namespaces, and no private profile directory. It was not a 1 Gbit/s claim.
+
+## Final Ubuntu x86_64 smoke (schema 3)
+
+The final verified Ubuntu 24.04 x86_64 run used schema 3 with per-profile activity evidence:
+
+```text
+sessions_established: 100
+samples: 15
+receiver_forward_bits_per_second: 9980027
+loss_packets: 0
+loaded_rtt_microseconds: 22615
+peak_memory_bytes: 647622656
+```
+
+Every profile showed 15/15 receiver-progress seconds, at least 14/15 loaded replies, and a maximum loaded-connectivity gap of one second. The full Ubuntu workspace suite passed 181/181 tests, and real IPv4/IPv6 E2E, ciphertext and no-leak controls passed. Remote containers, networks, namespaces, processes, source and runtime files were removed and verified absent.
+
+This is functional x86_64 evidence, not a distributed 900-second or 1 Gbit/s result. The reference host did not meet the formal 8 GB RAM / 2.5 Gbit/s requirement. Local Docker container/network cleanup remains unconfirmed because the local daemon is unavailable; it is not claimed as completed.
