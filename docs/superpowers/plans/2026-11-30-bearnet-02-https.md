@@ -14,6 +14,7 @@
 ## Global Constraints
 
 - HTTPS uses TCP/443, TLS 1.3 and binary WebSocket messages carrying BearNet v1; open HTTP fallback is forbidden.
+- WebSocket messages must preserve handshake, IP, rekey, keepalive and authenticated Ping/Pong telemetry semantics from the integrated protocol; no transport may treat arbitrary application data as ACK/loss evidence.
 - Invalid path, credential, method or upgrade must behave as an ordinary request to the configured decoy, never as a VPN-specific error.
 - The public admin panel is not placed on the decoy path.
 - Do not forge third-party certificates, use domain fronting, or bypass a target site's restrictions.
@@ -245,7 +246,7 @@ Use the existing Linux namespaces, local CA only for tests, Caddy, decoy server,
 Run: `sudo tests/e2e/https-vpn.sh && sudo tests/e2e/https-active-probe.sh`
 Expected: real IPv4/IPv6 HTTP traffic traverses HTTPS; all unauthenticated probes match decoy behavior; kill-switch assertions PASS.
 
-Run: `iperf3 -c <namespace-test-endpoint> -t 10` through HTTPS and record the separate baseline.
+Run: `source tests/e2e/.runtime/env && iperf3 -c "$BEARNET_TEST_ENDPOINT" -t 10` through HTTPS and record the separate baseline.
 Expected: completed measurement with exact loss/RTT/throughput; no claim that HTTPS equals UDP.
 
 - [ ] **Step 5: Commit**
