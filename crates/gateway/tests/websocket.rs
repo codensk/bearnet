@@ -296,3 +296,29 @@ async fn websocket_ping_gets_one_transport_pong_and_no_udp_datagram() {
     upstream.stop().await;
     decoy.stop().await;
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn upgraded_websocket_outlives_the_ordinary_http_deadline() {
+    tokio::time::resume();
+    let decoy = Decoy::start().await;
+    let upstream = UdpUpstream::echo().await;
+    let gateway = common::RunningGateway::start(upstream.address, decoy.url.clone()).await;
+    let mut client = common::connect(gateway.address).await;
+
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    client
+        .send(Message::Binary(b"still active".to_vec().into()))
+        .await
+        .unwrap();
+    let echoed = timeout(TEST_TIMEOUT, client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed.into_data(), b"still active".as_slice());
+
+    gateway.stop().await;
+    upstream.stop().await;
+    decoy.stop().await;
+}

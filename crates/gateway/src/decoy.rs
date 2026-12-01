@@ -10,7 +10,6 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-const DECOY_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
@@ -24,7 +23,6 @@ impl DecoyClient {
         let client = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(DECOY_TIMEOUT)
             .pool_max_idle_per_host(32)
             .build()?;
         Ok(Self { client, upstream })

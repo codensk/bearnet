@@ -25,7 +25,7 @@ Sec-WebSocket-Protocol: bearnet.v1
 Authorization: Bearer <credential>
 ```
 
-The successful response is HTTP 101 and selects `Sec-WebSocket-Protocol: bearnet.v1`. Invalid paths, credentials, methods, or upgrade requests are handled as ordinary requests to the configured decoy, without a VPN-specific error or public admin-panel route.
+The successful response is HTTP 101 and selects `Sec-WebSocket-Protocol: bearnet.v1`. The `Sec-WebSocket-Key` value must be standard base64 and decode to exactly 16 bytes; empty, short, non-base64, and duplicate values are invalid. Invalid paths, credentials, methods, or upgrade requests are handled as ordinary requests to the configured decoy, without a VPN-specific error or public admin-panel route.
 
 ## Binary messages
 
@@ -41,7 +41,7 @@ The HTTPS gateway authenticates the bearer credential and validates the complete
 
 Each authenticated WebSocket connection receives a dedicated UDP socket bound to an ephemeral loopback address and connected to the configured `tunnel_upstream`. Complete binary WebSocket messages become unchanged UDP datagrams to that upstream; UDP datagrams from it become unchanged binary WebSocket messages. The gateway therefore preserves fragmented legal handshakes after WebSocket reassembly and passes truncated Noise messages to the UDP owner without synthesizing a protocol response. Text messages are closed rather than relayed. The gateway does not translate WebSocket delivery, ping/pong, arbitrary binary data, disconnects, or queue drops into BearNet acknowledgements or loss evidence.
 
-The maximum complete WebSocket frame and message size is at most 65,551 bytes. Both the WebSocket-to-UDP and UDP-to-WebSocket channels have fixed capacities; a full queue drops the message rather than growing memory or retransmitting an inner IP packet. Global HTTP connections, authenticated WebSocket connections, concurrent upgrade occupancy, and per-source-IP upgrade attempts are bounded. Header reads, proxy operations, socket writes, and shutdown have finite deadlines, and cancellation closes the relay channels and dedicated UDP socket without waiting indefinitely for a peer close response.
+The maximum complete WebSocket frame and message size is at most 65,551 bytes. Both the WebSocket-to-UDP and UDP-to-WebSocket channels have fixed capacities; a full queue drops the message rather than growing memory or retransmitting an inner IP packet. Global HTTP connections, authenticated WebSocket connections, concurrent upgrade occupancy, and per-source-IP upgrade attempts are bounded. Header reads, proxy operations, socket writes, and shutdown have finite deadlines. Ordinary HTTP response/connection lifetime, including downstream decoy-body writes, is bounded at 60 seconds. This deadline ends when a WebSocket successfully upgrades; the relay retains its own bounded cancellation and I/O lifecycle. Cancellation closes the relay channels and dedicated UDP socket without waiting indefinitely for a peer close response.
 
 Invalid credentials, paths, methods, subprotocols, and upgrades use the same configured decoy route as ordinary requests. The proxy preserves the request target and safe response status/content headers while removing connection-nominated and other hop-by-hop headers. Bearer authorization is not forwarded to the decoy. Redirects are returned to the client rather than followed by the gateway. A decoy transport failure produces only a generic empty gateway error, never a VPN authentication or profile-existence response.
 

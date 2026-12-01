@@ -11,6 +11,7 @@ use axum::{
     extract::{ws::WebSocketUpgrade, FromRequestParts},
     response::Response,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use decoy::DecoyClient;
 use http::{
     header::{self, HeaderMap},
@@ -34,6 +35,7 @@ const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HTTP_BUFFER_BYTES: usize = 32 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const ORDINARY_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum GatewayError {
@@ -154,7 +156,7 @@ async fn serve_http(stream: TcpStream, peer: SocketAddr, state: Arc<GatewayState
             connection.as_mut().graceful_shutdown();
             let _ = timeout(HTTP_SHUTDOWN_TIMEOUT, &mut connection).await;
         }
-        _ = &mut connection => {}
+        _ = timeout(ORDINARY_HTTP_TIMEOUT, &mut connection) => {}
     }
 }
 
@@ -214,7 +216,9 @@ fn valid_websocket_headers(headers: &HeaderMap) -> bool {
         && single_header(headers, header::UPGRADE)
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
         && single_header(headers, header::SEC_WEBSOCKET_VERSION).is_some_and(|value| value == "13")
-        && single_header(headers, header::SEC_WEBSOCKET_KEY).is_some()
+        && single_header(headers, header::SEC_WEBSOCKET_KEY)
+            .and_then(|value| STANDARD.decode(value.as_bytes()).ok())
+            .is_some_and(|nonce| nonce.len() == 16)
         && single_header(headers, header::SEC_WEBSOCKET_PROTOCOL)
             .is_some_and(|value| value == SUBPROTOCOL)
 }
