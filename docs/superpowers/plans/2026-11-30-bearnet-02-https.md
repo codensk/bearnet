@@ -47,7 +47,7 @@
 
 - [ ] **Step 1: Write failing configuration and trait tests**
 
-Assert all three modes parse, path must begin with `/` and contain no query/fragment, credential is at least 32 random bytes when base64-decoded, pin is exactly 32 bytes, `https://` is mandatory, and `Debug`/error output redacts credential material.
+Assert all three modes parse, path must begin with `/` and contain no query/fragment, credential is at least 32 random bytes when base64-decoded, pin is exactly 32 bytes, `https://` is mandatory, and `Debug`/error output redacts credential material. Debug always redacts `websocket_path` because any segment may be secret; tests include endpoint userinfo/path and standalone path markers.
 
 - [ ] **Step 2: Run tests to verify failure**
 
@@ -56,7 +56,7 @@ Expected: FAIL because HTTPS configuration and the transport trait are absent.
 
 - [ ] **Step 3: Extract the UDP transport without changing its behavior**
 
-Move common metrics and bounded channel handling behind `Transport`. Add HTTPS configuration and the protocol document defining path, `Sec-WebSocket-Protocol: bearnet.v1`, bearer credential, binary handshake messages and binary IP data messages.
+Move common metrics and bounded channel handling behind `Transport`. Add HTTPS configuration and the protocol document defining path, `Sec-WebSocket-Protocol: bearnet.v1`, bearer credential, binary handshake messages and binary IP data messages. Unchanged ClientHello/ServerHello messages are valid not only at initial connect but also during every later rekey/reconnect, while DataFrames and authenticated telemetry continue to use the established session lifecycle.
 
 - [ ] **Step 4: Run UDP regression and redaction tests**
 
