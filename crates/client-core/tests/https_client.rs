@@ -816,7 +816,7 @@ async fn wrong_pin_on_reconnect_is_fatal_and_counted() {
         .await
         .expect("fatal certificate pin failure was retried instead of closing")
         .unwrap_err();
-    assert!(matches!(error, ClientError::Closed));
+    assert!(matches!(error, ClientError::CertificatePinMismatch));
     assert_eq!(client.metrics().certificate_pin_failures, 1);
     assert_eq!(client.metrics().websocket_reconnects, 0);
     assert_eq!(client.metrics().packets_lost, 0);

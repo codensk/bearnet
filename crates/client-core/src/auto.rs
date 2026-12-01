@@ -1,5 +1,6 @@
 use crate::{
     client::{ClientEvent, ConnectionState},
+    transport::is_fatal_transport_error,
     ClientConfig, ClientError, ClientMetrics, HttpsTransport, Result, Transport, TransportKind,
     TransportMode, UdpTransport,
 };
@@ -20,13 +21,7 @@ const INITIAL_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
 fn is_fatal_https(error: &ClientError) -> bool {
-    matches!(
-        error,
-        ClientError::MissingHttpsConfig
-            | ClientError::TlsHandshake
-            | ClientError::WebSocketHandshake
-            | ClientError::CertificatePinMismatch
-    )
+    matches!(error, ClientError::MissingHttpsConfig) || is_fatal_transport_error(error)
 }
 
 #[doc(hidden)]
@@ -111,6 +106,7 @@ pub(crate) struct AutoClient {
     retry: RetryBackoff,
     retry_at: Option<Instant>,
     https_fatal: bool,
+    terminal_error: Option<ClientError>,
     retired_metrics: ClientMetrics,
 }
 
@@ -131,6 +127,7 @@ impl AutoClient {
             retry: RetryBackoff::default(),
             retry_at: None,
             https_fatal: false,
+            terminal_error: None,
             retired_metrics: ClientMetrics::empty(mode),
         };
         client.start_candidate(client.first_kind());
@@ -168,7 +165,7 @@ impl AutoClient {
 
     pub(crate) async fn send_ip(&mut self, packet: &[u8]) -> Result<()> {
         if self.state == ConnectionState::Closed {
-            return Err(ClientError::Closed);
+            return Err(self.closed_error());
         }
         while self.active.is_none() {
             if self.candidate.is_none() {
@@ -185,7 +182,7 @@ impl AutoClient {
             let (kind, result) = self.await_candidate().await;
             self.finish_candidate(kind, result).await;
             if self.state == ConnectionState::Closed {
-                return Err(ClientError::Closed);
+                return Err(self.closed_error());
             }
             if self.active.is_none() && self.candidate.is_none() {
                 return Err(ClientError::Backpressure);
@@ -203,16 +200,24 @@ impl AutoClient {
             .expect("active transport exists")
             .send_ip(packet)
             .await;
-        if result.is_err() {
-            self.handle_active_failure(failed_kind).await;
+        match result {
+            Err(error @ ClientError::Backpressure)
+            | Err(error @ ClientError::Session(bearnet_protocol::SessionError::EmptyIpPacket)) => {
+                Err(error)
+            }
+            Err(error) => {
+                let fatal = failed_kind == TransportKind::Https && is_fatal_https(&error);
+                self.handle_active_failure(failed_kind, fatal).await;
+                Err(error)
+            }
+            Ok(()) => Ok(()),
         }
-        result
     }
 
     pub(crate) async fn recv_ip(&mut self) -> Result<Vec<u8>> {
         loop {
             if self.state == ConnectionState::Closed {
-                return Err(ClientError::Closed);
+                return Err(self.closed_error());
             }
             if self.active.is_none() {
                 if self.candidate.is_none() {
@@ -257,13 +262,17 @@ impl AutoClient {
 
             match outcome {
                 PollOutcome::Received(Ok(packet)) => return Ok(packet),
-                PollOutcome::Received(Err(_)) => {
+                PollOutcome::Received(Err(error)) => {
                     let kind = self
                         .active
                         .as_ref()
                         .expect("active transport exists")
                         .kind();
-                    self.handle_active_failure(kind).await;
+                    let fatal = kind == TransportKind::Https && is_fatal_https(&error);
+                    self.handle_active_failure(kind, fatal).await;
+                    if fatal {
+                        return Err(error);
+                    }
                 }
                 PollOutcome::Connected(kind, result) => {
                     self.finish_candidate(kind, result).await;
@@ -334,6 +343,7 @@ impl AutoClient {
                     self.schedule_retry();
                 } else if fatal && self.config.mode == TransportMode::HttpsOnly {
                     self.retry_at = None;
+                    self.terminal_error = Some(error);
                     self.transition(ConnectionState::Closed);
                 } else if self.config.mode == TransportMode::Auto
                     && kind == TransportKind::Udp
@@ -386,12 +396,24 @@ impl AutoClient {
         self.start_candidate(TransportKind::Udp);
     }
 
-    async fn handle_active_failure(&mut self, kind: TransportKind) {
+    async fn handle_active_failure(&mut self, kind: TransportKind, fatal: bool) {
         self.transition(ConnectionState::Reconnecting);
         self.close_active().await;
         self.retry_at = None;
+        if fatal {
+            self.https_fatal = true;
+            if self.config.mode == TransportMode::HttpsOnly {
+                self.transition(ConnectionState::Closed);
+                return;
+            }
+        }
         if self.candidate.is_none() {
             let next = match (self.config.mode, kind) {
+                (TransportMode::Auto, TransportKind::Udp) if self.https_fatal => {
+                    self.transition(ConnectionState::Blocked);
+                    self.schedule_retry();
+                    return;
+                }
                 (TransportMode::Auto, TransportKind::Udp) => TransportKind::Https,
                 (TransportMode::Auto, TransportKind::Https) => TransportKind::Udp,
                 (TransportMode::UdpOnly, _) => TransportKind::Udp,
@@ -399,6 +421,10 @@ impl AutoClient {
             };
             self.start_candidate(next);
         }
+    }
+
+    fn closed_error(&mut self) -> ClientError {
+        self.terminal_error.take().unwrap_or(ClientError::Closed)
     }
 
     async fn close_active(&mut self) {

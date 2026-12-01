@@ -7,7 +7,7 @@ use bearnet_protocol::{
 use std::{
     fmt, io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -96,6 +96,25 @@ impl From<SessionError> for ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+pub(crate) fn is_fatal_transport_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Protocol(ProtocolError::Handshake)
+            | ClientError::TlsHandshake
+            | ClientError::WebSocketHandshake
+            | ClientError::CertificatePinMismatch
+    )
+}
+
+fn preserve_fatal_error(slot: &Mutex<Option<ClientError>>, error: ClientError) {
+    if is_fatal_transport_error(&error) {
+        let mut retained = slot.lock().expect("fatal error lock is not poisoned");
+        if retained.is_none() {
+            *retained = Some(error);
+        }
+    }
+}
+
 #[async_trait]
 pub trait Transport: Send {
     async fn connect(config: ClientConfig) -> Result<Self>
@@ -138,10 +157,16 @@ pub(crate) trait SessionIo: Send + 'static {
     async fn close(&mut self) {}
 }
 
+struct OwnerControl {
+    fatal_error: Arc<Mutex<Option<ClientError>>>,
+    shutdown: oneshot::Receiver<()>,
+}
+
 pub(crate) struct TransportHandle {
     outgoing: mpsc::Sender<Vec<u8>>,
     incoming: mpsc::Receiver<Vec<u8>>,
     metrics: Arc<SharedMetrics>,
+    fatal_error: Arc<Mutex<Option<ClientError>>>,
     shutdown: Option<oneshot::Sender<()>>,
     owner: Option<JoinHandle<()>>,
 }
@@ -156,6 +181,7 @@ impl TransportHandle {
         let (outgoing, outgoing_rx) = mpsc::channel(QUEUE_CAPACITY);
         let (incoming_tx, incoming) = mpsc::channel(QUEUE_CAPACITY);
         let (shutdown, shutdown_rx) = oneshot::channel();
+        let fatal_error = Arc::new(Mutex::new(None));
         let owner = tokio::spawn(run_owner(
             io,
             config,
@@ -163,12 +189,16 @@ impl TransportHandle {
             Arc::clone(&metrics),
             outgoing_rx,
             incoming_tx,
-            shutdown_rx,
+            OwnerControl {
+                fatal_error: Arc::clone(&fatal_error),
+                shutdown: shutdown_rx,
+            },
         ));
         Self {
             outgoing,
             incoming,
             metrics,
+            fatal_error,
             shutdown: Some(shutdown),
             owner: Some(owner),
         }
@@ -182,12 +212,24 @@ impl TransportHandle {
             .try_send(packet.to_vec())
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => ClientError::Backpressure,
-                mpsc::error::TrySendError::Closed(_) => ClientError::Closed,
+                mpsc::error::TrySendError::Closed(_) => {
+                    self.take_fatal_error().unwrap_or(ClientError::Closed)
+                }
             })
     }
 
     pub(crate) async fn recv_ip(&mut self) -> Result<Vec<u8>> {
-        self.incoming.recv().await.ok_or(ClientError::Closed)
+        match self.incoming.recv().await {
+            Some(packet) => Ok(packet),
+            None => Err(self.take_fatal_error().unwrap_or(ClientError::Closed)),
+        }
+    }
+
+    fn take_fatal_error(&self) -> Option<ClientError> {
+        self.fatal_error
+            .lock()
+            .expect("fatal error lock is not poisoned")
+            .take()
     }
 
     pub(crate) fn metrics(&self) -> ClientMetrics {
@@ -367,8 +409,12 @@ async fn run_owner<I: SessionIo>(
     metrics: Arc<SharedMetrics>,
     mut outgoing: mpsc::Receiver<Vec<u8>>,
     incoming: mpsc::Sender<Vec<u8>>,
-    mut shutdown: oneshot::Receiver<()>,
+    control: OwnerControl,
 ) {
+    let OwnerControl {
+        fatal_error,
+        mut shutdown,
+    } = control;
     let mut active_path = config.server_addr;
     let mut pending: Option<PendingOutbound> = None;
     let mut background: Option<BackgroundHandshake> = None;
@@ -393,13 +439,19 @@ async fn run_owner<I: SessionIo>(
                 HandshakePurpose::Reconnect,
             ) {
                 Ok(handshake) => background = Some(handshake),
-                Err(_) => break,
+                Err(error) => {
+                    preserve_fatal_error(&fatal_error, error);
+                    break;
+                }
             }
         } else if connected && background.is_none() && pending.is_none() && session.rekey_due(now())
         {
             match BackgroundHandshake::new(&config.profile, active_path, HandshakePurpose::Rekey) {
                 Ok(handshake) => background = Some(handshake),
-                Err(_) => break,
+                Err(error) => {
+                    preserve_fatal_error(&fatal_error, error);
+                    break;
+                }
             }
         }
 
@@ -491,10 +543,16 @@ async fn run_owner<I: SessionIo>(
                             HandshakePurpose::Reconnect,
                         ) {
                             Ok(handshake) => background = Some(handshake),
-                            Err(_) => break,
+                            Err(error) => {
+                                preserve_fatal_error(&fatal_error, error);
+                                break;
+                            }
                         }
                     }
-                    Err(ClientError::CertificatePinMismatch | ClientError::TlsHandshake | ClientError::WebSocketHandshake) => break,
+                    Err(error) if is_fatal_transport_error(&error) => {
+                        preserve_fatal_error(&fatal_error, error);
+                        break;
+                    }
                     Err(_) => {
                         io.disconnect();
                         let delay = transport_backoff.next_delay();
@@ -511,7 +569,10 @@ async fn run_owner<I: SessionIo>(
                     let target = background.exchange.target;
                     match HandshakeExchange::new(&config.profile, target) {
                         Ok(exchange) => background.exchange = exchange,
-                        Err(_) => break,
+                        Err(error) => {
+                            preserve_fatal_error(&fatal_error, error);
+                            break;
+                        }
                     }
                     background.fresh_on_retry = false;
                 }
@@ -609,7 +670,10 @@ async fn run_owner<I: SessionIo>(
                             exchange.retried = true;
                             exchange.needs_send = true;
                         }
-                        Err(_) => break,
+                        Err(error) => {
+                            preserve_fatal_error(&fatal_error, error.into());
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -618,7 +682,10 @@ async fn run_owner<I: SessionIo>(
                 let handshake_rtt = current.exchange.started.elapsed();
                 let output = match current.exchange.handshake.finish(&buffer[..len]) {
                     Ok(output) => output,
-                    Err(_) => break,
+                    Err(error) => {
+                        preserve_fatal_error(&fatal_error, error.into());
+                        break;
+                    }
                 };
                 metrics.record_handshake_rtt(handshake_rtt);
                 if pending.take().is_some() {
@@ -635,7 +702,10 @@ async fn run_owner<I: SessionIo>(
                             session = fresh;
                             metrics.add_reconnect();
                         }
-                        Err(_) => break,
+                        Err(error) => {
+                            preserve_fatal_error(&fatal_error, error.into());
+                            break;
+                        }
                     }
                 }
                 metrics.refresh_pacing_rate(&session);
@@ -740,7 +810,10 @@ async fn run_owner<I: SessionIo>(
                         }
                     }
                     Ok(_) => {}
-                    Err(_) => break,
+                    Err(error) => {
+                        preserve_fatal_error(&fatal_error, error.into());
+                        break;
+                    }
                 }
                 let sampled_at = now();
                 if session.expire_path_telemetry(sampled_at) > 0 {

@@ -3,7 +3,7 @@ use bearnet_client_core::{
     ConnectionState, HttpsConfig, Result, Transport, TransportFactory, TransportFuture,
     TransportKind, TransportMode,
 };
-use bearnet_protocol::{IdentityKeyPair, SessionLimits};
+use bearnet_protocol::{Error as ProtocolError, IdentityKeyPair, SessionError, SessionLimits};
 use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -17,12 +17,12 @@ use tokio::sync::{mpsc, watch, Notify};
 
 const CREDENTIAL: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Event {
     Connect(TransportKind),
     Open(TransportKind, usize),
     Close(TransportKind, usize),
-    Send(usize),
+    Send(usize, Vec<u8>),
     Emit(usize),
 }
 
@@ -83,6 +83,7 @@ impl Plan {
 
 struct FakeHandle {
     incoming: mpsc::Sender<Result<Vec<u8>>>,
+    send_results: Arc<Mutex<VecDeque<Result<()>>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,8 +131,27 @@ impl FakeFactory {
     }
 
     async fn fail(&self, id: usize) {
+        self.fail_with(id, ClientError::Closed).await;
+    }
+
+    async fn fail_with(&self, id: usize, error: ClientError) {
         let sender = self.handles.lock().unwrap()[id].incoming.clone();
-        sender.send(Err(ClientError::Closed)).await.unwrap();
+        sender.send(Err(error)).await.unwrap();
+    }
+
+    fn queue_send_error(&self, id: usize, error: ClientError) {
+        let send_results = Arc::clone(&self.handles.lock().unwrap()[id].send_results);
+        send_results.lock().unwrap().push_back(Err(error));
+    }
+
+    fn sent_packets(&self) -> Vec<(usize, Vec<u8>)> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Send(id, packet) => Some((id, packet)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn position(&self, sought: Event) -> usize {
@@ -169,13 +189,18 @@ impl FakeFactory {
         for packet in plan.packets {
             incoming.try_send(Ok(packet)).unwrap();
         }
-        self.handles.lock().unwrap().push(FakeHandle { incoming });
+        let send_results = Arc::new(Mutex::new(VecDeque::new()));
+        self.handles.lock().unwrap().push(FakeHandle {
+            incoming,
+            send_results: Arc::clone(&send_results),
+        });
         self.events.lock().unwrap().push(Event::Open(kind, id));
         Ok(Box::new(FakeTransport {
             id,
             kind,
             open,
             incoming: incoming_rx,
+            send_results,
             events: Arc::clone(&self.events),
             metrics: ClientMetrics {
                 rtt: None,
@@ -214,6 +239,7 @@ struct FakeTransport {
     kind: TransportKind,
     open: Arc<AtomicBool>,
     incoming: mpsc::Receiver<Result<Vec<u8>>>,
+    send_results: Arc<Mutex<VecDeque<Result<()>>>>,
     events: Arc<Mutex<Vec<Event>>>,
     metrics: ClientMetrics,
 }
@@ -232,7 +258,13 @@ impl Transport for FakeTransport {
         if !self.open.load(Ordering::Acquire) {
             return Err(ClientError::Closed);
         }
-        self.events.lock().unwrap().push(Event::Send(self.id));
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::Send(self.id, packet.to_vec()));
+        if let Some(result) = self.send_results.lock().unwrap().pop_front() {
+            return result;
+        }
         self.metrics.bytes_out += packet.len() as u64;
         Ok(())
     }
@@ -390,7 +422,231 @@ async fn failed_transports_block_instead_of_routing_directly() {
     assert!(!factory
         .events()
         .iter()
-        .any(|event| { matches!(event, Event::Send(_) | Event::Emit(_)) }));
+        .any(|event| { matches!(event, Event::Send(..) | Event::Emit(_)) }));
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn backpressure_preserves_the_healthy_active_transport() {
+    let factory = FakeFactory::new([Plan::open(TransportKind::Udp)]);
+    let mut client = connect(TransportMode::Auto, Arc::clone(&factory))
+        .await
+        .unwrap();
+    factory.queue_send_error(0, ClientError::Backpressure);
+
+    assert!(matches!(
+        client.send_ip(b"full queue").await,
+        Err(ClientError::Backpressure)
+    ));
+    assert_eq!(client.state(), ConnectionState::UdpActive);
+    assert_eq!(factory.attempts(), [TransportKind::Udp]);
+    assert!(!factory
+        .events()
+        .contains(&Event::Close(TransportKind::Udp, 0)));
+
+    client.send_ip(b"healthy").await.unwrap();
+    assert_eq!(
+        factory.sent_packets(),
+        [(0, b"full queue".to_vec()), (0, b"healthy".to_vec())]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn empty_caller_input_preserves_the_healthy_active_transport() {
+    let factory = FakeFactory::new([Plan::open(TransportKind::Https)]);
+    let mut client = connect(TransportMode::HttpsOnly, Arc::clone(&factory))
+        .await
+        .unwrap();
+    factory.queue_send_error(0, ClientError::Session(SessionError::EmptyIpPacket));
+
+    assert!(matches!(
+        client.send_ip(&[]).await,
+        Err(ClientError::Session(SessionError::EmptyIpPacket))
+    ));
+    assert_eq!(client.state(), ConnectionState::HttpsActive);
+    assert_eq!(factory.attempts(), [TransportKind::Https]);
+    assert!(!factory
+        .events()
+        .contains(&Event::Close(TransportKind::Https, 0)));
+
+    client.send_ip(b"valid").await.unwrap();
+    assert_eq!(
+        factory.sent_packets(),
+        [(0, Vec::new()), (0, b"valid".to_vec())]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_application_send_is_never_replayed_on_the_replacement() {
+    let factory = FakeFactory::new([
+        Plan::open(TransportKind::Udp),
+        Plan::open(TransportKind::Https).with_packets([b"ready".to_vec()]),
+    ]);
+    let mut client = connect(TransportMode::Auto, Arc::clone(&factory))
+        .await
+        .unwrap();
+    factory.queue_send_error(0, ClientError::Closed);
+
+    assert!(matches!(
+        client.send_ip(b"do not replay").await,
+        Err(ClientError::Closed)
+    ));
+    assert_eq!(client.recv_ip().await.unwrap(), b"ready");
+    assert_eq!(client.state(), ConnectionState::HttpsActive);
+    client.send_ip(b"fresh packet").await.unwrap();
+
+    assert_eq!(
+        factory.sent_packets(),
+        [
+            (0, b"do not replay".to_vec()),
+            (1, b"fresh packet".to_vec())
+        ]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn later_https_only_send_retry_returns_fatal_noise_authentication() {
+    tokio::time::pause();
+    let factory = FakeFactory::new([
+        Plan::fail(TransportKind::Https),
+        Plan::fail_with(
+            TransportKind::Https,
+            ClientError::Protocol(ProtocolError::Handshake),
+        ),
+    ]);
+    let mut client = connect(TransportMode::HttpsOnly, Arc::clone(&factory))
+        .await
+        .unwrap();
+    assert_eq!(client.state(), ConnectionState::Blocked);
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let error = client.send_ip(b"retry").await.unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::Protocol(ProtocolError::Handshake)
+    ));
+    assert_eq!(client.state(), ConnectionState::Closed);
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Https, TransportKind::Https]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn later_https_only_receive_retry_returns_fatal_noise_authentication() {
+    tokio::time::pause();
+    let factory = FakeFactory::new([
+        Plan::fail(TransportKind::Https),
+        Plan::fail_with(
+            TransportKind::Https,
+            ClientError::Protocol(ProtocolError::Handshake),
+        ),
+    ]);
+    let mut client = connect(TransportMode::HttpsOnly, Arc::clone(&factory))
+        .await
+        .unwrap();
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let error = tokio::time::timeout(Duration::from_secs(1), client.recv_ip())
+        .await
+        .expect("fatal Noise retry was not returned")
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::Protocol(ProtocolError::Handshake)
+    ));
+    assert_eq!(client.state(), ConnectionState::Closed);
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Https, TransportKind::Https]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn noise_fatal_latch_blocks_https_after_recovered_udp_fails() {
+    tokio::time::pause();
+    let factory = FakeFactory::new([
+        Plan::fail(TransportKind::Udp),
+        Plan::fail_with(
+            TransportKind::Https,
+            ClientError::Protocol(ProtocolError::Handshake),
+        ),
+        Plan::open(TransportKind::Udp),
+        Plan::open(TransportKind::Udp),
+    ]);
+    let mut client = connect(TransportMode::Auto, Arc::clone(&factory))
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(250)).await;
+    client.send_ip(b"udp recovery").await.unwrap();
+    assert_eq!(client.state(), ConnectionState::UdpActive);
+
+    factory.queue_send_error(0, ClientError::Closed);
+    assert!(client.send_ip(b"udp failure").await.is_err());
+    assert_eq!(client.state(), ConnectionState::Blocked);
+    tokio::time::advance(Duration::from_millis(250)).await;
+    client.send_ip(b"udp only retry").await.unwrap();
+
+    assert_eq!(client.state(), ConnectionState::UdpActive);
+    assert_eq!(
+        factory.attempts(),
+        [
+            TransportKind::Udp,
+            TransportKind::Https,
+            TransportKind::Udp,
+            TransportKind::Udp
+        ]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_runtime_https_fatal_is_returned_before_udp_recovery() {
+    let factory = FakeFactory::new([
+        Plan::fail(TransportKind::Udp),
+        Plan::open(TransportKind::Https),
+        Plan::open(TransportKind::Udp).with_packets([b"udp recovered".to_vec()]),
+    ]);
+    let mut client = connect(TransportMode::Auto, Arc::clone(&factory))
+        .await
+        .unwrap();
+    factory
+        .fail_with(0, ClientError::CertificatePinMismatch)
+        .await;
+
+    let error = client.recv_ip().await.unwrap_err();
+    assert!(matches!(error, ClientError::CertificatePinMismatch));
+    assert_eq!(client.state(), ConnectionState::Reconnecting);
+    assert_eq!(client.recv_ip().await.unwrap(), b"udp recovered");
+    assert_eq!(client.state(), ConnectionState::UdpActive);
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Udp, TransportKind::Https, TransportKind::Udp]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn https_only_runtime_fatal_is_returned_without_reconnecting() {
+    let factory = FakeFactory::new([Plan::open(TransportKind::Https)]);
+    let mut client = connect(TransportMode::HttpsOnly, Arc::clone(&factory))
+        .await
+        .unwrap();
+    factory.queue_send_error(0, ClientError::WebSocketHandshake);
+
+    let error = client.send_ip(b"fatal").await.unwrap_err();
+    assert!(matches!(error, ClientError::WebSocketHandshake));
+    assert!(matches!(
+        client.send_ip(b"must not reconnect").await,
+        Err(ClientError::Closed)
+    ));
+    assert_eq!(client.state(), ConnectionState::Closed);
+    assert_eq!(factory.attempts(), [TransportKind::Https]);
     client.close().await;
 }
 
