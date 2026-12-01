@@ -6,7 +6,8 @@ use bearnet_client_core::{
 };
 use bearnet_protocol::{
     ClientHello, CookieIssuer, CookiePolicy, DataFrame, HandshakeStep, IdentityKeyPair, ProfileId,
-    ProfileRegistry, PublicKey, ServerHandshake, ServerHello, Session, SessionEvent, SessionLimits,
+    ProfileRegistry, PublicKey, ServerHandshake, ServerHello, Session, SessionError, SessionEvent,
+    SessionLimits,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderValue, StatusCode};
@@ -332,6 +333,7 @@ async fn activate_and_reply(
                 }
             }
             Ok(_) => {}
+            Err(SessionError::WrongSessionId) => continue,
             Err(error) => panic!("cannot activate transport proof: {error}"),
         }
     }
