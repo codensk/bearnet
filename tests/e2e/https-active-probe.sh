@@ -135,8 +135,18 @@ assert_decoy_response wrong-nonce "$PRIVATE_PATH" "$TOKEN" GET \
 assert_decoy_response missing-nonce "$PRIVATE_PATH" "$TOKEN" GET \
     'Upgrade: websocket' 'Connection: Upgrade' 'Sec-WebSocket-Version: 13' \
     'Sec-WebSocket-Protocol: bearnet.v1'
-assert_decoy_response wrong-upgrade "$PRIVATE_PATH" "$TOKEN" GET \
+assert_decoy_response missing-upgrade "$PRIVATE_PATH" "$TOKEN" GET \
     'Connection: Upgrade' 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+    'Sec-WebSocket-Version: 13' 'Sec-WebSocket-Protocol: bearnet.v1'
+assert_decoy_response wrong-upgrade "$PRIVATE_PATH" "$TOKEN" GET \
+    'Upgrade: h2c' 'Connection: Upgrade' 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+    'Sec-WebSocket-Version: 13' 'Sec-WebSocket-Protocol: bearnet.v1'
+assert_decoy_response missing-connection "$PRIVATE_PATH" "$TOKEN" GET \
+    'Upgrade: websocket' 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+    'Sec-WebSocket-Version: 13' 'Sec-WebSocket-Protocol: bearnet.v1'
+assert_decoy_response wrong-connection "$PRIVATE_PATH" "$TOKEN" GET \
+    'Upgrade: websocket' 'Connection: keep-alive' \
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
     'Sec-WebSocket-Version: 13' 'Sec-WebSocket-Protocol: bearnet.v1'
 
 BEARNET_RAW_FRONTEND_CERT=$FRONTEND_CERT \
