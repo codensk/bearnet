@@ -1,4 +1,4 @@
-use bearnet_client_core::{ClientError, UdpClient};
+use bearnet_client_core::{BearNetClient, ClientError, UdpClient};
 use std::{collections::VecDeque, future::Future, io, time::Duration};
 use tokio::time::{sleep, Instant};
 
@@ -37,6 +37,19 @@ impl TunnelClient for UdpClient {
 
     fn recv_ip(&mut self) -> impl Future<Output = Result<Vec<u8>, ClientError>> + Send + '_ {
         UdpClient::recv_ip(self)
+    }
+}
+
+impl TunnelClient for BearNetClient {
+    fn send_ip<'a>(
+        &'a mut self,
+        packet: &'a [u8],
+    ) -> impl Future<Output = Result<(), ClientError>> + Send + 'a {
+        BearNetClient::send_ip(self, packet)
+    }
+
+    fn recv_ip(&mut self) -> impl Future<Output = Result<Vec<u8>, ClientError>> + Send + '_ {
+        BearNetClient::recv_ip(self)
     }
 }
 

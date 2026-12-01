@@ -6,6 +6,21 @@
 
 The checked-in `tests/load/udp-100.toml` is a 15-second namespace smoke configuration. It uses 100 profiles, MTU 1280 bytes, one stream per profile, 10,000,000 offered bits/s in aggregate, and `Noise_IK_25519_ChaChaPoly_BLAKE2s`. Duration, profiles, streams, and offered load are read from validated TOML. Explicit CLI duration/profile overrides must match it; there is no independent environment rate override. The per-stream iperf3 rate is `offered_bits_per_second / (profiles × streams)` and must divide exactly.
 
+## HTTPS transport measurements
+
+`tests/e2e/https-vpn.sh` records the direct-routed and HTTPS-only iperf3 results separately and reports ping loss/RTT separately from TCP retransmissions. The HTTPS path includes TLS 1.3, Caddy, WebSocket framing, the gateway relay, and the existing UDP data plane. TCP-over-TCP and WebSocket/TCP head-of-line blocking can reduce throughput or increase latency, especially under loss.
+
+HTTPS results describe only the disposable namespace run and are never compared as equivalent to UDP or presented as satisfying the formal 1 Gbit/s target. That target remains UDP-specific and still requires the distributed, real-hardware procedure below. `BEARNET_IPERF_DURATION=1` is for development only; recorded acceptance measurements use the default 10 seconds.
+
+The verified Task 6 Ubuntu 24.04 x86_64 run used Rust 1.100.1, Caddy 2.10.2, and a disposable privileged Docker container for namespace isolation:
+
+| Path | Sender interval | Receiver interval | Sender bitrate | Receiver bitrate | TCP retransmissions |
+| --- | --- | --- | ---: | ---: | ---: |
+| Direct routed | 10.00 s | 10.00 s | 30.9 Gbit/s | 30.9 Gbit/s | 272 |
+| HTTPS-only tunnel | 10.00 s | 10.60 s | 10.3 Mbit/s | 7.98 Mbit/s | 0 |
+
+The subsequent five-packet IPv4 check had 0% loss and `3.821/19.686/81.593/30.957 ms` min/average/max/mdev RTT. This was a post-iperf check, not an under-load RTT claim. The direct run's 272 retransmissions and the HTTPS run's zero retransmissions are reported separately from ICMP loss. Exact output is retained in the Task 6 report evidence.
+
 ## Profile generation and artifact separation
 
 From the repository root:

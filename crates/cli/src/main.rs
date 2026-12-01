@@ -1,5 +1,8 @@
 use bearnet_cli::{drive_tunnel, DriveError};
-use bearnet_client_core::{ClientConfig, ClientError, ClientProfile, TransportMode, UdpClient};
+use bearnet_client_core::{
+    BearNetClient, ClientConfig, ClientError, ClientProfile, HttpsConfig, HttpsConfigError,
+    TransportMode,
+};
 use bearnet_protocol::{IdentityKeyPair, PublicKey, SessionLimits};
 use serde::Deserialize;
 use std::{
@@ -16,7 +19,8 @@ const PROFILE_VERSION: u32 = 1;
 const MAX_PROFILE_SIZE: u64 = 1024 * 1024;
 const MIN_MTU: u32 = 1280;
 const MAX_MTU: u32 = 65_517;
-const USAGE: &str = "usage: bearnet-cli connect --profile <path> --tun <name>";
+const USAGE: &str =
+    "usage: bearnet-cli connect --profile <path> --tun <name> [--mode auto|https-only|udp-only]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +30,14 @@ struct ProfileFile {
     identity_private_key: String,
     server_public_key: String,
     udp_endpoint: String,
+    #[serde(default)]
+    https_endpoint: Option<String>,
+    #[serde(default)]
+    websocket_path: Option<String>,
+    #[serde(default)]
+    https_credential: Option<String>,
+    #[serde(default)]
+    certificate_sha256: Option<String>,
     tunnel_ips: Vec<IpAddr>,
     mtu: u32,
 }
@@ -33,6 +45,7 @@ struct ProfileFile {
 struct ConnectOptions {
     profile: PathBuf,
     tun: String,
+    mode: TransportMode,
 }
 
 #[derive(Debug)]
@@ -46,6 +59,8 @@ enum CliError {
     InvalidMtu,
     InvalidIdentity,
     InvalidServerKey,
+    IncompleteHttps,
+    Https(HttpsConfigError),
     Tun(io::Error),
     Client(ClientError),
 }
@@ -70,6 +85,8 @@ impl fmt::Display for CliError {
             Self::InvalidServerKey => {
                 formatter.write_str("server public key is not a 32-byte hex key")
             }
+            Self::IncompleteHttps => formatter.write_str("HTTPS settings are incomplete"),
+            Self::Https(error) => error.fmt(formatter),
             Self::Tun(error) => write!(formatter, "cannot open TUN device: {error}"),
             Self::Client(error) => write!(formatter, "connection failed: {error}"),
         }
@@ -110,6 +127,7 @@ fn parse_connect(arguments: Vec<OsString>) -> Result<Option<ConnectOptions>, Cli
     }
     let mut profile = None;
     let mut tun = None;
+    let mut mode = None;
     let mut arguments = arguments.into_iter().skip(1);
     while let Some(flag) = arguments.next() {
         let value = arguments.next().ok_or(CliError::Usage)?;
@@ -118,12 +136,17 @@ fn parse_connect(arguments: Vec<OsString>) -> Result<Option<ConnectOptions>, Cli
             Some("--tun") if tun.is_none() => {
                 tun = Some(value.into_string().map_err(|_| CliError::Usage)?);
             }
+            Some("--mode") if mode.is_none() => {
+                let value = value.into_string().map_err(|_| CliError::Usage)?;
+                mode = Some(value.parse().map_err(|_| CliError::Usage)?);
+            }
             _ => return Err(CliError::Usage),
         }
     }
     Ok(Some(ConnectOptions {
         profile: profile.ok_or(CliError::Usage)?,
         tun: tun.ok_or(CliError::Usage)?,
+        mode: mode.unwrap_or(TransportMode::UdpOnly),
     }))
 }
 
@@ -144,7 +167,7 @@ fn decode_key(value: &str, identity: bool) -> Result<[u8; 32], CliError> {
     })
 }
 
-fn load_profile(path: &Path) -> Result<(ClientConfig, u32), CliError> {
+fn load_profile(path: &Path, mode: TransportMode) -> Result<(ClientConfig, u32), CliError> {
     let file = fs::File::open(path).map_err(|error| CliError::ProfileIo {
         path: path.to_path_buf(),
         error,
@@ -173,6 +196,38 @@ fn load_profile(path: &Path) -> Result<(ClientConfig, u32), CliError> {
         .udp_endpoint
         .parse()
         .map_err(|_| CliError::InvalidEndpoint)?;
+    let https_present = profile.https_endpoint.is_some()
+        || profile.websocket_path.is_some()
+        || profile.https_credential.is_some()
+        || profile.certificate_sha256.is_some();
+    let https_complete = profile.https_endpoint.is_some()
+        && profile.websocket_path.is_some()
+        && profile.https_credential.is_some();
+    if (https_present && !https_complete) || (mode != TransportMode::UdpOnly && !https_complete) {
+        return Err(CliError::IncompleteHttps);
+    }
+    let https = if https_complete {
+        Some(
+            HttpsConfig::new(
+                profile
+                    .https_endpoint
+                    .as_deref()
+                    .expect("complete HTTPS endpoint"),
+                profile
+                    .websocket_path
+                    .as_deref()
+                    .expect("complete HTTPS path"),
+                profile
+                    .https_credential
+                    .as_deref()
+                    .expect("complete HTTPS credential"),
+                profile.certificate_sha256.as_deref(),
+            )
+            .map_err(CliError::Https)?,
+        )
+    } else {
+        None
+    };
     let identity =
         IdentityKeyPair::from_private(decode_key(&profile.identity_private_key, true)?.to_vec())
             .map_err(|_| CliError::InvalidIdentity)?;
@@ -184,8 +239,8 @@ fn load_profile(path: &Path) -> Result<(ClientConfig, u32), CliError> {
                 server_public_key,
             },
             server_addr,
-            mode: TransportMode::UdpOnly,
-            https: None,
+            mode,
+            https,
             limits: SessionLimits::default(),
         },
         profile.mtu,
@@ -323,9 +378,9 @@ impl bearnet_cli::TunnelDevice for TunDevice {
 }
 
 async fn connect(options: ConnectOptions) -> Result<(), CliError> {
-    let (config, mtu) = load_profile(&options.profile)?;
+    let (config, mtu) = load_profile(&options.profile, options.mode)?;
     let device = TunDevice::open(&options.tun, mtu)?;
-    let mut client = UdpClient::connect(config).await?;
+    let mut client = BearNetClient::connect(config).await?;
     let result = drive_tunnel(&device, &mut client, async {
         let _ = tokio::signal::ctrl_c().await;
     })

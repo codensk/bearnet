@@ -56,6 +56,16 @@ fn profile(endpoint: &str, mtu: u32, private_key: &str) -> String {
     .to_string()
 }
 
+fn https_profile(private_key: &str, credential: &str) -> String {
+    let mut profile: Value =
+        serde_json::from_str(&profile("10.100.0.2:51820", 1280, private_key)).unwrap();
+    profile["https_endpoint"] = json!("https://10.100.0.2:443");
+    profile["websocket_path"] = json!("/private-relay-marker");
+    profile["https_credential"] = json!(credential);
+    profile["certificate_sha256"] = json!(hex::encode([0x42; 32]));
+    profile.to_string()
+}
+
 fn run_cli(arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_bearnet-cli"))
         .args(arguments)
@@ -185,6 +195,91 @@ fn unknown_profile_fields_are_rejected_and_redacted() {
     ]);
 
     assert_redacted_failure(&output, &private_key, "profile JSON");
+}
+
+#[test]
+fn transport_modes_accept_compatible_profiles_without_leaking_secrets() {
+    let directory = TestDir::new();
+    let private_key = generated_key();
+    let credential = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    let https = directory.write("https.bearnet", &https_profile(&private_key, credential));
+    let udp = directory.write(
+        "udp.bearnet",
+        &profile("10.100.0.2:51820", 1280, &private_key),
+    );
+
+    for (mode, path) in [("https-only", &https), ("auto", &https), ("udp-only", &udp)] {
+        let output = run_cli(&[
+            "connect",
+            "--profile",
+            path.to_str().unwrap(),
+            "--tun",
+            "invalid/name",
+            "--mode",
+            mode,
+        ]);
+        let text = output_text(&output);
+        assert!(!output.status.success(), "unexpected success: {text}");
+        assert!(
+            text.contains("cannot open TUN device"),
+            "{mode} did not accept its profile: {text}"
+        );
+        assert!(!text.contains(&private_key), "private key leaked: {text}");
+        assert!(!text.contains(credential), "credential leaked: {text}");
+        assert!(
+            !text.contains("private-relay-marker"),
+            "private path leaked: {text}"
+        );
+    }
+}
+
+#[test]
+fn https_mode_rejects_invalid_credentials_without_leaking_material() {
+    let directory = TestDir::new();
+    let private_key = generated_key();
+    let credential = "invalid-bearer-material-that-must-not-be-logged";
+    let path = directory.write(
+        "invalid-https.bearnet",
+        &https_profile(&private_key, credential),
+    );
+    let output = run_cli(&[
+        "connect",
+        "--profile",
+        path.to_str().unwrap(),
+        "--tun",
+        "invalid/name",
+        "--mode",
+        "https-only",
+    ]);
+
+    assert_redacted_failure(&output, &private_key, "HTTPS credential");
+    let text = output_text(&output);
+    assert!(!text.contains(credential), "credential leaked: {text}");
+    assert!(
+        !text.contains("private-relay-marker"),
+        "private path leaked: {text}"
+    );
+}
+
+#[test]
+fn auto_mode_requires_complete_https_settings_without_leaking_material() {
+    let directory = TestDir::new();
+    let private_key = generated_key();
+    let path = directory.write(
+        "incomplete-https.bearnet",
+        &profile("10.100.0.2:51820", 1280, &private_key),
+    );
+    let output = run_cli(&[
+        "connect",
+        "--profile",
+        path.to_str().unwrap(),
+        "--tun",
+        "invalid/name",
+        "--mode",
+        "auto",
+    ]);
+
+    assert_redacted_failure(&output, &private_key, "HTTPS settings are incomplete");
 }
 
 fn run_netns(body: &str, private_key: &str) -> Output {

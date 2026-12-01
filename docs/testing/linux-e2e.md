@@ -1,4 +1,4 @@
-# Real Linux UDP tunnel test
+# Real Linux UDP and HTTPS tunnel tests
 
 `tests/e2e/udp-vpn.sh` exercises the `bearnet-cli` and `bearnet-server` binaries with real Linux TUN devices and network namespaces. It does not emulate IP packets in userspace.
 
@@ -17,6 +17,32 @@ The test performs the following checks:
 - Predictable private DER/config/profile URLs must return HTTP 404; the document root contains only `index.html`.
 
 The baseline and tunnel numbers describe only this disposable namespace topology. They are not a production throughput result and do not verify the later 100-profile, 1 Gbit/s, 15-minute target. The measured forward/reverse diagnosis, subsequent baseline, and reproducible load harness are documented in `performance.md`.
+
+## HTTPS tunnel and active probes
+
+`tests/e2e/https-vpn.sh` uses the same real TUN, namespace, capture, and Internet-endpoint controls, with Caddy TLS 1.3 on TCP/443 and the real WebSocket gateway relaying to the existing UDP data plane. The checked-in `tests/e2e/lib/decoy-server.rs` fixture supplies a synthetic TLS decoy and its identical loopback-only plaintext variant for the gateway's decoy client. The plaintext listener exists only inside the disposable server namespace; production decoy verification is not disabled.
+
+The CLI accepts `--mode auto`, `--mode https-only`, and `--mode udp-only` and defaults to `udp-only` for compatibility with existing profiles. HTTPS profiles add `https_endpoint`, `websocket_path`, `https_credential`, and optional `certificate_sha256`. The endpoint/path/credential fields are required together for Auto and HTTPS-only and whenever any HTTPS field is present. The credential is standard base64 for at least 32 random bytes; the pin is the 32-byte SHA-256 digest in hex. Errors and logs never include credentials, private keys, or the private WebSocket path.
+
+Build and run as root on the disposable Linux host:
+
+```bash
+cargo build --workspace
+shellcheck tests/e2e/https-vpn.sh tests/e2e/https-active-probe.sh
+bash tests/e2e/lib/capture_tests.sh
+sudo tests/e2e/https-vpn.sh
+sudo tests/e2e/https-active-probe.sh
+```
+
+Caddy 2 must be installed on `PATH` in addition to the native prerequisites below. The full HTTPS script runs HTTPS-only and Auto scenarios. Auto uses an unavailable client UDP endpoint while the gateway retains the real UDP upstream, so recovery cannot silently move the marked HTTPS exchanges back to UDP. Each scenario proves the direct-leak filter before asserting zero leaks, then stops both the UDP server and HTTPS gateway and verifies that ping and HTTP fail without direct traffic.
+
+`tests/e2e/https-active-probe.sh` runs standalone through `https-vpn.sh --probe-only`; the full script also invokes the same probes against its live HTTPS-only topology. Browser-like requests, wrong/missing credentials, random paths, wrong methods/subprotocols/nonces/upgrades, and authenticated malformed frames are covered. Every unauthenticated request must match the direct decoy's literal `200`/`decoy-ok` body and safe headers. A synthetic marked log proves that the redaction detector can fail before the real logs are checked.
+
+The frontend uses an exact leaf-certificate pin. Its private CA/certificate material and the decoy certificate are passed only to the owning test process through `--cacert` or `SSL_CERT_FILE`; no system trust store, production verification setting, or TLS secret log is changed. BearNet frame-shape and route-error unit controls remain in `capture_tests.sh`. Live HTTPS captures validate bidirectional TCP payloads on port 443, reject other outer IPv4 traffic and direct IPv6, require readiness/zero-drop diagnostics, and reject cleartext without decrypting TLS or logging keys.
+
+The HTTPS-only scenario sources `tests/e2e/.runtime/env` and runs `iperf3 -c "$BEARNET_TEST_ENDPOINT" -t 10` inside the client namespace. It prints separate direct-routed and HTTPS measurements plus ping loss/RTT. The endpoint file is a harness handoff, not a host command after namespace cleanup. Work directories, certificates, private profiles, fixture targets, logs, captures, processes, and namespaces are removed on exit; the nonsecret endpoint handoff remains until the runtime directory is removed.
+
+For a shorter development iteration only, `BEARNET_IPERF_DURATION=1` applies to both direct and HTTPS iperf3 runs. Acceptance runs use the default 10 seconds. HTTPS measurements are separate from UDP and never establish the UDP-specific formal 1 Gbit/s target.
 
 ## Native Linux
 
