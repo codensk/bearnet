@@ -402,6 +402,10 @@ impl Transport for HttpsTransport {
         HttpsTransport::metrics(self)
     }
 
+    fn take_fatal_error(&mut self) -> Option<ClientError> {
+        self.handle.take_fatal_error()
+    }
+
     async fn close(self: Box<Self>) {
         HttpsTransport::close(*self).await;
     }

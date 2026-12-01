@@ -284,6 +284,23 @@ impl Transport for FakeTransport {
         self.metrics
     }
 
+    fn take_fatal_error(&mut self) -> Option<ClientError> {
+        while let Ok(received) = self.incoming.try_recv() {
+            if let Err(error) = received {
+                if matches!(
+                    &error,
+                    ClientError::Protocol(ProtocolError::Handshake)
+                        | ClientError::TlsHandshake
+                        | ClientError::WebSocketHandshake
+                        | ClientError::CertificatePinMismatch
+                ) {
+                    return Some(error);
+                }
+            }
+        }
+        None
+    }
+
     async fn close(self: Box<Self>) {
         if self.open.swap(false, Ordering::AcqRel) {
             self.events
@@ -627,6 +644,68 @@ async fn auto_runtime_https_fatal_is_returned_before_udp_recovery() {
     assert_eq!(
         factory.attempts(),
         [TransportKind::Udp, TransportKind::Https, TransportKind::Udp]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn simultaneous_https_fatal_and_udp_candidate_never_activates_candidate() {
+    tokio::time::pause();
+    let udp_gate = Arc::new(Notify::new());
+    let factory = FakeFactory::new([
+        Plan::fail(TransportKind::Udp),
+        Plan::open(TransportKind::Https),
+        Plan::gated(TransportKind::Udp, Arc::clone(&udp_gate))
+            .with_packets([b"must not escape candidate".to_vec()]),
+        Plan::open(TransportKind::Udp),
+        Plan::open(TransportKind::Udp),
+    ]);
+    let mut client = connect(TransportMode::Auto, Arc::clone(&factory))
+        .await
+        .unwrap();
+    factory.emit(0, b"start recovery").await;
+    tokio::time::advance(Duration::from_millis(250)).await;
+    assert_eq!(client.recv_ip().await.unwrap(), b"start recovery");
+    assert_eq!(client.state(), ConnectionState::HttpsActive);
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Udp, TransportKind::Https, TransportKind::Udp]
+    );
+
+    factory
+        .fail_with(0, ClientError::CertificatePinMismatch)
+        .await;
+    udp_gate.notify_one();
+    let error = client.recv_ip().await.unwrap_err();
+    assert!(matches!(error, ClientError::CertificatePinMismatch));
+    assert_eq!(client.state(), ConnectionState::Blocked);
+    assert!(!factory.events().contains(&Event::Emit(1)));
+    assert!(factory
+        .events()
+        .contains(&Event::Close(TransportKind::Https, 0)));
+    assert!(factory
+        .events()
+        .contains(&Event::Close(TransportKind::Udp, 1)));
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    client.send_ip(b"fresh udp").await.unwrap();
+    assert_eq!(client.state(), ConnectionState::UdpActive);
+    factory.queue_send_error(2, ClientError::Closed);
+    assert!(client.send_ip(b"udp failure").await.is_err());
+    assert_eq!(client.state(), ConnectionState::Blocked);
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    client.send_ip(b"udp remains latched").await.unwrap();
+    assert_eq!(client.state(), ConnectionState::UdpActive);
+    assert_eq!(
+        factory.attempts(),
+        [
+            TransportKind::Udp,
+            TransportKind::Https,
+            TransportKind::Udp,
+            TransportKind::Udp,
+            TransportKind::Udp
+        ]
     );
     client.close().await;
 }

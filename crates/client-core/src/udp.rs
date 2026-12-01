@@ -1,7 +1,7 @@
 use crate::{
     metrics::SharedMetrics,
     transport::{perform_handshake, SessionIo, TransportHandle, TransportKind},
-    ClientConfig, ClientMetrics, Result, Transport,
+    ClientConfig, ClientError, ClientMetrics, Result, Transport,
 };
 use async_trait::async_trait;
 use bearnet_protocol::Session;
@@ -68,6 +68,10 @@ impl Transport for UdpTransport {
 
     fn metrics(&self) -> ClientMetrics {
         UdpTransport::metrics(self)
+    }
+
+    fn take_fatal_error(&mut self) -> Option<ClientError> {
+        self.handle.take_fatal_error()
     }
 
     async fn close(self: Box<Self>) {

@@ -129,6 +129,11 @@ pub trait Transport: Send {
 
     fn metrics(&self) -> ClientMetrics;
 
+    #[doc(hidden)]
+    fn take_fatal_error(&mut self) -> Option<ClientError> {
+        None
+    }
+
     async fn close(self: Box<Self>);
 }
 
@@ -225,7 +230,7 @@ impl TransportHandle {
         }
     }
 
-    fn take_fatal_error(&self) -> Option<ClientError> {
+    pub(crate) fn take_fatal_error(&self) -> Option<ClientError> {
         self.fatal_error
             .lock()
             .expect("fatal error lock is not poisoned")
