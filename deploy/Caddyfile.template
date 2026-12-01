@@ -3,9 +3,7 @@
 	auto_https disable_redirects
 	log {
 		format filter {
-			request>headers>Authorization delete
-			request>headers>Proxy-Authorization delete
-			request>headers>Cookie delete
+			request>headers delete
 			resp_headers>Set-Cookie delete
 			request>uri replace "[redacted]"
 			wrap json

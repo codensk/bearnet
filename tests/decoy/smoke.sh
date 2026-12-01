@@ -73,7 +73,8 @@ openssl req -x509 -newkey rsa:2048 -sha256 -days 1 -nodes \
 python3 "$SCRIPT_DIR/helpers/decoy_server.py" \
     --certificate "$FIXTURE_CERT" --key "$FIXTURE_KEY" \
     --port-file "$FIXTURE_PORT_FILE" &
-PIDS+=("$!")
+DECOY_PID=$!
+PIDS+=("$DECOY_PID")
 for _ in $(seq 1 100); do
     [[ -s $FIXTURE_PORT_FILE ]] && break
     sleep 0.05
@@ -306,14 +307,31 @@ if curl --silent --fail --max-time 2 "http://localhost:$CADDY_PORT/" >/dev/null 
 fi
 kill "$GATEWAY_PID"
 wait "$GATEWAY_PID" 2>/dev/null || true
-curl --silent --max-time 15 --cacert "$FRONTEND_CERT" \
-    --request POST --header "Authorization: Bearer $TOKEN" --output /dev/null \
-    "$FRONTEND_URL$PRIVATE_PATH?profile=log-marker"
+GATEWAY_ERROR_STATUS=$(curl --silent --max-time 15 --cacert "$FRONTEND_CERT" \
+    --request POST --header "Authorization: Bearer $TOKEN" \
+    --header "Referer: https://frontend$PRIVATE_PATH?profile=gateway-referer-marker" \
+    --output /dev/null --write-out '%{http_code}' \
+    "$FRONTEND_URL$PRIVATE_PATH?profile=gateway-referer-marker")
+[[ $GATEWAY_ERROR_STATUS == 502 ]]
+if grep -Fqe 'gateway-referer-marker' "$WORK_DIR/caddy.log" || \
+    grep -Fqe '"headers"' "$WORK_DIR/caddy.log"; then
+    printf '[smoke] Caddy logged gateway-error request headers\n' >&2
+    exit 1
+fi
+
+kill "$DECOY_PID"
+wait "$DECOY_PID" 2>/dev/null || true
+DECOY_ERROR_STATUS=$(curl --silent --max-time 15 --cacert "$FRONTEND_CERT" \
+    --header "Authorization: Bearer $TOKEN" \
+    --header "Referer: https://frontend$PRIVATE_PATH?profile=decoy-referer-marker" \
+    --output /dev/null --write-out '%{http_code}' "$FRONTEND_URL/ordinary")
+[[ $DECOY_ERROR_STATUS == 502 ]]
 if grep -Fqe "$TOKEN" "$WORK_DIR/caddy.log" || \
     grep -Fqe "$PRIVATE_PATH" "$WORK_DIR/caddy.log" || \
-    grep -Fqe 'log-marker' "$WORK_DIR/caddy.log" || \
+    grep -Fqe 'decoy-referer-marker' "$WORK_DIR/caddy.log" || \
+    grep -Fqe '"headers"' "$WORK_DIR/caddy.log" || \
     grep -iqe 'Authorization' "$WORK_DIR/caddy.log"; then
-    printf '[smoke] Caddy logged private request data after an upstream failure\n' >&2
+    printf '[smoke] Caddy logged decoy-error request headers\n' >&2
     exit 1
 fi
 

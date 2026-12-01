@@ -48,6 +48,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/redirect-relative":
             self.respond(302, headers=(("Location", "/relative-target"),))
             return
+        if path == "/redirect-backslash-network":
+            self.respond(302, headers=(("Location", "\\\\evil.example/x"),))
+            return
+        if path == "/redirect-slash-backslash":
+            self.respond(302, headers=(("Location", "/\\evil.example/x"),))
+            return
         if path == "/hop":
             self.respond(
                 200,
@@ -95,6 +101,55 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/forbidden":
             self.respond(403, b"forbidden")
+            return
+        if path == "/not-modified":
+            self.respond(304)
+            return
+        if path == "/missing.png":
+            self.respond(404, b"missing")
+            return
+        if path == "/site":
+            self.respond(
+                200,
+                b'<script src="/assets/app.js"></script>'
+                b'<link rel="stylesheet" href="/assets/site.css">'
+                b'<img src="/assets/logo.png">',
+                (("Content-Type", "text/html; charset=utf-8"),),
+            )
+            return
+        if path == "/broken-resource":
+            self.respond(
+                200,
+                b'<img src="/missing.png">',
+                (("Content-Type", "text/html"),),
+            )
+            return
+        if path == "/resource-redirect":
+            self.respond(
+                200,
+                b'<script src="/redirect-relative"></script>',
+                (("Content-Type", "text/html"),),
+            )
+            return
+        if path == "/external-resources":
+            self.respond(
+                200,
+                b'<script src="http://127.0.0.1:1/external.js"></script>'
+                b'<link rel="stylesheet" href="#styles">'
+                b'<link rel="stylesheet" href="mailto:admin@example.invalid">'
+                b'<img src="data:image/png;base64,AA==">',
+                (("Content-Type", "text/html"),),
+            )
+            return
+        if path == "/capped-resources":
+            resources = "".join(
+                f'<img src="/assets/{index}.png">' for index in range(10)
+            ) + '<img src="/missing.png">'
+            self.respond(
+                200,
+                resources.encode(),
+                (("Content-Type", "text/html"),),
+            )
             return
         if path == "/request-info":
             authorization = "present" if "Authorization" in self.headers else "absent"

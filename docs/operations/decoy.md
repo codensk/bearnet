@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `BEARNET_DOMAIN` | DNS name for automatic ACME; empty selects no-domain mode | Empty |
 | `BEARNET_HTTPS_PORT` | Public HTTPS listener | `443` |
-| `BEARNET_GATEWAY_ADDR` | Existing Task 2 plaintext HTTP gateway, as `host:port` or `http://host:port` | Required |
+| `BEARNET_GATEWAY_ADDR` | Existing Task 2 plaintext HTTP gateway on numeric IPv4 `127/8` or IPv6 `[::1]`, with optional `http://` | Required |
 | `BEARNET_WEBSOCKET_PATH` | Exact private gateway path, without a query or fragment | Required |
 | `BEARNET_DECOY_URL` | HTTPS origin only; paths, queries, fragments, userinfo, and plaintext HTTP are rejected | Required |
 | `BEARNET_ADMIN_PORT` | Reserved loopback port for the future control service | `8443` |
@@ -38,18 +38,20 @@ Only the exact `BEARNET_WEBSOCKET_PATH` is sent to `BEARNET_GATEWAY_ADDR`. The e
 
 The decoy proxy preserves the request method and target, streams request and response bodies without configured buffering, does not follow redirects, and uses the upstream Host and TLS SNI. It removes `Authorization` and `Proxy-Authorization` before contacting the decoy. Caddy's reverse proxy removes standard and connection-nominated hop-by-hop headers. VPN and future admin responses are marked non-cacheable.
 
-Access logs are discarded rather than recording private paths or credentials. Caddy's application logger deletes authorization/cookie fields and replaces every request URI so upstream errors retain useful diagnostics without private paths or profile queries. Do not enable Caddy `log_credentials`, debug request dumps, or TLS secret logging. The frontend never disables upstream TLS verification and does not forge certificates, use domain fronting, or bypass target restrictions.
+Access logs are discarded rather than recording private paths or credentials. Caddy's application logger deletes the complete request-header map and response Set-Cookie fields and replaces every request URI, so gateway and decoy upstream errors retain useful diagnostics without Referer or other headers leaking private paths or profile queries. Do not enable Caddy `log_credentials`, debug request dumps, or TLS secret logging. The frontend never disables upstream TLS verification and does not forge certificates, use domain fronting, or bypass target restrictions.
 
 `admin.snippet` only defines the future loopback admin routing and no-store/no-access-log contract. It is not invoked by `Caddyfile.template`: no admin listener, control backend, authentication integration, or public admin route exists in this task. A later control-plane implementation must invoke it only on its separate TLS-protected port, never on a decoy path.
 
 ## Decoy suitability preflight
 
-Run `scripts/check-decoy.sh <url>` before selecting an origin. It makes one bounded HTTPS GET, does not follow redirects or use an environment proxy, validates the normal system TLS chain, and streams response data to `/dev/null` instead of retaining the body.
+Run `scripts/check-decoy.sh <url>` before selecting an origin. Curl always receives `-q` first in both root and resource checks, so a user's `.curlrc` cannot enable insecure TLS or redirect following. The root HTTPS GET is bounded to five seconds and 16 MiB in a private temporary directory; redirects are not followed, environment proxies are not used, and normal TLS verification is mandatory.
+
+For an HTML root, Python 3's standard-library parser reads at most 2 MiB and checks at most 10 unique same-origin script, link, and image references. Each resource receives its own bounded HTTPS GET and must return a usable 2xx response. External, anchor, data, mailto, and credentialed references are not fetched. Resource failures exit `12` without printing their URLs.
 
 - `0`: suitable response, including relative redirects and ordinary hop-by-hop/chunked behavior.
 - `10`: DNS resolution or TLS validation failed.
-- `11`: an absolute HTTP(S) or scheme-relative redirect would move a browser away from the frontend origin.
-- `12`: invalid configuration, timeout, rejected response, unsolicited protocol upgrade, or another unsafe/unsupported proxy response.
+- `11`: an absolute HTTP(S), scheme-relative, or backslash-based network-path redirect would move a browser away from the frontend origin.
+- `12`: invalid configuration, timeout, rejected response, unconditional `304`, unsolicited protocol upgrade, failed main resource, or another unsafe/unsupported proxy response.
 
 The check does not bypass authentication, robots rules, geographic restrictions, or other target controls. A target returning an authorization error is unsuitable. Relative redirects are left unchanged so the browser remains on the public frontend; absolute redirect targets are never followed.
 

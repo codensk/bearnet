@@ -154,3 +154,76 @@ render_environment() {
     render_environment "$directory"
     [ "$status" -ne 0 ]
 }
+
+
+@test "controlled HOME curlrc cannot disable TLS verification" {
+    local home="$BATS_TEST_TMPDIR/curl-insecure-home"
+    mkdir -p "$home"
+    printf 'insecure\n' >"$home/.curlrc"
+    run env -u CURL_CA_BUNDLE -u SSL_CERT_FILE HOME="$home" \
+        "$CHECK_DECOY" "$FIXTURE_URL/"
+    [ "$status" -eq 10 ]
+}
+
+@test "controlled HOME curlrc cannot follow root or resource redirects" {
+    local home="$BATS_TEST_TMPDIR/curl-location-home"
+    mkdir -p "$home"
+    printf 'location\n' >"$home/.curlrc"
+    run env HOME="$home" CURL_CA_BUNDLE="$FIXTURE_CERT" \
+        "$CHECK_DECOY" "$FIXTURE_URL/redirect-origin"
+    [ "$status" -eq 11 ]
+    run env HOME="$home" CURL_CA_BUNDLE="$FIXTURE_CERT" \
+        "$CHECK_DECOY" "$FIXTURE_URL/resource-redirect"
+    [ "$status" -eq 12 ]
+}
+
+@test "backslash-based network-path redirects exit 11" {
+    run_check "$FIXTURE_URL/redirect-backslash-network"
+    [ "$status" -eq 11 ]
+    run_check "$FIXTURE_URL/redirect-slash-backslash"
+    [ "$status" -eq 11 ]
+}
+
+@test "unconditional 304 has no usable representation and exits 12" {
+    run_check "$FIXTURE_URL/not-modified"
+    [ "$status" -eq 12 ]
+}
+
+@test "renderer permits only numeric loopback plaintext gateway addresses" {
+    local directory="$BATS_TEST_TMPDIR/gateway-addresses"
+    TEST_GATEWAY_ADDR='http://192.0.2.1:18081'
+    render_environment "$directory"
+    [ "$status" -ne 0 ]
+    TEST_GATEWAY_ADDR='http://gateway.internal:18081'
+    render_environment "$directory"
+    [ "$status" -ne 0 ]
+    TEST_GATEWAY_ADDR='http://[2001:db8::1]:18081'
+    render_environment "$directory"
+    [ "$status" -ne 0 ]
+    TEST_GATEWAY_ADDR='https://127.0.0.1:18081'
+    render_environment "$directory"
+    [ "$status" -ne 0 ]
+
+    TEST_GATEWAY_ADDR='127.255.255.254:18081'
+    render_environment "$directory"
+    [ "$status" -eq 0 ]
+    TEST_GATEWAY_ADDR='http://[::1]:18081'
+    render_environment "$directory"
+    [ "$status" -eq 0 ]
+    run caddy validate --config "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+}
+
+@test "broken same-origin main resource exits 12" {
+    run_check "$FIXTURE_URL/broken-resource"
+    [ "$status" -eq 12 ]
+}
+
+@test "resource parsing is bounded and ignores external and non-fetchable references" {
+    run_check "$FIXTURE_URL/site"
+    [ "$status" -eq 0 ]
+    run_check "$FIXTURE_URL/external-resources"
+    [ "$status" -eq 0 ]
+    run_check "$FIXTURE_URL/capped-resources"
+    [ "$status" -eq 0 ]
+}

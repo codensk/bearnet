@@ -33,10 +33,19 @@ if [[ -n $DOMAIN ]]; then
     [[ $DOMAIN != *..* && $DOMAIN != *.-* && $DOMAIN != *-.* ]] || fail
 fi
 
-GATEWAY_PATTERN='^(http://)?(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):[0-9]+$'
+GATEWAY_PATTERN='^(http://)?(127(\.[0-9]{1,3}){3}|\[::1\]):[0-9]+$'
 [[ $GATEWAY_ADDR =~ $GATEWAY_PATTERN ]] || fail
 GATEWAY_PORT=${GATEWAY_ADDR##*:}
 valid_port "$GATEWAY_PORT" || fail
+GATEWAY_HOSTPORT=${GATEWAY_ADDR#http://}
+if [[ $GATEWAY_HOSTPORT == 127.* ]]; then
+    GATEWAY_HOST=${GATEWAY_HOSTPORT%:*}
+    IFS=. read -r -a GATEWAY_OCTETS <<< "$GATEWAY_HOST"
+    for OCTET in "${GATEWAY_OCTETS[@]:1}"; do
+        [[ $OCTET =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail
+        (( 10#$OCTET <= 255 )) || fail
+    done
+fi
 
 PATH_PATTERN="^/[A-Za-z0-9._~!\$'()*+,;=:@%/-]+$"
 [[ $WEBSOCKET_PATH =~ $PATH_PATTERN ]] || fail
