@@ -205,7 +205,7 @@ Expected: FAIL because the unified client and state machine are missing.
 
 - [ ] **Step 3: Implement single-active-transport state machine**
 
-Drain and close the old transport before exposing the new one. Generate fresh session keys on each reconnect, bound retry backoff with jitter, and expose `Blocked` rather than an implicit direct route when no transport is usable. Do not treat Backpressure/caller input errors as transport death. Preserve redacted fatal Noise/TLS/pin/auth causes across retries and transport closure, apply the HTTPS fatal latch to every subsequent transition, and return later fatal errors rather than replacing them with generic Closed.
+Drain and close the old transport before exposing the new one. Generate fresh session keys on each reconnect, bound retry backoff with jitter, and expose `Blocked` rather than an implicit direct route when no transport is usable. Do not treat Backpressure/caller input errors as transport death. Preserve redacted fatal Noise/TLS/pin/auth causes across retries and transport closure, apply the HTTPS fatal latch to every subsequent transition, and return later fatal errors rather than replacing them with generic Closed. `close_active` retrieves the retained terminal cause on every path, including candidate-led close; if HTTPS fatal exists, the candidate is dropped before UDP activation and the cause/latch are preserved. Add a deterministic simultaneous fatal+candidate-ready regression.
 
 - [ ] **Step 4: Run all client transport tests and real UDP regression**
 
