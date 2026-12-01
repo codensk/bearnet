@@ -13,7 +13,18 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nContent-Type: text/plain\r\nX-Decoy: present\r\nCache-Control: no-store\r\nConnection: close\r\n\r\ndecoy-ok";
+const RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 200 OK\r\n",
+    "Content-Length: 8\r\n",
+    "Content-Type: text/plain\r\n",
+    "X-Decoy: present\r\n",
+    "Cache-Control: public, max-age=60\r\n",
+    "Pragma: public\r\n",
+    "Expires: Wed, 01 Jan 2031 00:00:00 GMT\r\n",
+    "Connection: close\r\n\r\n",
+    "decoy-ok"
+)
+.as_bytes();
 const MAX_REQUEST_HEADERS: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 

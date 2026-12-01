@@ -25,9 +25,6 @@ import caddy/admin.snippet
 		reverse_proxy @BEARNET_GATEWAY_ADDR@ {
 			lb_retries 0
 			header_up -Proxy-Authorization
-			header_down Cache-Control no-store
-			header_down Pragma no-cache
-			header_down -Expires
 			transport http {
 				versions 1.1
 				dial_timeout 3s

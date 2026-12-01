@@ -86,13 +86,35 @@ assert_decoy_response() {
         netns_error "decoy status/body mismatch: $name"
         return 1
     fi
-    for header in Content-Type X-Decoy Cache-Control; do
-        if [[ $(header_value "$header" "$PROBE_OUTPUT/direct-$name.headers") != \
-            $(header_value "$header" "$PROBE_OUTPUT/frontend-$name.headers") ]]; then
-            netns_error "decoy header mismatch: $name"
+    if [[ $(header_value Cache-Control "$PROBE_OUTPUT/direct-$name.headers") != \
+        'public, max-age=60' ]] || \
+        [[ $(header_value Pragma "$PROBE_OUTPUT/direct-$name.headers") != public ]] || \
+        [[ $(header_value Expires "$PROBE_OUTPUT/direct-$name.headers") != \
+        'Wed, 01 Jan 2031 00:00:00 GMT' ]]; then
+        netns_error "cacheable decoy fixture changed: $name"
+        return 1
+    fi
+    if ! python3 "$SCRIPT_DIR/../decoy/helpers/compare_headers.py" --exclude-transport \
+        "$PROBE_OUTPUT/direct-$name.headers" "$PROBE_OUTPUT/frontend-$name.headers"; then
+        netns_error "decoy stable safe-header mismatch: $name"
+        return 1
+    fi
+    if [[ $path == "$PRIVATE_PATH" ]]; then
+        if ! cmp -s "$PROBE_OUTPUT/direct-random-path.status" \
+            "$PROBE_OUTPUT/frontend-$name.status" || \
+            ! cmp -s "$PROBE_OUTPUT/direct-random-path.body" \
+            "$PROBE_OUTPUT/frontend-$name.body" || \
+            ! python3 "$SCRIPT_DIR/../decoy/helpers/compare_headers.py" --exclude-transport \
+            "$PROBE_OUTPUT/direct-$name.headers" "$PROBE_OUTPUT/frontend-$name.headers" \
+            "$PROBE_OUTPUT/direct-random-path.headers" \
+            "$PROBE_OUTPUT/frontend-random-path.headers" || \
+            ! python3 "$SCRIPT_DIR/../decoy/helpers/compare_headers.py" \
+            "$PROBE_OUTPUT/frontend-$name.headers" \
+            "$PROBE_OUTPUT/frontend-random-path.headers"; then
+            netns_error "private/random decoy equivalence mismatch: $name"
             return 1
         fi
-    done
+    fi
 }
 
 assert_logs_redacted() {
@@ -121,9 +143,9 @@ WS_HEADERS=(
 RANDOM_PATH="/$(python3 -c 'import uuid; print(uuid.uuid4())')"
 assert_decoy_response browser / '-' GET \
     'User-Agent: Mozilla/5.0' 'Accept: text/html,application/xhtml+xml'
+assert_decoy_response random-path "$RANDOM_PATH" "$TOKEN" GET "${WS_HEADERS[@]}"
 assert_decoy_response wrong-credential "$PRIVATE_PATH" "$WRONG_TOKEN" GET "${WS_HEADERS[@]}"
 assert_decoy_response missing-credential "$PRIVATE_PATH" - GET "${WS_HEADERS[@]}"
-assert_decoy_response random-path "$RANDOM_PATH" "$TOKEN" GET "${WS_HEADERS[@]}"
 assert_decoy_response wrong-method "$PRIVATE_PATH" "$TOKEN" POST "${WS_HEADERS[@]}"
 assert_decoy_response wrong-subprotocol "$PRIVATE_PATH" "$TOKEN" GET \
     'Upgrade: websocket' 'Connection: Upgrade' \

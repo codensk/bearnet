@@ -332,6 +332,16 @@ async fn connect(mode: TransportMode, factory: Arc<FakeFactory>) -> Result<BearN
     BearNetClient::connect_with_factory(config(mode), factory).await
 }
 
+fn assert_protocol_error(error: &ClientError, expected: ProtocolError) {
+    assert!(matches!(
+        error,
+        ClientError::Protocol(actual) if *actual == expected
+    ));
+    let rendered = format!("{error:?}: {error}");
+    assert!(!rendered.contains(CREDENTIAL));
+    assert!(!rendered.contains("/_bearnet"));
+}
+
 async fn expect_event(events: &mut watch::Receiver<ClientEvent>, state: ConnectionState) {
     tokio::time::timeout(Duration::from_secs(1), events.changed())
         .await
@@ -584,21 +594,22 @@ async fn later_https_only_receive_retry_returns_fatal_noise_authentication() {
     client.close().await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn noise_fatal_latch_blocks_https_after_recovered_udp_fails() {
-    tokio::time::pause();
+async fn assert_fatal_latch_blocks_https_after_udp_fails(protocol_error: ProtocolError) {
     let factory = FakeFactory::new([
         Plan::fail(TransportKind::Udp),
-        Plan::fail_with(
-            TransportKind::Https,
-            ClientError::Protocol(ProtocolError::Handshake),
-        ),
+        Plan::fail_with(TransportKind::Https, ClientError::Protocol(protocol_error)),
         Plan::open(TransportKind::Udp),
         Plan::open(TransportKind::Udp),
     ]);
     let mut client = connect(TransportMode::Auto, Arc::clone(&factory))
         .await
         .unwrap();
+    assert_eq!(client.state(), ConnectionState::Blocked);
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Udp, TransportKind::Https]
+    );
+
     tokio::time::advance(Duration::from_millis(250)).await;
     client.send_ip(b"udp recovery").await.unwrap();
     assert_eq!(client.state(), ConnectionState::UdpActive);
@@ -620,6 +631,18 @@ async fn noise_fatal_latch_blocks_https_after_recovered_udp_fails() {
         ]
     );
     client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn protocol_fatal_latch_blocks_https_after_recovered_udp_fails() {
+    tokio::time::pause();
+    for error in [
+        ProtocolError::Handshake,
+        ProtocolError::InvalidField,
+        ProtocolError::InvalidCookie,
+    ] {
+        assert_fatal_latch_blocks_https_after_udp_fails(error).await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -819,6 +842,124 @@ async fn https_only_preserves_fatal_certificate_errors() {
     let result = connect(TransportMode::HttpsOnly, Arc::clone(&factory)).await;
     assert!(matches!(result, Err(ClientError::CertificatePinMismatch)));
     assert_eq!(factory.attempts(), [TransportKind::Https]);
+}
+
+async fn assert_https_only_initial_protocol_fatal(error: ProtocolError) {
+    let factory = FakeFactory::new([Plan::fail_with(
+        TransportKind::Https,
+        ClientError::Protocol(error),
+    )]);
+
+    let result = connect(TransportMode::HttpsOnly, Arc::clone(&factory)).await;
+    let Err(actual) = result else {
+        panic!("terminal HTTPS setup error unexpectedly returned a client");
+    };
+    assert_protocol_error(&actual, error);
+    assert_eq!(factory.attempts(), [TransportKind::Https]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn https_only_initial_invalid_field_is_terminal_without_retry() {
+    assert_https_only_initial_protocol_fatal(ProtocolError::InvalidField).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn https_only_initial_invalid_cookie_is_terminal_without_retry() {
+    assert_https_only_initial_protocol_fatal(ProtocolError::InvalidCookie).await;
+}
+
+async fn assert_https_only_reconnect_protocol_fatal(error: ProtocolError) {
+    tokio::time::pause();
+    let factory = FakeFactory::new([
+        Plan::fail(TransportKind::Https),
+        Plan::fail_with(TransportKind::Https, ClientError::Protocol(error)),
+        Plan::open(TransportKind::Https),
+    ]);
+    let mut client = connect(TransportMode::HttpsOnly, Arc::clone(&factory))
+        .await
+        .unwrap();
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let actual = client.send_ip(b"retry").await.unwrap_err();
+    assert_protocol_error(&actual, error);
+    assert_eq!(client.state(), ConnectionState::Closed);
+    assert!(matches!(
+        client.send_ip(b"must not retry").await,
+        Err(ClientError::Closed)
+    ));
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Https, TransportKind::Https]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn https_only_reconnect_invalid_field_is_terminal_without_retry() {
+    assert_https_only_reconnect_protocol_fatal(ProtocolError::InvalidField).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn https_only_reconnect_invalid_cookie_is_terminal_without_retry() {
+    assert_https_only_reconnect_protocol_fatal(ProtocolError::InvalidCookie).await;
+}
+
+async fn assert_auto_reconnect_protocol_fatal_latches_https(error: ProtocolError) {
+    tokio::time::pause();
+    let factory = FakeFactory::new([
+        Plan::open(TransportKind::Udp),
+        Plan::fail_with(TransportKind::Https, ClientError::Protocol(error)),
+        Plan::open(TransportKind::Udp),
+        Plan::open(TransportKind::Udp),
+    ]);
+    let mut client = connect(TransportMode::Auto, Arc::clone(&factory))
+        .await
+        .unwrap();
+    factory.queue_send_error(0, ClientError::Closed);
+    assert!(client.send_ip(b"udp failure").await.is_err());
+    assert!(matches!(
+        client.send_ip(b"candidate failure").await,
+        Err(ClientError::Backpressure)
+    ));
+    assert_eq!(client.state(), ConnectionState::Blocked);
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Udp, TransportKind::Https]
+    );
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    client.send_ip(b"udp recovery").await.unwrap();
+    assert_eq!(client.state(), ConnectionState::UdpActive);
+    factory.queue_send_error(1, ClientError::Closed);
+    assert!(client.send_ip(b"later udp failure").await.is_err());
+    assert_eq!(client.state(), ConnectionState::Blocked);
+    assert_eq!(
+        factory.attempts(),
+        [TransportKind::Udp, TransportKind::Https, TransportKind::Udp]
+    );
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    client.send_ip(b"udp remains latched").await.unwrap();
+    assert_eq!(
+        factory.attempts(),
+        [
+            TransportKind::Udp,
+            TransportKind::Https,
+            TransportKind::Udp,
+            TransportKind::Udp
+        ]
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_reconnect_invalid_field_latches_https_without_later_candidates() {
+    assert_auto_reconnect_protocol_fatal_latches_https(ProtocolError::InvalidField).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_reconnect_invalid_cookie_latches_https_without_later_candidates() {
+    assert_auto_reconnect_protocol_fatal_latches_https(ProtocolError::InvalidCookie).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

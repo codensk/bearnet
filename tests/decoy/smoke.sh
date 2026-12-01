@@ -233,7 +233,7 @@ if grep -q '^second$' "$WORK_DIR/stream.body"; then
 fi
 wait "$STREAM_PID"
 
-DIRECT_STATUS=$(curl --silent --cacert "$FIXTURE_CERT" \
+DIRECT_STATUS=$(curl --silent --cacert "$FIXTURE_CERT" --request POST \
     --dump-header "$WORK_DIR/direct.headers" --output "$WORK_DIR/direct.body" \
     --write-out '%{http_code}' "$DECOY_URL$PRIVATE_PATH")
 INVALID_STATUS=$(curl --silent --cacert "$FRONTEND_CERT" \
@@ -246,11 +246,28 @@ if [[ $INVALID_STATUS != "$DIRECT_STATUS" ]]; then
     exit 1
 fi
 cmp "$WORK_DIR/direct.body" "$WORK_DIR/invalid.body"
-[[ $(header_value Content-Type "$WORK_DIR/direct.headers") == \
-    "$(header_value Content-Type "$WORK_DIR/invalid.headers")" ]]
-[[ $(header_value X-Decoy "$WORK_DIR/direct.headers") == \
-    "$(header_value X-Decoy "$WORK_DIR/invalid.headers")" ]]
-[[ $(header_value Cache-Control "$WORK_DIR/invalid.headers") == no-store ]]
+RANDOM_DIRECT_STATUS=$(curl --silent --cacert "$FIXTURE_CERT" --request POST \
+    --dump-header "$WORK_DIR/random-direct.headers" --output "$WORK_DIR/random-direct.body" \
+    --write-out '%{http_code}' "$DECOY_URL/random-control")
+RANDOM_STATUS=$(curl --silent --cacert "$FRONTEND_CERT" --request POST \
+    --header "Authorization: Bearer $TOKEN" \
+    --dump-header "$WORK_DIR/random.headers" --output "$WORK_DIR/random.body" \
+    --write-out '%{http_code}' "$FRONTEND_URL/random-control")
+[[ $RANDOM_DIRECT_STATUS == "$DIRECT_STATUS" ]]
+[[ $RANDOM_STATUS == "$DIRECT_STATUS" ]]
+cmp "$WORK_DIR/direct.body" "$WORK_DIR/random-direct.body"
+cmp "$WORK_DIR/direct.body" "$WORK_DIR/random.body"
+python3 "$SCRIPT_DIR/helpers/compare_headers.py" --exclude-transport \
+    "$WORK_DIR/direct.headers" "$WORK_DIR/invalid.headers" \
+    "$WORK_DIR/random-direct.headers" "$WORK_DIR/random.headers"
+python3 "$SCRIPT_DIR/helpers/compare_headers.py" \
+    "$WORK_DIR/invalid.headers" "$WORK_DIR/random.headers"
+for file in direct invalid random-direct random; do
+    [[ $(header_value Cache-Control "$WORK_DIR/$file.headers") == 'public, max-age=60' ]]
+    [[ $(header_value Pragma "$WORK_DIR/$file.headers") == public ]]
+    [[ $(header_value Expires "$WORK_DIR/$file.headers") == \
+        'Wed, 01 Jan 2031 00:00:00 GMT' ]]
+done
 
 env BEARNET_SMOKE_FRONTEND_CERT="$FRONTEND_CERT" \
     BEARNET_SMOKE_FRONTEND_PORT="$CADDY_PORT" \
@@ -310,11 +327,15 @@ wait "$GATEWAY_PID" 2>/dev/null || true
 GATEWAY_ERROR_STATUS=$(curl --silent --max-time 15 --cacert "$FRONTEND_CERT" \
     --request POST --header "Authorization: Bearer $TOKEN" \
     --header "Referer: https://frontend$PRIVATE_PATH?profile=gateway-referer-marker" \
+    --dump-header "$WORK_DIR/gateway-error.headers" \
     --output /dev/null --write-out '%{http_code}' \
     "$FRONTEND_URL$PRIVATE_PATH?profile=gateway-referer-marker")
 [[ $GATEWAY_ERROR_STATUS == 502 ]]
-if grep -Fqe 'gateway-referer-marker' "$WORK_DIR/caddy.log" || \
-    grep -Fqe '"headers"' "$WORK_DIR/caddy.log"; then
+if grep -Fqe "$TOKEN" "$WORK_DIR/caddy.log" || \
+    grep -Fqe "$PRIVATE_PATH" "$WORK_DIR/caddy.log" || \
+    grep -Fqe 'gateway-referer-marker' "$WORK_DIR/caddy.log" || \
+    grep -Fqe '"headers"' "$WORK_DIR/caddy.log" || \
+    grep -iqe 'Authorization' "$WORK_DIR/caddy.log"; then
     printf '[smoke] Caddy logged gateway-error request headers\n' >&2
     exit 1
 fi
@@ -324,8 +345,11 @@ wait "$DECOY_PID" 2>/dev/null || true
 DECOY_ERROR_STATUS=$(curl --silent --max-time 15 --cacert "$FRONTEND_CERT" \
     --header "Authorization: Bearer $TOKEN" \
     --header "Referer: https://frontend$PRIVATE_PATH?profile=decoy-referer-marker" \
+    --dump-header "$WORK_DIR/decoy-error.headers" \
     --output /dev/null --write-out '%{http_code}' "$FRONTEND_URL/ordinary")
 [[ $DECOY_ERROR_STATUS == 502 ]]
+python3 "$SCRIPT_DIR/helpers/compare_headers.py" \
+    "$WORK_DIR/gateway-error.headers" "$WORK_DIR/decoy-error.headers"
 if grep -Fqe "$TOKEN" "$WORK_DIR/caddy.log" || \
     grep -Fqe "$PRIVATE_PATH" "$WORK_DIR/caddy.log" || \
     grep -Fqe 'decoy-referer-marker' "$WORK_DIR/caddy.log" || \

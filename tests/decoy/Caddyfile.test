@@ -24,10 +24,7 @@ https://localhost:18443 {
 
 	@bearnet_gateway path "/test-only-private"
 	handle @bearnet_gateway {
-		reverse_proxy http://127.0.0.1:18081 {
-			header_down Cache-Control no-store
-			header_down -Expires
-		}
+		reverse_proxy http://127.0.0.1:18081
 	}
 	import bearnet_decoy https://localhost:19443
 }

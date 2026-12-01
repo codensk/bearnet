@@ -99,7 +99,7 @@ pub type Result<T> = std::result::Result<T, ClientError>;
 pub(crate) fn is_fatal_transport_error(error: &ClientError) -> bool {
     matches!(
         error,
-        ClientError::Protocol(ProtocolError::Handshake)
+        ClientError::Protocol(_)
             | ClientError::TlsHandshake
             | ClientError::WebSocketHandshake
             | ClientError::CertificatePinMismatch
@@ -667,6 +667,10 @@ async fn run_owner<I: SessionIo>(
                         .expect("handshake exists")
                         .exchange;
                     if exchange.retried {
+                        preserve_fatal_error(
+                            &fatal_error,
+                            ClientError::Protocol(ProtocolError::InvalidCookie),
+                        );
                         break;
                     }
                     match exchange.handshake.retry(&buffer[..len]) {

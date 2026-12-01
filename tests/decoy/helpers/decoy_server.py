@@ -162,14 +162,15 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, body, (("Content-Type", "text/plain"),))
             return
 
-        cache = "no-store" if path == "/private-relay" else "max-age=60"
         self.respond(
             200,
             b"decoy-ok",
             (
                 ("Content-Type", "text/plain"),
                 ("X-Decoy", "present"),
-                ("Cache-Control", cache),
+                ("Cache-Control", "public, max-age=60"),
+                ("Pragma", "public"),
+                ("Expires", "Wed, 01 Jan 2031 00:00:00 GMT"),
             ),
         )
 

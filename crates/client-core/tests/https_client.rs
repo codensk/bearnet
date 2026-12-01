@@ -5,9 +5,9 @@ use bearnet_client_core::{
     Transport, TransportKind, TransportMode,
 };
 use bearnet_protocol::{
-    ClientHello, CookieIssuer, CookiePolicy, DataFrame, HandshakeStep, IdentityKeyPair, ProfileId,
-    ProfileRegistry, PublicKey, ServerHandshake, ServerHello, Session, SessionError, SessionEvent,
-    SessionLimits,
+    ClientHello, CookieIssuer, CookiePolicy, DataFrame, Error as ProtocolError, HandshakeStep,
+    IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey, ServerHandshake, ServerHello, Session,
+    SessionError, SessionEvent, SessionId, SessionLimits,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderValue, StatusCode};
@@ -824,6 +824,107 @@ async fn wrong_pin_on_reconnect_is_fatal_and_counted() {
         .await
         .expect("wrong-pin reconnect did not finish")
         .unwrap();
+}
+
+async fn assert_reconnect_protocol_failure_is_fatal(expected: ProtocolError) {
+    let certificate = Certificate::self_signed();
+    let pin = certificate.pin();
+    let (profile, registry) = identities();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = certificate_acceptor(certificate);
+    let server = tokio::spawn(async move {
+        let mut first_socket = accept_connection(&listener, &acceptor).await.unwrap();
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let mut first = accept_client(
+            &mut first_socket,
+            &mut handshake,
+            &registry,
+            SessionLimits::default(),
+            false,
+        )
+        .await;
+        activate_and_reply(&mut first_socket, &mut first, b"proof", b"ready").await;
+        drop(first_socket);
+
+        let mut second_socket = accept_connection(&listener, &acceptor).await.unwrap();
+        let request = next_hello(&mut second_socket).await;
+        let hello = ClientHello::decode(&request).unwrap();
+        match expected {
+            ProtocolError::InvalidField => {
+                let response = ServerHello {
+                    session_id: SessionId(hello.session_id.0 ^ 1),
+                    client_nonce: hello.client_nonce,
+                    cookie: None,
+                    noise_message: vec![0x42],
+                };
+                let mut encoded = Vec::new();
+                response.encode(&mut encoded).unwrap();
+                send_binary(&mut second_socket, &encoded, false).await;
+            }
+            ProtocolError::InvalidCookie => {
+                let challenge = ServerHello {
+                    session_id: hello.session_id,
+                    client_nonce: hello.client_nonce,
+                    cookie: Some([0x42; 32]),
+                    noise_message: Vec::new(),
+                };
+                let mut encoded = Vec::new();
+                challenge.encode(&mut encoded).unwrap();
+                send_binary(&mut second_socket, &encoded, false).await;
+                let retry = ClientHello::decode(&next_hello(&mut second_socket).await).unwrap();
+                assert!(retry.cookie.is_some());
+                send_binary(&mut second_socket, &encoded, false).await;
+            }
+            _ => panic!("unexpected reconnect protocol failure"),
+        }
+        drop(second_socket);
+        assert!(
+            timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "terminal reconnect protocol failure opened another TLS connection"
+        );
+    });
+
+    let mut client = connect(config(
+        address,
+        Some(pin),
+        CREDENTIAL,
+        profile,
+        SessionLimits::default(),
+    ))
+    .await;
+    client.send_ip(b"proof").await.unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"ready");
+
+    let error = timeout(TEST_TIMEOUT, client.recv_ip())
+        .await
+        .expect("fatal reconnect protocol failure was not returned")
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        ClientError::Protocol(actual) if *actual == expected
+    ));
+    let rendered = format!("{error:?}: {error}");
+    assert!(!rendered.contains(CREDENTIAL));
+    assert!(!rendered.contains(WEBSOCKET_PATH));
+    assert_eq!(client.metrics().websocket_reconnects, 1);
+    client.close().await;
+    timeout(TEST_TIMEOUT, server)
+        .await
+        .expect("protocol-failure reconnect server did not stop")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_field_on_reconnect_is_fatal_without_another_attempt() {
+    assert_reconnect_protocol_failure_is_fatal(ProtocolError::InvalidField).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_cookie_on_reconnect_is_fatal_without_another_attempt() {
+    assert_reconnect_protocol_failure_is_fatal(ProtocolError::InvalidCookie).await;
 }
 
 #[derive(Clone, Copy)]
