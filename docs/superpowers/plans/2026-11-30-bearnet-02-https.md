@@ -231,7 +231,7 @@ git commit -m "feat: add safe BearNet transport failover"
 
 - [ ] **Step 1: Add failing end-to-end preflight and probe assertions**
 
-Assert `https-only` and `auto` are required CLI modes, invalid credentials receive decoy-equivalent responses, random paths receive decoy responses, valid VPN upgrade is not logged with Authorization, and direct client traffic remains blocked when both transports are stopped.
+Assert `https-only` and `auto` are required CLI modes, invalid credentials receive decoy-equivalent responses, random paths receive decoy responses, valid VPN upgrade is not logged with Authorization, and direct client traffic remains blocked when both transports are stopped. Probe missing and present-but-wrong `Upgrade` and `Connection` as four separate cases, each compared with a literal valid direct-decoy positive control.
 
 - [ ] **Step 2: Run scripts to verify the new behavior is absent**
 
