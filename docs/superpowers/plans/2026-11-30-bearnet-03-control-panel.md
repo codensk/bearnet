@@ -111,7 +111,7 @@ git commit -m "feat: add secure BearNet admin authentication"
 
 **Files:**
 - Create: `crates/control/src/profiles.rs`, `crates/control/src/ipam.rs`, `crates/control/src/profile_file.rs`, `crates/control/src/runtime.rs`
-- Modify: `crates/control/src/models.rs`, `crates/control/src/db.rs`
+- Modify: `crates/control/src/models.rs`, `crates/control/src/db.rs`, `crates/cli/src/main.rs`, `crates/cli/tests/config.rs`
 - Test: `crates/control/tests/profiles.rs`, `crates/control/tests/profile_file.rs`, `crates/control/tests/ipam.rs`
 
 **Interfaces:**
@@ -119,11 +119,11 @@ git commit -m "feat: add secure BearNet admin authentication"
 - Produces: `ProfileService::{create,reissue,revoke,list}`.
 - Produces: `ProfileDownload { filename: String, contents: Zeroizing<String> }`; no `profile(id) -> download` retrieval API exists.
 - Produces: `RuntimeSnapshot { revision: u64, profiles: Vec<RuntimeProfile> }` written atomically for server/gateway.
-- Produces: `.bearnet` JSON v1 fields `format_version`, `profile`, `server`, `udp`, `https`, `tunnel`, `transport`, `padding`, `expires_at`; `padding` is optional and defaults to `disabled`.
+- Produces: CLI-compatible flat `.bearnet` JSON v1 fields `format_version`, `profile_id`, `identity_private_key`, `server_public_key`, `udp_endpoint`, optional `https_endpoint`/`websocket_path`/`https_credential`/`certificate_sha256`, `tunnel_ips`, `mtu`, and additive optional `transport_mode`, `padding`, `expires_at`. Legacy profiles default to `udp-only`/disabled padding/no client-side expiry field; real CLI import tests prove compatibility.
 
 - [ ] **Step 1: Write failing issuance and schema tests**
 
-Test unique IPv4/IPv6 allocation under concurrent creation, released-address reuse policy, profile revocation, reissue invalidating old public key/token, user quota unaffected by reissue, strict unknown-field rejection, invalid endpoints/keys/MTU and secret redaction. Assert database contains public key and credential hash but neither private key nor raw bearer token.
+Test unique IPv4/IPv6 allocation under concurrent creation, released-address reuse policy, profile revocation, reissue invalidating old public key/token, user quota unaffected by reissue, strict unknown-field rejection, invalid endpoints/keys/MTU and secret redaction. Assert database contains public key and credential hash but neither private key nor raw bearer token. Import both legacy and newly issued profiles through the real CLI parser, including optional transport/padding/expiry fields and expired-profile rejection.
 
 - [ ] **Step 2: Run profile tests to verify failure**
 
@@ -132,7 +132,7 @@ Expected: FAIL because profile issuance and IPAM are missing.
 
 - [ ] **Step 3: Implement transactional profile creation and runtime publication**
 
-Generate keys and 32-byte HTTPS credentials with OS randomness. Persist public material, allocate tunnel addresses transactionally, and return the private material only in the creation/reissue response. Write runtime snapshot to a temporary root-only file and atomically rename it; notify server/gateway without exposing private material.
+Generate keys and 32-byte HTTPS credentials with OS randomness. Persist public material, allocate tunnel addresses transactionally, and return the private material only in the creation/reissue response. Write runtime snapshots containing server public profile configuration and gateway credential hashes to temporary root-only files and atomically rename them; notify server/gateway without exposing private material. The gateway remains a pure relay and does not enforce quotas per packet.
 
 - [ ] **Step 4: Verify one-time semantics and reload**
 
@@ -150,7 +150,7 @@ git commit -m "feat: issue revocable BearNet profiles"
 
 **Files:**
 - Create: `crates/control/src/authorization.rs`, `crates/control/src/internal_api.rs`, `crates/control-client/Cargo.toml`, `crates/control-client/src/lib.rs`
-- Modify: `crates/server/src/session_table.rs`, `crates/gateway/src/websocket.rs`
+- Modify: `crates/server/src/session_table.rs`, `crates/gateway/src/lib.rs`, `crates/gateway/src/config.rs`
 - Test: `crates/control/tests/authorization.rs`, `crates/control/tests/counters.rs`, `crates/control-client/tests/retry.rs`
 
 **Interfaces:**
@@ -227,7 +227,7 @@ git commit -m "feat: add privacy-preserving BearNet metrics"
 
 **Files:**
 - Create: `crates/control/src/http/users.rs`, `crates/control/src/http/profiles.rs`, `crates/control/src/http/settings.rs`, `crates/control/src/http/backup.rs`, `crates/control/src/settings.rs`, `crates/control/src/maintenance.rs`, `crates/control/src/main.rs`
-- Test: `crates/control/tests/admin_api.rs`, `crates/control/tests/settings.rs`
+- Test: `crates/control/tests/admin_api.rs`, `crates/control/tests/settings.rs`, `crates/control/tests/fixtures/control.toml`
 
 **Interfaces:**
 - Consumes: services from Tasks 1–5.
@@ -250,7 +250,7 @@ Validate first, persist pending revision, call the narrow maintenance helper for
 
 - [ ] **Step 4: Run complete backend suite and API smoke**
 
-Run: `cargo test -p bearnet-control && cargo run -p bearnet-control -- --config <test-config>`
+Run: `cargo test -p bearnet-control && cargo run -p bearnet-control -- --config crates/control/tests/fixtures/control.toml`
 Expected: PASS; OpenAPI/schema examples and unauthenticated `401`/CSRF `403` behavior match tests.
 
 - [ ] **Step 5: Commit**
