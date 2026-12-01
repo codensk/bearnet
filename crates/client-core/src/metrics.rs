@@ -27,6 +27,54 @@ pub struct ClientMetrics {
     pub transport: TransportMode,
 }
 
+impl ClientMetrics {
+    pub(crate) fn empty(transport: TransportMode) -> Self {
+        Self {
+            rtt: None,
+            handshake_rtt: None,
+            tls_handshake_rtt: None,
+            websocket_reconnects: 0,
+            certificate_pin_failures: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            udp_datagrams_in: 0,
+            udp_datagrams_out: 0,
+            pacing_rate_bytes_per_second: 0,
+            packets_lost: 0,
+            reconnects: 0,
+            transport,
+        }
+    }
+
+    pub(crate) fn absorb(&mut self, retired: Self) {
+        *self = self.merged(retired);
+    }
+
+    pub(crate) fn merged(&self, newer: Self) -> Self {
+        Self {
+            rtt: newer.rtt.or(self.rtt),
+            handshake_rtt: newer.handshake_rtt.or(self.handshake_rtt),
+            tls_handshake_rtt: newer.tls_handshake_rtt.or(self.tls_handshake_rtt),
+            websocket_reconnects: self
+                .websocket_reconnects
+                .saturating_add(newer.websocket_reconnects),
+            certificate_pin_failures: self
+                .certificate_pin_failures
+                .saturating_add(newer.certificate_pin_failures),
+            bytes_in: self.bytes_in.saturating_add(newer.bytes_in),
+            bytes_out: self.bytes_out.saturating_add(newer.bytes_out),
+            udp_datagrams_in: self.udp_datagrams_in.saturating_add(newer.udp_datagrams_in),
+            udp_datagrams_out: self
+                .udp_datagrams_out
+                .saturating_add(newer.udp_datagrams_out),
+            pacing_rate_bytes_per_second: newer.pacing_rate_bytes_per_second,
+            packets_lost: self.packets_lost.saturating_add(newer.packets_lost),
+            reconnects: self.reconnects.saturating_add(newer.reconnects),
+            transport: self.transport,
+        }
+    }
+}
+
 pub(crate) struct SharedMetrics {
     rtt_nanos: AtomicU64,
     handshake_rtt_nanos: AtomicU64,
