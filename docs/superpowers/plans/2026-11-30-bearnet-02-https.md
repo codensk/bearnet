@@ -4,7 +4,7 @@
 
 **Goal:** Add a real HTTPS/TCP BearNet transport with a configurable website decoy and safe automatic UDP/HTTPS failover.
 
-**Architecture:** Caddy terminates TLS and serves the decoy; a Rust gateway accepts only authenticated binary WebSocket upgrades and reverse-proxies invalid requests to the decoy. Client-core carries the same Noise-authenticated BearNet session and IP frames over UDP or WebSocket, with no cleartext fallback.
+**Architecture:** Caddy terminates TLS and serves the decoy; a Rust gateway accepts only authenticated binary WebSocket upgrades and reverse-proxies invalid requests to the decoy. The gateway relays binary messages through a bounded per-connection loopback UDP socket to the existing BearNet UDP data plane, which remains the sole Noise/session owner. Client-core carries the same Noise-authenticated BearNet session and IP frames over UDP or WebSocket, with no cleartext fallback.
 
 **Tech Stack:** Rust, Tokio, Axum, tokio-tungstenite, rustls, Caddy, TLS 1.3, WebSocket binary frames, shell integration tests, curl.
 
@@ -74,11 +74,12 @@ git commit -m "refactor: abstract BearNet client transports"
 
 **Files:**
 - Create: `crates/gateway/Cargo.toml`, `crates/gateway/src/main.rs`, `crates/gateway/src/config.rs`, `crates/gateway/src/auth.rs`, `crates/gateway/src/websocket.rs`, `crates/gateway/src/decoy.rs`
+- Modify: `docs/protocol/https-transport.md` to describe the bounded WebSocket↔loopback-UDP relay without changing the BearNet Noise/session owner.
 - Test: `crates/gateway/tests/auth.rs`, `crates/gateway/tests/websocket.rs`, `crates/gateway/tests/fallback.rs`
 
 **Interfaces:**
 - Consumes: protocol handshake/session types from Plan 01 Tasks 3–4 and `HttpsConfig` semantics from Task 1.
-- Produces: `GatewayConfig { listen: SocketAddr, websocket_path, credential_hashes, decoy_upstream: Url, max_frame_bytes: usize }`.
+- Produces: `GatewayConfig { listen: SocketAddr, websocket_path, credential_hashes, decoy_upstream: Url, tunnel_upstream: SocketAddr, max_frame_bytes: usize }`; `tunnel_upstream` is the existing BearNet UDP data plane, and no direct server identity/ProfileRegistry is required in the gateway.
 - Produces: `CredentialVerifier::verify(&str) -> Option<ProfileId>` using random-token hashes and constant-time comparison.
 - Produces: `run_gateway(config, shutdown: CancellationToken) -> Result<()>`.
 
@@ -93,7 +94,7 @@ Expected: FAIL because gateway routes and authentication are missing.
 
 - [ ] **Step 3: Implement pre-upgrade authentication and bounded proxying**
 
-Verify token and WebSocket requirements before returning `101`. For every invalid request, stream the decoy response while removing hop-by-hop headers and preserving safe status/content headers. Never reflect whether a profile exists. Bound frame size, queued IP packets, concurrent upgrades and per-IP attempts.
+Verify token and WebSocket requirements before returning `101`. For every invalid request, stream the decoy response while removing hop-by-hop headers and preserving safe status/content headers. Never reflect whether a profile exists. After a valid upgrade, relay unchanged binary messages through a dedicated bounded loopback UDP socket to `tunnel_upstream` and relay UDP responses back as binary WebSocket messages. Bound frame size, both relay queues, concurrent upgrades and per-IP attempts. The existing UDP server remains the only Noise/session owner.
 
 - [ ] **Step 4: Run gateway and protocol tests**
 
