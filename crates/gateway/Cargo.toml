@@ -1,0 +1,26 @@
+[package]
+name = "bearnet-gateway"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+bearnet-protocol = { path = "../protocol" }
+futures-util = { version = "0.3", features = ["sink"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+sha2 = "0.10"
+subtle = { version = "2.6", features = ["const-generics"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2"
+uuid = "1"
+
+[dev-dependencies]
+http = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio-tungstenite = "0.26"
