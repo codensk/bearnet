@@ -1,10 +1,14 @@
-use crate::{metrics::SharedMetrics, ClientConfig, ClientMetrics, ClientProfile};
+use crate::{
+    metrics::SharedMetrics,
+    transport::{ClientError, Result, Transport, TransportKind},
+    ClientConfig, ClientMetrics, ClientProfile,
+};
+use async_trait::async_trait;
 use bearnet_protocol::{
     ClientHandshake, DataFrame, Error as ProtocolError, HandshakeOutput, ServerHello, Session,
     SessionError, SessionEvent,
 };
 use std::{
-    fmt, io,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -23,61 +27,7 @@ const HANDSHAKE_FRESH_AFTER: Duration = Duration::from_secs(15);
 const KEEPALIVE_TICK: Duration = Duration::from_millis(50);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
-#[derive(Debug)]
-pub enum ClientError {
-    Io(io::Error),
-    Protocol(ProtocolError),
-    Session(SessionError),
-    HandshakeTimeout,
-    Backpressure,
-    Closed,
-}
-
-impl fmt::Display for ClientError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "UDP I/O failed: {error}"),
-            Self::Protocol(error) => write!(formatter, "protocol handshake failed: {error}"),
-            Self::Session(error) => write!(formatter, "session operation failed: {error}"),
-            Self::HandshakeTimeout => formatter.write_str("UDP handshake timed out"),
-            Self::Backpressure => formatter.write_str("UDP egress queue is full"),
-            Self::Closed => formatter.write_str("UDP client is closed"),
-        }
-    }
-}
-
-impl std::error::Error for ClientError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::Protocol(error) => Some(error),
-            Self::Session(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for ClientError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<ProtocolError> for ClientError {
-    fn from(error: ProtocolError) -> Self {
-        Self::Protocol(error)
-    }
-}
-
-impl From<SessionError> for ClientError {
-    fn from(error: SessionError) -> Self {
-        Self::Session(error)
-    }
-}
-
-pub type Result<T> = std::result::Result<T, ClientError>;
-
-pub struct UdpClient {
+pub struct UdpTransport {
     outgoing: mpsc::Sender<Vec<u8>>,
     incoming: mpsc::Receiver<Vec<u8>>,
     metrics: Arc<SharedMetrics>,
@@ -85,7 +35,9 @@ pub struct UdpClient {
     owner: Option<JoinHandle<()>>,
 }
 
-impl UdpClient {
+pub type UdpClient = UdpTransport;
+
+impl UdpTransport {
     pub async fn connect(config: ClientConfig) -> Result<Self> {
         let bind_address = if config.server_addr.is_ipv4() {
             "0.0.0.0:0"
@@ -146,6 +98,33 @@ impl UdpClient {
         if let Some(owner) = self.owner.take() {
             let _ = owner.await;
         }
+    }
+}
+
+#[async_trait]
+impl Transport for UdpTransport {
+    async fn connect(config: ClientConfig) -> Result<Self> {
+        UdpTransport::connect(config).await
+    }
+
+    fn kind(&self) -> TransportKind {
+        TransportKind::Udp
+    }
+
+    async fn send_ip(&mut self, packet: &[u8]) -> Result<()> {
+        UdpTransport::send_ip(self, packet).await
+    }
+
+    async fn recv_ip(&mut self) -> Result<Vec<u8>> {
+        UdpTransport::recv_ip(self).await
+    }
+
+    fn metrics(&self) -> ClientMetrics {
+        UdpTransport::metrics(self)
+    }
+
+    async fn close(self: Box<Self>) {
+        UdpTransport::close(*self).await;
     }
 }
 

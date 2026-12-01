@@ -1,7 +1,11 @@
 mod config;
+mod https;
 mod metrics;
+mod transport;
 mod udp;
 
-pub use config::{ClientConfig, ClientProfile, TransportMode};
+pub use config::{ClientConfig, ClientProfile, ParseTransportModeError, TransportMode};
+pub use https::{HttpsConfig, HttpsConfigError};
 pub use metrics::ClientMetrics;
-pub use udp::{ClientError, Result, UdpClient};
+pub use transport::{ClientError, Result, Transport, TransportKind};
+pub use udp::{UdpClient, UdpTransport};

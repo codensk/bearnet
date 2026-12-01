@@ -567,6 +567,7 @@ async fn udp_client_and_mock_tun_forward_in_both_directions() {
         },
         server_addr,
         mode: TransportMode::UdpOnly,
+        https: None,
         limits: SessionLimits::default(),
     });
     let mut client = timeout(TEST_TIMEOUT, client)

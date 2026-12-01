@@ -54,6 +54,7 @@ fn config(server_addr: SocketAddr, limits: SessionLimits) -> (ClientConfig, Regi
             profile,
             server_addr,
             mode: TransportMode::UdpOnly,
+            https: None,
             limits,
         },
         registry,

@@ -185,6 +185,7 @@ fn load_profile(path: &Path) -> Result<(ClientConfig, u32), CliError> {
             },
             server_addr,
             mode: TransportMode::UdpOnly,
+            https: None,
             limits: SessionLimits::default(),
         },
         profile.mtu,
