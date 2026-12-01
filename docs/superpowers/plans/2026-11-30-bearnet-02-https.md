@@ -196,7 +196,7 @@ git commit -m "feat: add TLS website decoy frontend"
 
 - [ ] **Step 1: Write deterministic failing failover tests**
 
-With fake transports, assert Auto tries UDP then HTTPS, UDP-only never uses HTTPS, HTTPS-only never uses UDP, failed HTTPS never becomes open Internet, recovery to UDP occurs only after handshake/path validation, and only one transport can emit IP packets at once. Pause virtual time to test stalls without real sleeps.
+With fake transports, assert Auto tries UDP then HTTPS, UDP-only never uses HTTPS, HTTPS-only never uses UDP, failed HTTPS never becomes open Internet, recovery to UDP occurs only after handshake/path validation, and only one transport can emit IP packets at once. Add Backpressure/EmptyIpPacket preservation without close/failover, failed-send non-replay, fatal Noise authentication, fatal error propagation after initial connect, runtime fatal propagation across transport closure, and post-recovery UDP failure while the HTTPS fatal latch is set. Pause virtual time to test stalls without real sleeps.
 
 - [ ] **Step 2: Run failover tests to verify failure**
 
@@ -205,7 +205,7 @@ Expected: FAIL because the unified client and state machine are missing.
 
 - [ ] **Step 3: Implement single-active-transport state machine**
 
-Drain and close the old transport before exposing the new one. Generate fresh session keys on each reconnect, bound retry backoff with jitter, and expose `Blocked` rather than an implicit direct route when no transport is usable.
+Drain and close the old transport before exposing the new one. Generate fresh session keys on each reconnect, bound retry backoff with jitter, and expose `Blocked` rather than an implicit direct route when no transport is usable. Do not treat Backpressure/caller input errors as transport death. Preserve redacted fatal Noise/TLS/pin/auth causes across retries and transport closure, apply the HTTPS fatal latch to every subsequent transition, and return later fatal errors rather than replacing them with generic Closed.
 
 - [ ] **Step 4: Run all client transport tests and real UDP regression**
 
