@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use tokio::{
+    io::AsyncReadExt,
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
@@ -823,4 +824,126 @@ async fn wrong_pin_on_reconnect_is_fatal_and_counted() {
         .await
         .expect("wrong-pin reconnect did not finish")
         .unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum SetupFailure {
+    Tls,
+    WebSocketUpgrade,
+}
+
+async fn assert_setup_eof_recovers(failure: SetupFailure) {
+    let certificate = Certificate::self_signed();
+    let pin = certificate.pin();
+    let (profile, registry) = identities();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = certificate_acceptor(certificate);
+    let (stage_tx, mut stage_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut first_socket = accept_connection(&listener, &acceptor).await.unwrap();
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let mut first = accept_client(
+            &mut first_socket,
+            &mut handshake,
+            &registry,
+            SessionLimits::default(),
+            false,
+        )
+        .await;
+        activate_and_reply(&mut first_socket, &mut first, b"proof", b"ready").await;
+        stage_tx.send("first session ready").unwrap();
+        drop(first_socket);
+
+        stage_tx.send("accepting failing setup connection").unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        match failure {
+            SetupFailure::Tls => {
+                let mut stream = stream;
+                let mut request = [0_u8; 1024];
+                let read = stream.read(&mut request).await.unwrap();
+                assert!(read > 0, "TLS ClientHello was not received");
+                drop(stream);
+            }
+            SetupFailure::WebSocketUpgrade => {
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                let mut request = [0_u8; 2048];
+                let read = stream.read(&mut request).await.unwrap();
+                assert!(read > 0, "WebSocket upgrade request was not received");
+                drop(stream);
+            }
+        }
+        stage_tx.send("failing setup connection dropped").unwrap();
+
+        stage_tx.send("accepting recovery connection").unwrap();
+        let mut recovered_socket = accept_connection(&listener, &acceptor).await.unwrap();
+        stage_tx.send("recovery WebSocket upgraded").unwrap();
+        let mut recovered = accept_client(
+            &mut recovered_socket,
+            &mut handshake,
+            &registry,
+            SessionLimits::default(),
+            false,
+        )
+        .await;
+        stage_tx.send("recovery Noise completed").unwrap();
+        activate_and_reply(
+            &mut recovered_socket,
+            &mut recovered,
+            b"after setup retry",
+            b"recovered",
+        )
+        .await;
+        stage_tx.send("recovered session activated").unwrap();
+    });
+
+    let mut client = connect(config(
+        address,
+        Some(pin),
+        CREDENTIAL,
+        profile,
+        SessionLimits::default(),
+    ))
+    .await;
+    client.send_ip(b"proof").await.unwrap();
+    assert_eq!(recv_ip(&mut client).await, b"ready");
+    timeout(TEST_TIMEOUT, async {
+        while client.metrics().reconnects == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transient setup EOF did not install a fresh Noise session");
+    client.send_ip(b"after setup retry").await.unwrap();
+    let recovered = timeout(TEST_TIMEOUT, client.recv_ip()).await;
+    let mut stages = Vec::new();
+    while let Ok(stage) = stage_rx.try_recv() {
+        stages.push(stage);
+    }
+    assert!(
+        recovered.is_ok(),
+        "setup recovery timed out; stages={stages:?}, server_finished={}",
+        server.is_finished()
+    );
+    assert_eq!(recovered.unwrap().unwrap(), b"recovered");
+    let metrics = client.metrics();
+    assert_eq!(metrics.websocket_reconnects, 1);
+    assert_eq!(metrics.reconnects, 1);
+    assert_eq!(metrics.certificate_pin_failures, 0);
+    assert_eq!(metrics.packets_lost, 0);
+    client.close().await;
+    timeout(TEST_TIMEOUT, server)
+        .await
+        .expect("recovery gateway did not stop")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tls_handshake_eof_during_reconnect_retries_and_recovers() {
+    assert_setup_eof_recovers(SetupFailure::Tls).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_upgrade_eof_during_reconnect_retries_and_recovers() {
+    assert_setup_eof_recovers(SetupFailure::WebSocketUpgrade).await;
 }

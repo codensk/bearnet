@@ -34,6 +34,7 @@ use tokio_tungstenite::{
     client_async_with_config,
     tungstenite::{
         client::IntoClientRequest,
+        error::{Error as WebSocketError, ProtocolError as WebSocketProtocolError},
         protocol::{Message, WebSocketConfig},
     },
     WebSocketStream,
@@ -225,6 +226,31 @@ fn tls_config(
     (config, mismatch)
 }
 
+fn tls_handshake_error(error: io::Error) -> ClientError {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<rustls::Error>())
+    {
+        ClientError::TlsHandshake
+    } else {
+        ClientError::Io(error)
+    }
+}
+
+fn websocket_handshake_error(error: WebSocketError) -> ClientError {
+    match error {
+        WebSocketError::Io(error) => ClientError::Io(error),
+        WebSocketError::Protocol(WebSocketProtocolError::HandshakeIncomplete) => {
+            ClientError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WebSocket upgrade ended before the HTTP response",
+            ))
+        }
+        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed => ClientError::Closed,
+        _ => ClientError::WebSocketHandshake,
+    }
+}
+
 async fn open_websocket_with_roots(
     config: &HttpsConfig,
     metrics: &SharedMetrics,
@@ -261,7 +287,7 @@ async fn open_websocket_with_roots(
             metrics.add_certificate_pin_failure();
             return Err(ClientError::CertificatePinMismatch);
         }
-        Ok(Err(_)) => return Err(ClientError::TlsHandshake),
+        Ok(Err(error)) => return Err(tls_handshake_error(error)),
         Err(_) => return Err(ClientError::ConnectTimeout),
     };
     metrics.record_tls_handshake_rtt(tls_started.elapsed());
@@ -295,7 +321,7 @@ async fn open_websocket_with_roots(
     )
     .await
     .map_err(|_| ClientError::ConnectTimeout)?
-    .map_err(|_| ClientError::WebSocketHandshake)?;
+    .map_err(websocket_handshake_error)?;
     if response
         .headers()
         .get("Sec-WebSocket-Protocol")

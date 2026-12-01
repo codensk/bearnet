@@ -47,6 +47,8 @@ Invalid credentials, paths, methods, subprotocols, and upgrades use the same con
 
 BearNet does not retransmit inner IP packets as reliable WebSocket messages. Transport shutdown is bounded and never waits indefinitely for a peer close response; it closes the bounded application channels and erases session keys through the existing session lifecycle.
 
+During reconnect, transient TCP connect/read/write/reset/EOF failures and connection timeouts use the existing bounded exponential retry. TLS certificate, pin, hostname, or protocol failures and WebSocket authentication or upgrade-protocol failures are fatal and do not retry. Internal error classification preserves this distinction without exposing credentials, bearer tokens, private keys, or secret-bearing peer responses in public errors.
+
 ## Performance limitations
 
 WebSocket over TCP adds head-of-line blocking and can suffer TCP-over-TCP interactions when the tunnel carries TCP traffic. HTTPS throughput and latency must be measured independently. The 1 Gbit/s formal performance target remains UDP-specific and is not promised for HTTPS transport.
