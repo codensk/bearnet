@@ -13,6 +13,9 @@ pub struct ClientMetrics {
     /// Application-reply heuristics are not delivery acknowledgements or congestion feedback.
     pub rtt: Option<Duration>,
     pub handshake_rtt: Option<Duration>,
+    pub tls_handshake_rtt: Option<Duration>,
+    pub websocket_reconnects: u64,
+    pub certificate_pin_failures: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub udp_datagrams_in: u64,
@@ -27,6 +30,9 @@ pub struct ClientMetrics {
 pub(crate) struct SharedMetrics {
     rtt_nanos: AtomicU64,
     handshake_rtt_nanos: AtomicU64,
+    tls_handshake_rtt_nanos: AtomicU64,
+    websocket_reconnects: AtomicU64,
+    certificate_pin_failures: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     udp_datagrams_in: AtomicU64,
@@ -35,13 +41,25 @@ pub(crate) struct SharedMetrics {
     packets_lost: AtomicU64,
     reconnects: AtomicU64,
     transport: TransportMode,
+    count_udp_datagrams: bool,
 }
 
 impl SharedMetrics {
     pub(crate) fn new(transport: TransportMode) -> Self {
+        Self::with_datagram_accounting(transport, true)
+    }
+
+    pub(crate) fn new_https(transport: TransportMode) -> Self {
+        Self::with_datagram_accounting(transport, false)
+    }
+
+    fn with_datagram_accounting(transport: TransportMode, count_udp_datagrams: bool) -> Self {
         Self {
             rtt_nanos: AtomicU64::new(NO_RTT),
             handshake_rtt_nanos: AtomicU64::new(NO_RTT),
+            tls_handshake_rtt_nanos: AtomicU64::new(NO_RTT),
+            websocket_reconnects: AtomicU64::new(0),
+            certificate_pin_failures: AtomicU64::new(0),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             udp_datagrams_in: AtomicU64::new(0),
@@ -50,6 +68,7 @@ impl SharedMetrics {
             packets_lost: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             transport,
+            count_udp_datagrams,
         }
     }
 
@@ -63,14 +82,32 @@ impl SharedMetrics {
         self.rtt_nanos.store(duration_nanos(rtt), Ordering::Relaxed);
     }
 
+    pub(crate) fn record_tls_handshake_rtt(&self, rtt: Duration) {
+        self.tls_handshake_rtt_nanos
+            .store(duration_nanos(rtt), Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_websocket_reconnect(&self) {
+        self.websocket_reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_certificate_pin_failure(&self) {
+        self.certificate_pin_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn add_bytes_in(&self, bytes: usize) {
         self.bytes_in.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.udp_datagrams_in.fetch_add(1, Ordering::Relaxed);
+        if self.count_udp_datagrams {
+            self.udp_datagrams_in.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn add_bytes_out(&self, bytes: usize) {
         self.bytes_out.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.udp_datagrams_out.fetch_add(1, Ordering::Relaxed);
+        if self.count_udp_datagrams {
+            self.udp_datagrams_out.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn record_pacing_rate(&self, bytes_per_second: u64) {
@@ -94,6 +131,9 @@ impl SharedMetrics {
         ClientMetrics {
             rtt: load_duration(&self.rtt_nanos),
             handshake_rtt: load_duration(&self.handshake_rtt_nanos),
+            tls_handshake_rtt: load_duration(&self.tls_handshake_rtt_nanos),
+            websocket_reconnects: self.websocket_reconnects.load(Ordering::Relaxed),
+            certificate_pin_failures: self.certificate_pin_failures.load(Ordering::Relaxed),
             bytes_in: self.bytes_in.load(Ordering::Relaxed),
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
             udp_datagrams_in: self.udp_datagrams_in.load(Ordering::Relaxed),
@@ -171,5 +211,19 @@ mod tests {
         assert_eq!(snapshot.udp_datagrams_out, 1);
         metrics.record_pacing_rate(6_400);
         assert_eq!(metrics.snapshot().pacing_rate_bytes_per_second, 6_400);
+    }
+
+    #[test]
+    fn https_in_auto_mode_does_not_count_websocket_messages_as_udp() {
+        let metrics = SharedMetrics::new_https(TransportMode::Auto);
+        metrics.add_bytes_in(48);
+        metrics.add_bytes_out(96);
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.bytes_in, 48);
+        assert_eq!(snapshot.bytes_out, 96);
+        assert_eq!(snapshot.udp_datagrams_in, 0);
+        assert_eq!(snapshot.udp_datagrams_out, 0);
+        assert_eq!(snapshot.transport, TransportMode::Auto);
     }
 }
