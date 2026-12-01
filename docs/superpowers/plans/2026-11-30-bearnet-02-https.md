@@ -148,7 +148,7 @@ git commit -m "feat: add BearNet HTTPS client transport"
 
 **Files:**
 - Create: `deploy/Caddyfile.template`, `deploy/caddy/decoy.snippet`, `deploy/caddy/admin.snippet`
-- Create: `scripts/check-decoy.sh`, `scripts/render-caddyfile.sh`, `tests/decoy/check-decoy.bats`, `tests/decoy/smoke.sh`
+- Create: `scripts/check-decoy.sh`, `scripts/check_decoy_resources.py`, `scripts/render-caddyfile.sh`, `tests/decoy/check-decoy.bats`, `tests/decoy/smoke.sh`
 - Create: `docs/operations/decoy.md`
 - Test: `tests/decoy/Caddyfile.test`
 
@@ -159,7 +159,7 @@ git commit -m "feat: add BearNet HTTPS client transport"
 
 - [ ] **Step 1: Write failing decoy and template tests**
 
-Cover valid local target, HTTPS certificate failure, DNS failure, redirect to origin, redirect to relative path, hop-by-hop headers, large/streaming body, WebSocket target response and target timeout. Test rendered config with both domain and self-signed IP modes and assert Authorization is absent from logs.
+Cover valid local target, HTTPS certificate failure, DNS failure, redirect to origin, redirect to relative path, hop-by-hop headers, large/streaming body, WebSocket target response and target timeout. Test rendered config with both domain and self-signed IP modes. Add controlled-HOME `.curlrc` (`insecure`/`location`), backslash-origin redirects, unconditional 304, Referer markers on gateway/decoy upstream errors, non-loopback plaintext gateway and broken same-origin main-resource regressions. Assert the complete request-header map is absent from logs and curl `-q` is first.
 
 - [ ] **Step 2: Run tests to verify failure**
 
@@ -168,7 +168,7 @@ Expected: Bats FAIL because scripts are absent; any invalid existing template mu
 
 - [ ] **Step 3: Implement Caddy rendering and preflight**
 
-Configure automatic ACME with a domain and internal/self-signed TLS with IP mode. Reverse-proxy normal traffic to the decoy and only the exact valid gateway route to `bearnet-gateway`. Preserve necessary Host/SNI behavior, strip hop-by-hop headers, redact credentials and avoid caching VPN/admin responses.
+Configure automatic ACME with a domain and internal/self-signed TLS with IP mode. Reverse-proxy normal traffic to the decoy and only the exact valid gateway route to `bearnet-gateway`. Preserve necessary Host/SNI behavior, strip hop-by-hop headers, redact credentials and avoid caching VPN/admin responses. Remove the complete request-header map from application logs. Restrict plaintext gateway proxy to numeric loopback addresses. Invoke curl with `-q` first, reject backslash-origin redirects and unconditional 304, and check up to 10 unique same-origin script/link/image resources with bounded usable 2xx GET responses.
 
 - [ ] **Step 4: Validate Caddy behavior in a local integration topology**
 
