@@ -121,7 +121,7 @@ git commit -m "feat: add BearNet authenticated WebSocket gateway"
 
 - [ ] **Step 1: Write failing TLS and WebSocket client tests**
 
-Use a local TLS gateway to test valid CA, valid self-signed certificate with exact SHA-256 pin, wrong pin, expired/untrusted certificate, `http://` rejection, invalid bearer, fragmented response, ping/pong timeout and bounded backpressure. Assert IP output uses the same replay/session validation as UDP.
+Use a local TLS gateway to test valid CA, valid self-signed certificate with exact SHA-256 pin, wrong pin, expired/untrusted certificate, `http://` rejection, invalid bearer, fragmented response, ping/pong timeout and bounded backpressure. Add focused reconnect regressions for TCP reset/EOF during both TLS handshake and WebSocket upgrade: transient setup I/O uses bounded retry, while certificate/pin/hostname/authentication/protocol failures remain fatal and redacted. Assert IP output uses the same replay/session validation as UDP.
 
 - [ ] **Step 2: Run HTTPS client tests to verify failure**
 
@@ -130,7 +130,7 @@ Expected: FAIL because `HttpsTransport` is unimplemented.
 
 - [ ] **Step 3: Implement rustls WebSocket transport and shared session driver**
 
-Use system roots for normal domain profiles and explicit pin verification only for the no-domain mode. Reuse BearNet Noise handshake and secure frames inside TLS. Send WebSocket pings on idle, bound pong wait, and never retry with disabled certificate verification or downgraded HTTP.
+Use system roots for normal domain profiles and explicit pin verification only for the no-domain mode. Reuse BearNet Noise handshake and secure frames inside TLS. Send WebSocket pings on idle, bound pong wait, and never retry with disabled certificate verification or downgraded HTTP. Internally classify transient socket I/O separately from fatal certificate/authentication/protocol errors without exposing secrets in public errors.
 
 - [ ] **Step 4: Run both transport test suites**
 
