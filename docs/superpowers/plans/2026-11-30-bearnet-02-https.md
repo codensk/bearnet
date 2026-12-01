@@ -85,7 +85,7 @@ git commit -m "refactor: abstract BearNet client transports"
 
 - [ ] **Step 1: Write failing HTTP and WebSocket tests**
 
-Test valid upgrade, unknown token, missing token, wrong path/method/subprotocol, text frame, fragmented legal binary handshake, oversized frame, truncated Noise message, slow reader and abrupt disconnect. Invalid non-upgrade requests must be proxied to a local fake decoy with no VPN-specific body or headers.
+Test valid upgrade, unknown token, missing token, wrong path/method/subprotocol, malformed/short/non-base64/duplicate WebSocket key, text frame, fragmented legal binary handshake, oversized frame, truncated Noise message, slow reader, slow ordinary-decoy reader and abrupt disconnect. A standard-base64 key must decode to exactly 16 bytes before any permit/`101`; malformed keys use decoy fallback. Ordinary HTTP response/connection lifetime is bounded at 60 seconds including downstream writes, while successfully upgraded WebSockets are excluded from this deadline. Invalid non-upgrade requests must be proxied to a local fake decoy with no VPN-specific body or headers.
 
 - [ ] **Step 2: Run gateway tests to verify failure**
 
@@ -94,7 +94,7 @@ Expected: FAIL because gateway routes and authentication are missing.
 
 - [ ] **Step 3: Implement pre-upgrade authentication and bounded proxying**
 
-Verify token and WebSocket requirements before returning `101`. For every invalid request, stream the decoy response while removing hop-by-hop headers and preserving safe status/content headers. Never reflect whether a profile exists. After a valid upgrade, relay unchanged binary messages through a dedicated bounded loopback UDP socket to `tunnel_upstream` and relay UDP responses back as binary WebSocket messages. Bound frame size, both relay queues, concurrent upgrades and per-IP attempts. The existing UDP server remains the only Noise/session owner.
+Verify token and WebSocket requirements before returning `101`. For every invalid request, stream the decoy response while removing hop-by-hop headers and preserving safe status/content headers. Never reflect whether a profile exists. After a valid upgrade, relay unchanged binary messages through a dedicated bounded loopback UDP socket to `tunnel_upstream` and relay UDP responses back as binary WebSocket messages. Bound frame size, both relay queues, concurrent upgrades and per-IP attempts. Validate WebSocket key nonce before upgrade. Apply the 60-second ordinary-HTTP deadline without applying it after a successful WebSocket upgrade. The existing UDP server remains the only Noise/session owner.
 
 - [ ] **Step 4: Run gateway and protocol tests**
 
