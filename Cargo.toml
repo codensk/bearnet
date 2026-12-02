@@ -6,5 +6,6 @@ members = [
     "crates/cli",
     "crates/load",
     "crates/gateway",
+    "crates/control",
 ]
 resolver = "2"

@@ -1,0 +1,15 @@
+[package]
+name = "bearnet-control"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+chrono = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+bearnet-protocol = { path = "../protocol" }
+tempfile = "3"
