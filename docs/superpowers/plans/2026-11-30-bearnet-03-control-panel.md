@@ -110,8 +110,8 @@ git commit -m "feat: add secure BearNet admin authentication"
 ### Task 3: Profile issuance, IP allocation and one-time `.bearnet` download
 
 **Files:**
-- Create: `crates/control/src/profiles.rs`, `crates/control/src/ipam.rs`, `crates/control/src/profile_file.rs`, `crates/control/src/runtime.rs`
-- Modify: `crates/control/src/models.rs`, `crates/control/src/db.rs`, `crates/cli/src/main.rs`, `crates/cli/tests/config.rs`
+- Create: `crates/control/src/profiles.rs`, `crates/control/src/ipam.rs`, `crates/control/src/profile_file.rs`, `crates/control/src/runtime.rs`, `crates/server/src/runtime.rs`, `crates/gateway/src/runtime.rs`
+- Modify: `crates/control/src/models.rs`, `crates/control/src/db.rs`, `crates/cli/src/main.rs`, `crates/cli/tests/config.rs`, `crates/server/src/lib.rs`, `crates/gateway/src/lib.rs`, `crates/gateway/src/config.rs`
 - Test: `crates/control/tests/profiles.rs`, `crates/control/tests/profile_file.rs`, `crates/control/tests/ipam.rs`
 
 **Interfaces:**
@@ -123,7 +123,7 @@ git commit -m "feat: add secure BearNet admin authentication"
 
 - [ ] **Step 1: Write failing issuance and schema tests**
 
-Test unique IPv4/IPv6 allocation under concurrent creation, released-address reuse policy, profile revocation, reissue invalidating old public key/token, user quota unaffected by reissue, strict unknown-field rejection, invalid endpoints/keys/MTU and secret redaction. Assert database contains public key and credential hash but neither private key nor raw bearer token. Import both legacy and newly issued profiles through the real CLI parser, including optional transport/padding/expiry fields and expired-profile rejection.
+Test unique IPv4/IPv6 allocation under concurrent creation, released-address reuse policy, profile revocation, reissue invalidating old public key/token, user quota unaffected by reissue, strict unknown-field rejection, invalid endpoints/keys/MTU and secret redaction. Assert database contains public key and credential hash but neither private key nor raw bearer token. Import both legacy and newly issued profiles through the real CLI parser, including optional transport/padding/expiry fields and expired-profile rejection. Run long-lived server/gateway instances through create/reissue/revoke with production reloaders, and inject rename, directory-sync, commit and restart faults to prove DB/runtime reconciliation without lasting divergence or revision reuse.
 
 - [ ] **Step 2: Run profile tests to verify failure**
 
@@ -132,7 +132,7 @@ Expected: FAIL because profile issuance and IPAM are missing.
 
 - [ ] **Step 3: Implement transactional profile creation and runtime publication**
 
-Generate keys and 32-byte HTTPS credentials with OS randomness. Persist public material, allocate tunnel addresses transactionally, and return the private material only in the creation/reissue response. Write runtime snapshots containing server public profile configuration and gateway credential hashes to temporary root-only files and atomically rename them; notify server/gateway without exposing private material. The gateway remains a pure relay and does not enforce quotas per packet.
+Generate keys and 32-byte HTTPS credentials with OS randomness. Persist public material, allocate tunnel addresses transactionally, and return the private material only in the creation/reissue response. Record desired public snapshot/revision transactionally in a durable runtime outbox, publish with root-only atomic files, report success only after publication and reconcile committed DB state after any rename/sync/commit/restart failure. Long-lived server/gateway reloaders apply only newer validated revisions; server swaps PublicConfig and gateway atomically swaps CredentialVerifier while remaining a pure relay. No control call occurs per packet.
 
 - [ ] **Step 4: Verify one-time semantics and reload**
 
