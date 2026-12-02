@@ -416,7 +416,9 @@ impl MetricsService {
     }
 
     pub fn timeseries(&self, range: MetricRange, now: DateTime<Utc>) -> Result<MetricsTimeseries> {
-        let start = range_start(range, now)?;
+        let bucket_seconds = i64::from(range.auto_bucket_seconds());
+        let start = align_bucket(range_start(range, now)?.timestamp(), bucket_seconds);
+        let end = align_bucket(now.timestamp(), bucket_seconds);
         let connection = self.db.lock_connection()?;
         let rows = connection
             .prepare(
@@ -426,16 +428,11 @@ impl MetricsService {
                  ORDER BY bucket_start, transport",
             )?
             .query_map(
-                params![
-                    range.stored_resolution(),
-                    start.timestamp(),
-                    now.timestamp()
-                ],
+                params![range.stored_resolution(), start, end],
                 rollup_from_row,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(connection);
-        let bucket_seconds = i64::from(range.auto_bucket_seconds());
         let mut grouped = BTreeMap::<i64, RollupTotals>::new();
         for (bucket_start, totals) in rows {
             if totals.is_empty() {

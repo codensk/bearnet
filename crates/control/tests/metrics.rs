@@ -1074,3 +1074,189 @@ async fn real_direct_udp_and_websocket_relay_sessions_have_distinct_trusted_tran
     timeout(TEST_TIMEOUT, decoy_task).await.unwrap().unwrap();
     control.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_udp_cannot_bypass_gateway_on_non_loopback_relay_listener() {
+    let fixture = fixture(1);
+    let profile = fixture.profiles.create(fixture.user_id).unwrap();
+    let control = RunningControl::start(Arc::clone(&fixture.db)).await;
+    let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let relay_address = socket.local_addr().unwrap();
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, relay_address.port()));
+    let mut config = ServerConfig::new(
+        relay_address,
+        "bearnet-rly0",
+        IdentityKeyPair::from_private(vec![0x62; 32]).unwrap(),
+        vec![static_profile(&profile)],
+    )
+    .unwrap();
+    let server_public = config.server_public_key();
+    config.control = Some(control.client());
+    let (device, _tun_sender, _tun_packets) = MockDevice::new();
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(bearnet_server::run_relay_with_socket(
+        config,
+        socket,
+        device,
+        shutdown.clone(),
+    ));
+
+    let direct = timeout(
+        Duration::from_secs(1),
+        direct_client(target, server_public, &profile),
+    )
+    .await;
+    let bypassed_gateway = direct.is_ok();
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    let https_sessions: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM control_sessions WHERE transport = 'https'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(connection);
+
+    shutdown.cancel();
+    let server_result = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    control.stop().await;
+
+    assert!(
+        !bypassed_gateway,
+        "direct UDP completed a handshake on the relay listener without traversing the gateway"
+    );
+    assert_eq!(https_sessions, 0);
+    assert!(matches!(
+        server_result,
+        Err(bearnet_server::ServerError::Config(
+            bearnet_server::config::ConfigError::InvalidRuntimeOption("relay_listen_addr")
+        ))
+    ));
+}
+
+fn insert_rollup(
+    connection: &rusqlite::Connection,
+    timestamp: DateTime<Utc>,
+    stored_seconds: i64,
+    bytes_in: u64,
+) {
+    connection
+        .execute(
+            "INSERT INTO metric_rollups (\
+                bucket_start, bucket_seconds, transport, bytes_in, bytes_out, reconnects, handshake_errors\
+             ) VALUES (?1, ?2, 'udp', ?3, ?4, 0, 0)",
+            rusqlite::params![
+                timestamp.timestamp(),
+                stored_seconds,
+                bytes_in,
+                bytes_in / 2
+            ],
+        )
+        .unwrap();
+}
+
+fn point_values(
+    points: &[bearnet_control::MetricsBucket],
+) -> Vec<(DateTime<Utc>, u64, u64, u64, u64)> {
+    points
+        .iter()
+        .map(|point| {
+            (
+                point.timestamp,
+                point.bytes_in,
+                point.bytes_out,
+                point.bits_per_second_in,
+                point.bits_per_second_out,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn non_aligned_24h_timeseries_returns_only_complete_sparse_buckets() {
+    let fixture = fixture(1);
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    for (day, hour, minute, bytes) in [
+        (1, 11, 59, 16),
+        (1, 12, 0, 100),
+        (1, 12, 1, 200),
+        (1, 12, 2, 400),
+        (1, 12, 3, 800),
+        (1, 12, 4, 1_600),
+        (1, 12, 5, 3_200),
+        (2, 11, 59, 1_600),
+        (2, 12, 0, 6_400),
+        (2, 12, 2, 12_800),
+    ] {
+        let timestamp = Utc
+            .with_ymd_and_hms(2026, 1, day, hour, minute, 0)
+            .single()
+            .unwrap();
+        insert_rollup(&connection, timestamp, 60, bytes);
+    }
+    drop(connection);
+    let metrics = MetricsService::with_host_source(Arc::clone(&fixture.db), unavailable_host());
+    let now = Utc.with_ymd_and_hms(2026, 1, 2, 12, 3, 0).single().unwrap();
+
+    let timeseries = metrics
+        .timeseries(MetricRange::TwentyFourHours, now)
+        .unwrap();
+    let at = |day, hour, minute| {
+        Utc.with_ymd_and_hms(2026, 1, day, hour, minute, 0)
+            .single()
+            .unwrap()
+    };
+    assert_eq!(timeseries.bucket_seconds, 300);
+    assert_eq!(
+        point_values(&timeseries.points),
+        vec![
+            (at(1, 12, 0), 3_100, 1_550, 82, 41),
+            (at(1, 12, 5), 3_200, 1_600, 85, 42),
+            (at(2, 11, 55), 1_600, 800, 42, 21),
+        ]
+    );
+}
+
+#[test]
+fn non_aligned_30d_timeseries_returns_only_complete_sparse_buckets() {
+    let fixture = fixture(1);
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    for (day, hour, bytes) in [
+        (1, 11, 1_000),
+        (1, 12, 27_000),
+        (1, 13, 27_000),
+        (1, 17, 27_000),
+        (1, 18, 27_000),
+        (31, 11, 27_000),
+        (31, 12, 99_000),
+        (31, 13, 99_000),
+    ] {
+        let timestamp = Utc
+            .with_ymd_and_hms(2026, 1, day, hour, 0, 0)
+            .single()
+            .unwrap();
+        insert_rollup(&connection, timestamp, 3_600, bytes);
+    }
+    drop(connection);
+    let metrics = MetricsService::with_host_source(Arc::clone(&fixture.db), unavailable_host());
+    let now = Utc
+        .with_ymd_and_hms(2026, 1, 31, 13, 7, 0)
+        .single()
+        .unwrap();
+
+    let timeseries = metrics.timeseries(MetricRange::ThirtyDays, now).unwrap();
+    let at = |day, hour| {
+        Utc.with_ymd_and_hms(2026, 1, day, hour, 0, 0)
+            .single()
+            .unwrap()
+    };
+    assert_eq!(timeseries.bucket_seconds, 21_600);
+    assert_eq!(
+        point_values(&timeseries.points),
+        vec![
+            (at(1, 12), 81_000, 40_500, 30, 15),
+            (at(1, 18), 27_000, 13_500, 10, 5),
+            (at(31, 6), 27_000, 13_500, 10, 5),
+        ]
+    );
+}

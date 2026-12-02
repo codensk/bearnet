@@ -80,6 +80,7 @@ struct UdpContext {
     forwarder: Forwarder,
     identity: Arc<IdentityKeyPair>,
     shards: Arc<Vec<mpsc::Sender<ShardCommand>>>,
+    relay_only: bool,
 }
 
 enum ShardCommand {
@@ -174,6 +175,12 @@ pub async fn run_relay_with_socket<D: IpDevice>(
     device: D,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    config.validate()?;
+    if !socket.local_addr()?.ip().is_loopback() {
+        return Err(ServerError::Config(ConfigError::InvalidRuntimeOption(
+            "relay_listen_addr",
+        )));
+    }
     run_with_socket_transport(config, socket, device, shutdown, SessionTransport::Https).await
 }
 
@@ -247,6 +254,7 @@ async fn run_with_socket_and_sender_transport<D: IpDevice, S: DatagramSender>(
         Arc::clone(&socket),
         forwarder.clone(),
         Arc::clone(&shard_senders),
+        matches!(transport, SessionTransport::Https),
         worker_shutdown.clone(),
     ));
     workers.spawn(run_tun_reader(
@@ -368,6 +376,7 @@ async fn run_udp_worker(
     socket: Arc<UdpSocket>,
     forwarder: Forwarder,
     shards: Arc<Vec<mpsc::Sender<ShardCommand>>>,
+    relay_only: bool,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let mut handshake = ServerHandshake::new(forwarder.cookie_policy());
@@ -380,6 +389,7 @@ async fn run_udp_worker(
         forwarder,
         identity,
         shards,
+        relay_only,
     };
     let mut buffer = vec![0; MAX_DATAGRAM_LEN];
     loop {
@@ -411,6 +421,9 @@ async fn handle_datagram(
     source: SocketAddr,
     message: &[u8],
 ) {
+    if context.relay_only && !source.ip().is_loopback() {
+        return;
+    }
     if ClientHello::decode(message).is_ok() {
         handle_handshake(context, handshake, cookies, source, message);
     } else if let Ok(frame) = DataFrame::decode(message) {
@@ -745,5 +758,59 @@ mod tests {
         assert_eq!(forwarder.table().active_count().await, 0);
         assert_eq!(forwarder.table().pending_count().await, 0);
         assert!(udp_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_receive_path_rejects_non_loopback_datagram_peer() {
+        let client = IdentityKeyPair::generate().unwrap();
+        let profile_id = ProfileId(Uuid::from_u128(0x00112233445566778899aabbccddeeff));
+        let profile = StaticProfile {
+            id: profile_id,
+            public_key: client.public_key(),
+            tunnel_ips: vec!["10.0.0.2".parse().unwrap()],
+        };
+        let mut config = crate::ServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            "bearnet-rly0",
+            IdentityKeyPair::generate().unwrap(),
+            vec![profile],
+        )
+        .unwrap();
+        config.cookie_policy = CookiePolicy::AllowCookieless;
+        let public = config.public_config();
+        let identity = config.identity.clone();
+        let registry = RegistryView {
+            identity: &identity,
+            public: &public,
+        };
+        let (_client_handshake, request) =
+            ClientHandshake::start(registry.server_identity().public_key(), client).unwrap();
+        let (forwarder, _tun_rx, _udp_rx) =
+            Forwarder::new_with_transport(config, SessionTransport::Https).unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        let context = UdpContext {
+            socket,
+            forwarder,
+            identity,
+            shards: Arc::new(vec![command_tx]),
+            relay_only: true,
+        };
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let mut cookies = CookieIssuer::new(COOKIE_LIFETIME).unwrap();
+
+        handle_datagram(
+            &context,
+            &mut handshake,
+            &mut cookies,
+            "192.0.2.10:10000".parse().unwrap(),
+            &request,
+        )
+        .await;
+
+        assert!(
+            command_rx.try_recv().is_err(),
+            "non-loopback direct datagram reached the relay handshake queue"
+        );
     }
 }
