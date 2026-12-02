@@ -608,8 +608,8 @@ impl SessionTable {
         let Some(entry) = entry else {
             return false;
         };
+        self.remove_entry(Arc::clone(&entry)).await;
         Self::close_control(&entry).await;
-        self.remove_entry(entry).await;
         true
     }
 
@@ -637,8 +637,8 @@ impl SessionTable {
             .write()
             .expect("profile registry lock poisoned")
             .remove(&profile_id);
-        Self::close_control(entry).await;
         self.remove_entry(Arc::clone(entry)).await;
+        Self::close_control(entry).await;
         true
     }
 

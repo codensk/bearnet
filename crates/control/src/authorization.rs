@@ -41,15 +41,18 @@ impl AuthorizationService {
         let now = Utc::now();
         let mut connection = self.db.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some((profile_id, user_id, control_session_id)) = transaction
+        if let Some((profile_id, user_id, control_session_id, closed_at, termination)) = transaction
             .query_row(
-                "SELECT profile_id, user_id, id FROM control_sessions WHERE open_request_id = ?1",
+                "SELECT profile_id, user_id, id, closed_at, termination \
+                 FROM control_sessions WHERE open_request_id = ?1",
                 [request.request_id.to_string()],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
@@ -58,9 +61,18 @@ impl AuthorizationService {
             if profile_id != request.profile_id.0.to_string() {
                 return Err(Error::ControlRequestConflict);
             }
+            if closed_at.is_some() {
+                return Ok(denied(terminal_denial_reason(termination.as_deref())));
+            }
+            let user_id = UserId(parse_uuid(&user_id)?);
+            let user = query_user(&transaction, user_id)?;
+            let revoked = profile_revoked(&transaction, request.profile_id)?;
+            if let Some(reason) = denial_reason(&user, revoked, now) {
+                return Ok(denied(reason));
+            }
             return Ok(AuthorizationDecision::Allowed {
                 control_session_id: ControlSessionId(parse_uuid(&control_session_id)?),
-                user_id: UserId(parse_uuid(&user_id)?),
+                user_id,
             });
         }
         let association = transaction
@@ -432,6 +444,15 @@ fn sqlite_counter(value: u64) -> Result<i64> {
 
 fn parse_uuid(value: &str) -> Result<Uuid> {
     Uuid::parse_str(value).map_err(|_| Error::InvalidControlRequest)
+}
+
+fn terminal_denial_reason(termination: Option<&str>) -> DenyReason {
+    match termination {
+        Some("disabled") => DenyReason::Disabled,
+        Some("expired") => DenyReason::Expired,
+        Some("quota_exceeded") => DenyReason::QuotaExceeded,
+        _ => DenyReason::Revoked,
+    }
 }
 
 fn denied(reason: DenyReason) -> AuthorizationDecision {

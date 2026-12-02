@@ -376,6 +376,49 @@ fn heartbeat_rechecks_authorization_and_records_the_terminal_reason() {
 }
 
 #[test]
+fn open_retries_deny_terminal_sessions_after_disable_quota_and_revocation() {
+    for expected in [
+        DenyReason::Disabled,
+        DenyReason::QuotaExceeded,
+        DenyReason::Revoked,
+    ] {
+        let quota = (expected == DenyReason::QuotaExceeded).then_some(5);
+        let fixture = fixture(user(&format!("{expected:?}"), quota, 1));
+        let profile = fixture.profiles.create(fixture.user_id).unwrap().profile;
+        let authorization = AuthorizationService::new(Arc::clone(&fixture.db));
+        let request = open(profile.id);
+        let (session, _) = allowed(authorization.open(request.clone()).unwrap());
+        match expected {
+            DenyReason::Disabled => fixture.db.disable_user(fixture.user_id).unwrap(),
+            DenyReason::Revoked => {
+                fixture.profiles.revoke(profile.id).unwrap();
+            }
+            DenyReason::QuotaExceeded => {}
+            _ => unreachable!(),
+        }
+        let terminal = authorization
+            .heartbeat(Heartbeat {
+                control_session_id: session,
+                request_id: Uuid::new_v4(),
+                ip_bytes_in_delta: if quota.is_some() { 5 } else { 0 },
+                ip_bytes_out_delta: 0,
+            })
+            .unwrap();
+        assert_eq!(denied(terminal), expected);
+
+        let retried = authorization.open(request).unwrap();
+        assert_eq!(denied(retried), expected);
+        let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+        let sessions: i64 = connection
+            .query_row("SELECT count(*) FROM control_sessions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(sessions, 1);
+    }
+}
+
+#[test]
 fn heartbeat_after_close_is_rejected_even_when_the_session_id_is_known() {
     let fixture = fixture(user("Alice", None, 1));
     let profile = fixture.profiles.create(fixture.user_id).unwrap().profile;

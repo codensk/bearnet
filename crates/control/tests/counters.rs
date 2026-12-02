@@ -10,7 +10,7 @@ use bearnet_protocol::{
     ClientHandshake, HandshakeActivation, HandshakeOutput, IdentityKeyPair, ProfileId, PublicKey,
     ServerHello, Session, SessionId,
 };
-use bearnet_server::{Forwarder, IpDevice, ServerConfig, StaticProfile};
+use bearnet_server::{Forwarder, IpDevice, ServerConfig, SessionTableError, StaticProfile};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -702,4 +702,272 @@ async fn temporary_control_outage_blocks_traffic_and_reconnects_without_resettin
 
     assert_eq!(used_bytes(&fixture.db, fixture.user_id), 40);
     control.stop().await;
+}
+
+struct JsonRequest {
+    path: String,
+    body: Value,
+}
+
+async fn read_json_request(stream: &mut TcpStream) -> JsonRequest {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let header_end = loop {
+        let length = stream.read(&mut buffer).await.unwrap();
+        assert_ne!(length, 0, "request ended before its headers");
+        bytes.extend_from_slice(&buffer[..length]);
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+    let path = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap()
+        .to_owned();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    while bytes.len() < header_end + content_length {
+        let length = stream.read(&mut buffer).await.unwrap();
+        assert_ne!(length, 0, "request ended before its body");
+        bytes.extend_from_slice(&buffer[..length]);
+    }
+    let body = serde_json::from_slice(&bytes[header_end..header_end + content_length]).unwrap();
+    JsonRequest { path, body }
+}
+
+async fn write_json_response(stream: &mut TcpStream, status: u16, body: Option<Value>) {
+    let body = body.map_or_else(Vec::new, |body| serde_json::to_vec(&body).unwrap());
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        _ => unreachable!(),
+    };
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.write_all(&body).await.unwrap();
+}
+
+fn json_open(body: &Value) -> OpenSession {
+    OpenSession {
+        profile_id: ProfileId(Uuid::parse_str(body["profile_id"].as_str().unwrap()).unwrap()),
+        request_id: Uuid::parse_str(body["request_id"].as_str().unwrap()).unwrap(),
+    }
+}
+
+fn json_heartbeat(request: &JsonRequest) -> Heartbeat {
+    Heartbeat {
+        control_session_id: ControlSessionId(
+            Uuid::parse_str(request.path.split('/').nth(4).unwrap()).unwrap(),
+        ),
+        request_id: Uuid::parse_str(request.body["request_id"].as_str().unwrap()).unwrap(),
+        ip_bytes_in_delta: request.body["ip_bytes_in_delta"].as_u64().unwrap(),
+        ip_bytes_out_delta: request.body["ip_bytes_out_delta"].as_u64().unwrap(),
+    }
+}
+
+struct GatedCloseControl {
+    client: ControlClient,
+    close_started: Arc<Notify>,
+    release_close: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl GatedCloseControl {
+    async fn start(db: Arc<ControlDb>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let authorization = AuthorizationService::new(db);
+        let close_started = Arc::new(Notify::new());
+        let release_close = Arc::new(Notify::new());
+        let started = Arc::clone(&close_started);
+        let release = Arc::clone(&release_close);
+        let task = tokio::spawn(async move {
+            let (mut open_stream, _) = listener.accept().await.unwrap();
+            let open_request = read_json_request(&mut open_stream).await;
+            let opened = authorization.open(json_open(&open_request.body)).unwrap();
+            write_json_response(
+                &mut open_stream,
+                200,
+                Some(serde_json::to_value(opened).unwrap()),
+            )
+            .await;
+            drop(open_stream);
+
+            let (mut close_stream, _) = listener.accept().await.unwrap();
+            let close_request = read_json_request(&mut close_stream).await;
+            authorization.close(json_heartbeat(&close_request)).unwrap();
+            started.notify_one();
+            release.notified().await;
+            write_json_response(&mut close_stream, 204, None).await;
+        });
+        Self {
+            client: ControlClient::new(endpoint, TOKEN.to_owned()).unwrap(),
+            close_started,
+            release_close,
+            task,
+        }
+    }
+}
+
+async fn terminal_open_retry_control(
+    db: Arc<ControlDb>,
+    user_id: UserId,
+) -> (ControlClient, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let authorization = AuthorizationService::new(Arc::clone(&db));
+    let task = tokio::spawn(async move {
+        let (mut first_stream, _) = listener.accept().await.unwrap();
+        let first_request = read_json_request(&mut first_stream).await;
+        let first_body = first_request.body.clone();
+        let opened = authorization.open(json_open(&first_request.body)).unwrap();
+        let session = opened.control_session_id().unwrap();
+        db.disable_user(user_id).unwrap();
+        assert_eq!(
+            authorization
+                .heartbeat(Heartbeat {
+                    control_session_id: session,
+                    request_id: Uuid::new_v4(),
+                    ip_bytes_in_delta: 0,
+                    ip_bytes_out_delta: 0,
+                })
+                .unwrap(),
+            AuthorizationDecision::Denied {
+                reason: DenyReason::Disabled
+            }
+        );
+        drop(first_stream);
+
+        let (mut second_stream, _) = listener.accept().await.unwrap();
+        let second_request = read_json_request(&mut second_stream).await;
+        assert_eq!(second_request.body, first_body);
+        let retried = authorization.open(json_open(&second_request.body)).unwrap();
+        write_json_response(
+            &mut second_stream,
+            200,
+            Some(serde_json::to_value(retried).unwrap()),
+        )
+        .await;
+    });
+    (
+        ControlClient::new(endpoint, TOKEN.to_owned()).unwrap(),
+        task,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_close_quiesces_both_packet_directions_and_accounts_exact_final_usage() {
+    let fixture = fixture(user(None, 1));
+    let issued = fixture.profiles.create(fixture.user_id).unwrap();
+    let profile = static_profile(&issued);
+    let control = GatedCloseControl::start(Arc::clone(&fixture.db)).await;
+    let mut config = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "bearnet-test0",
+        IdentityKeyPair::from_private(vec![0x71; 32]).unwrap(),
+        vec![profile.clone()],
+    )
+    .unwrap();
+    config.control = Some(control.client.clone());
+    let (forwarder, mut tun_packets, mut udp_packets) = Forwarder::new(config).unwrap();
+    let now = Instant::now();
+    let peer = "127.0.0.1:10000".parse().unwrap();
+    let (mut client, server) = manual_output(&profile, 71);
+    forwarder.accept_handshake(server, peer, now).await.unwrap();
+    let inbound = ipv4(profile.tunnel_ips[0]);
+    for _ in 0..2 {
+        let frame = client.seal_ip(&inbound, now).unwrap();
+        forwarder.handle_frame(peer, &frame, now).await;
+        assert!(tun_packets.try_recv().is_ok());
+    }
+    let mut outbound = ipv4(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)));
+    match profile.tunnel_ips[0] {
+        IpAddr::V4(destination) => outbound[16..20].copy_from_slice(&destination.octets()),
+        IpAddr::V6(_) => unreachable!(),
+    }
+    forwarder.handle_tun_packet(&outbound, now).await;
+    assert!(udp_packets.try_recv().is_ok());
+
+    let table = forwarder.table().clone();
+    let profile_id = profile.id;
+    let removal = tokio::spawn(async move { table.remove_profile(profile_id).await });
+    timeout(TEST_TIMEOUT, control.close_started.notified())
+        .await
+        .expect("close did not reach the gated response");
+
+    let during_close = client.seal_ip(&inbound, now).unwrap();
+    forwarder.handle_frame(peer, &during_close, now).await;
+    assert!(
+        tun_packets.try_recv().is_err(),
+        "inbound packet forwarded while graceful close was in flight"
+    );
+    forwarder.handle_tun_packet(&outbound, now).await;
+    assert!(
+        udp_packets.try_recv().is_err(),
+        "outbound packet forwarded while graceful close was in flight"
+    );
+
+    control.release_close.notify_one();
+    assert!(timeout(TEST_TIMEOUT, removal).await.unwrap().unwrap());
+    timeout(TEST_TIMEOUT, control.task).await.unwrap().unwrap();
+    forwarder.close().await;
+    assert_eq!(used_bytes(&fixture.db, fixture.user_id), 60);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_open_retry_denies_local_session_without_forwarding_or_accounting() {
+    let fixture = fixture(user(None, 1));
+    let issued = fixture.profiles.create(fixture.user_id).unwrap();
+    let profile = static_profile(&issued);
+    let (client_control, control_task) =
+        terminal_open_retry_control(Arc::clone(&fixture.db), fixture.user_id).await;
+    let mut config = ServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "bearnet-test0",
+        IdentityKeyPair::from_private(vec![0x73; 32]).unwrap(),
+        vec![profile.clone()],
+    )
+    .unwrap();
+    config.control = Some(client_control);
+    let (forwarder, mut tun_packets, _udp_packets) = Forwarder::new(config).unwrap();
+    let now = Instant::now();
+    let peer = "127.0.0.1:10000".parse().unwrap();
+    let (mut client, server) = manual_output(&profile, 73);
+
+    let accepted = forwarder.accept_handshake(server, peer, now).await;
+    let frame = client.seal_ip(&ipv4(profile.tunnel_ips[0]), now).unwrap();
+    forwarder.handle_frame(peer, &frame, now).await;
+
+    assert!(
+        tun_packets.try_recv().is_err(),
+        "terminal open retry installed a forwarding session"
+    );
+    assert!(matches!(accepted, Err(SessionTableError::Disabled)));
+    timeout(TEST_TIMEOUT, control_task).await.unwrap().unwrap();
+    forwarder.close().await;
+    assert_eq!(used_bytes(&fixture.db, fixture.user_id), 0);
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    let sessions: i64 = connection
+        .query_row("SELECT count(*) FROM control_sessions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(sessions, 1);
 }
