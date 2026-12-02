@@ -1,13 +1,15 @@
 use crate::{
-    db::{format_timestamp, query_user},
+    db::{format_timestamp, parse_timestamp, query_user},
     ControlDb, ControlSessionId, Error, Result, User, UserId,
 };
 use bearnet_control_client::{AuthorizationDecision, DenyReason, Heartbeat, OpenSession};
 use bearnet_protocol::ProfileId;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::sync::Arc;
 use uuid::Uuid;
+
+const CONTROL_SESSION_LEASE_SECONDS: i64 = 20;
 
 #[derive(Clone)]
 pub struct AuthorizationService {
@@ -19,6 +21,7 @@ struct StoredSession {
     user_id: UserId,
     closed_at: Option<String>,
     close_request_id: Option<Uuid>,
+    last_heartbeat_at: DateTime<Utc>,
 }
 
 struct AccountingReceipt {
@@ -72,7 +75,9 @@ impl AuthorizationService {
         };
         let user_id = UserId(parse_uuid(&stored_user_id)?);
         let user = query_user(&transaction, user_id)?;
+        reap_expired_sessions(&transaction, user_id, now)?;
         if let Some(reason) = denial_reason(&user, revoked_at.is_some(), now) {
+            transaction.commit()?;
             return Ok(denied(reason));
         }
         let active = transaction.query_row(
@@ -81,18 +86,20 @@ impl AuthorizationService {
             |row| row.get::<_, i64>(0),
         )?;
         if active >= i64::from(user.max_sessions) {
+            transaction.commit()?;
             return Ok(denied(DenyReason::SessionLimit));
         }
         let control_session_id = ControlSessionId(Uuid::new_v4());
         transaction.execute(
             "INSERT INTO control_sessions (\
-                id, open_request_id, profile_id, user_id, started_at, ip_bytes_in, ip_bytes_out\
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)",
+                id, open_request_id, profile_id, user_id, started_at, last_heartbeat_at, ip_bytes_in, ip_bytes_out\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
             params![
                 control_session_id.0.to_string(),
                 request.request_id.to_string(),
                 request.profile_id.0.to_string(),
                 user_id.0.to_string(),
+                format_timestamp(now),
                 format_timestamp(now),
             ],
         )?;
@@ -114,11 +121,23 @@ impl AuthorizationService {
         if session.closed_at.is_some() {
             return Ok(denied(DenyReason::Revoked));
         }
+        if lease_expired(session.last_heartbeat_at, now) {
+            close_expired_lease(&transaction, request.control_session_id, now)?;
+            transaction.commit()?;
+            return Ok(denied(DenyReason::Revoked));
+        }
         if let Some(receipt) = accounting_receipt(&transaction, request.request_id)? {
             ensure_receipt(&receipt, &request, "heartbeat")?;
         } else {
             apply_accounting(&transaction, &request, "heartbeat")?;
         }
+        transaction.execute(
+            "UPDATE control_sessions SET last_heartbeat_at = ?2 WHERE id = ?1",
+            params![
+                request.control_session_id.0.to_string(),
+                format_timestamp(now)
+            ],
+        )?;
         let user = query_user(&transaction, session.user_id)?;
         let revoked = profile_revoked(&transaction, session.profile_id)?;
         if let Some(reason) = denial_reason(&user, revoked, now) {
@@ -169,7 +188,7 @@ impl AuthorizationService {
 fn stored_session(connection: &Connection, id: ControlSessionId) -> Result<Option<StoredSession>> {
     connection
         .query_row(
-            "SELECT profile_id, user_id, closed_at, close_request_id \
+            "SELECT profile_id, user_id, closed_at, close_request_id, last_heartbeat_at \
              FROM control_sessions WHERE id = ?1",
             [id.0.to_string()],
             |row| {
@@ -178,20 +197,24 @@ fn stored_session(connection: &Connection, id: ControlSessionId) -> Result<Optio
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             },
         )
         .optional()?
-        .map(|(profile_id, user_id, closed_at, close_request_id)| {
-            Ok(StoredSession {
-                profile_id: ProfileId(parse_uuid(&profile_id)?),
-                user_id: UserId(parse_uuid(&user_id)?),
-                closed_at,
-                close_request_id: close_request_id
-                    .map(|value| parse_uuid(&value))
-                    .transpose()?,
-            })
-        })
+        .map(
+            |(profile_id, user_id, closed_at, close_request_id, last_heartbeat_at)| {
+                Ok(StoredSession {
+                    profile_id: ProfileId(parse_uuid(&profile_id)?),
+                    user_id: UserId(parse_uuid(&user_id)?),
+                    closed_at,
+                    close_request_id: close_request_id
+                        .map(|value| parse_uuid(&value))
+                        .transpose()?,
+                    last_heartbeat_at: parse_timestamp(&last_heartbeat_at, 4)?,
+                })
+            },
+        )
         .transpose()
 }
 
@@ -280,6 +303,53 @@ fn apply_accounting(
     if updated == 0 {
         return Err(Error::ControlSessionNotFound);
     }
+    Ok(())
+}
+
+fn lease_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - ChronoDuration::seconds(CONTROL_SESSION_LEASE_SECONDS)
+}
+
+fn lease_expired(last_heartbeat_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    last_heartbeat_at <= lease_cutoff(now)
+}
+
+fn reap_expired_sessions(
+    transaction: &Transaction<'_>,
+    user_id: UserId,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let expired = transaction
+        .prepare(
+            "SELECT id FROM control_sessions \
+             WHERE user_id = ?1 AND closed_at IS NULL AND last_heartbeat_at <= ?2",
+        )?
+        .query_map(
+            params![user_id.0.to_string(), format_timestamp(lease_cutoff(now))],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for id in expired {
+        close_expired_lease(transaction, ControlSessionId(parse_uuid(&id)?), now)?;
+    }
+    Ok(())
+}
+
+fn close_expired_lease(
+    transaction: &Transaction<'_>,
+    control_session_id: ControlSessionId,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    transaction.execute(
+        "UPDATE control_sessions \
+         SET closed_at = ?2, close_request_id = ?3, termination = 'expired' \
+         WHERE id = ?1 AND closed_at IS NULL",
+        params![
+            control_session_id.0.to_string(),
+            format_timestamp(now),
+            Uuid::new_v4().to_string(),
+        ],
+    )?;
     Ok(())
 }
 

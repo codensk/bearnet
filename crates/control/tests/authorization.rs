@@ -4,7 +4,7 @@ use bearnet_control::{
     Heartbeat, NewUser, OpenSession, ProfileService, ProfileServiceConfig, UserId,
 };
 use bearnet_protocol::{IdentityKeyPair, ProfileId};
-use chrono::{Duration, Utc};
+use chrono::{Duration, SecondsFormat, Utc};
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -167,6 +167,138 @@ fn concurrent_opens_enforce_one_cap_across_profiles_and_retry_returns_the_same_s
         )
         .unwrap();
     assert_eq!(active, 2);
+}
+
+#[test]
+fn delayed_heartbeat_expires_its_own_lease_before_accounting_or_open_reconciliation() {
+    let fixture = fixture(user("Alice", None, 1));
+    let first = fixture.profiles.create(fixture.user_id).unwrap().profile;
+    let second = fixture.profiles.create(fixture.user_id).unwrap().profile;
+    let authorization = AuthorizationService::new(Arc::clone(&fixture.db));
+    let (orphaned, _) = allowed(authorization.open(open(first.id)).unwrap());
+    authorization
+        .heartbeat(Heartbeat {
+            control_session_id: orphaned,
+            request_id: Uuid::new_v4(),
+            ip_bytes_in_delta: 5,
+            ip_bytes_out_delta: 0,
+        })
+        .unwrap();
+    let old = (Utc::now() - Duration::seconds(21)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    connection
+        .execute(
+            "UPDATE control_sessions SET started_at = ?2, last_heartbeat_at = ?2 WHERE id = ?1",
+            rusqlite::params![orphaned.0.to_string(), old],
+        )
+        .unwrap();
+    drop(connection);
+
+    let delayed = delayed_decision(&authorization, orphaned);
+    assert_eq!(denied(delayed), DenyReason::Revoked);
+    assert_eq!(used_bytes(&fixture.db, fixture.user_id), 5);
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    let termination: String = connection
+        .query_row(
+            "SELECT termination FROM control_sessions WHERE id = ?1",
+            [orphaned.0.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(termination, "expired");
+    drop(connection);
+    assert!(matches!(
+        authorization.open(open(second.id)).unwrap(),
+        AuthorizationDecision::Allowed { .. }
+    ));
+}
+
+fn delayed_decision(
+    authorization: &AuthorizationService,
+    control_session_id: ControlSessionId,
+) -> AuthorizationDecision {
+    authorization
+        .heartbeat(Heartbeat {
+            control_session_id,
+            request_id: Uuid::new_v4(),
+            ip_bytes_in_delta: 100,
+            ip_bytes_out_delta: 100,
+        })
+        .unwrap()
+}
+
+#[test]
+fn orphaned_session_lease_recovers_shared_cap_after_service_reopen_without_resurrecting_it() {
+    let fixture = fixture(user("Alice", None, 1));
+    let first = fixture.profiles.create(fixture.user_id).unwrap().profile;
+    let second = fixture.profiles.create(fixture.user_id).unwrap().profile;
+    let authorization = AuthorizationService::new(Arc::clone(&fixture.db));
+    let (orphaned, _) = allowed(authorization.open(open(first.id)).unwrap());
+    assert!(matches!(
+        authorization
+            .heartbeat(Heartbeat {
+                control_session_id: orphaned,
+                request_id: Uuid::new_v4(),
+                ip_bytes_in_delta: 5,
+                ip_bytes_out_delta: 0,
+            })
+            .unwrap(),
+        AuthorizationDecision::Allowed { .. }
+    ));
+
+    // Simulate a dead data plane after its last committed batch; no close arrives.
+    let old = (Utc::now() - Duration::seconds(21)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    connection
+        .execute(
+            "UPDATE control_sessions SET started_at = ?2, last_heartbeat_at = ?2 WHERE id = ?1",
+            rusqlite::params![orphaned.0.to_string(), old],
+        )
+        .unwrap();
+    drop(connection);
+    drop(authorization);
+
+    let reopened_db = Arc::new(ControlDb::open(&fixture.path).unwrap());
+    let reopened = AuthorizationService::new(reopened_db);
+    let (replacement, _) = allowed(reopened.open(open(second.id)).unwrap());
+
+    let delayed = reopened
+        .heartbeat(Heartbeat {
+            control_session_id: orphaned,
+            request_id: Uuid::new_v4(),
+            ip_bytes_in_delta: 100,
+            ip_bytes_out_delta: 100,
+        })
+        .unwrap();
+    assert_eq!(denied(delayed), DenyReason::Revoked);
+    assert_eq!(used_bytes(&fixture.db, fixture.user_id), 5);
+
+    assert!(matches!(
+        reopened
+            .heartbeat(Heartbeat {
+                control_session_id: replacement,
+                request_id: Uuid::new_v4(),
+                ip_bytes_in_delta: 7,
+                ip_bytes_out_delta: 11,
+            })
+            .unwrap(),
+        AuthorizationDecision::Allowed { .. }
+    ));
+    assert_eq!(used_bytes(&fixture.db, fixture.user_id), 23);
+
+    // A recent heartbeat, not the original start time, keeps a healthy session leased.
+    let connection = rusqlite::Connection::open(&fixture.path).unwrap();
+    connection
+        .execute(
+            "UPDATE control_sessions SET started_at = ?2 WHERE id = ?1",
+            rusqlite::params![replacement.0.to_string(), old],
+        )
+        .unwrap();
+    drop(connection);
+    assert_eq!(
+        denied(reopened.open(open(first.id)).unwrap()),
+        DenyReason::SessionLimit
+    );
 }
 
 #[test]

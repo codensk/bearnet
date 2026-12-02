@@ -31,7 +31,7 @@ fn fresh_migration_creates_versioned_schema_in_wal_mode() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let journal_mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
@@ -89,8 +89,75 @@ fn v1_profiles_gain_public_material_columns_without_secret_backfill() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     assert_eq!(stored, ("legacy-profile".to_owned(), None, None));
+}
+
+#[test]
+fn v4_sessions_backfill_lease_from_their_start_timestamp() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("control.db");
+    let user_id = Uuid::from_u128(41);
+    let profile_id = Uuid::from_u128(42);
+    let session_id = Uuid::from_u128(43);
+    let started_at = "2026-01-02T03:04:05.000000Z";
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(concat!(
+                include_str!("../migrations/0001_initial.sql"),
+                include_str!("../migrations/0002_profiles.sql"),
+                include_str!("../migrations/0003_runtime_outbox.sql"),
+                include_str!("../migrations/0004_authorization.sql"),
+            ))
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO users (\
+                    id, name, normalized_name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at\
+                 ) VALUES (?1, 'Alice', 'alice', 1, NULL, NULL, 0, 1, ?2)",
+                params![user_id.to_string(), started_at],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO profiles (id, user_id) VALUES (?1, ?2)",
+                params![profile_id.to_string(), user_id.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO control_sessions (\
+                    id, open_request_id, profile_id, user_id, started_at, ip_bytes_in, ip_bytes_out\
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)",
+                params![
+                    session_id.to_string(),
+                    Uuid::from_u128(44).to_string(),
+                    profile_id.to_string(),
+                    user_id.to_string(),
+                    started_at,
+                ],
+            )
+            .unwrap();
+        connection
+            .execute_batch("PRAGMA user_version = 4;")
+            .unwrap();
+    }
+    let db = ControlDb::open(&path).unwrap();
+
+    db.migrate().unwrap();
+
+    let connection = Connection::open(path).unwrap();
+    let (version, last_heartbeat_at): (i64, String) = connection
+        .query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version), last_heartbeat_at \
+             FROM control_sessions WHERE id = ?1",
+            [session_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(version, 5);
+    assert_eq!(last_heartbeat_at, started_at);
 }
 
 #[test]
