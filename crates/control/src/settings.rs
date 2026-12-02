@@ -1,0 +1,563 @@
+use crate::audit::{insert_event, AuditAction, AuditMetadata};
+use crate::{ControlDb, Error, Result};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use url::Url;
+
+const MIN_MTU: u32 = 1280;
+const MAX_MTU: u32 = 65517;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PortProtocol {
+    Tcp,
+    Udp,
+}
+
+pub trait PortChecker: Send + Sync + 'static {
+    fn is_occupied(&self, address: SocketAddr, protocol: PortProtocol) -> bool;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AvailablePorts;
+
+impl PortChecker for AvailablePorts {
+    fn is_occupied(&self, _address: SocketAddr, _protocol: PortProtocol) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemPortChecker;
+
+impl PortChecker for SystemPortChecker {
+    fn is_occupied(&self, address: SocketAddr, protocol: PortProtocol) -> bool {
+        match protocol {
+            PortProtocol::Tcp => TcpListener::bind(address).is_err(),
+            PortProtocol::Udp => UdpSocket::bind(address).is_err(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsInput {
+    pub admin_port: u32,
+    pub domain: String,
+    pub panel_url: String,
+    pub vpn_url: String,
+    pub decoy_url: String,
+    pub public_udp_endpoint: SocketAddr,
+    pub direct_udp_listen: SocketAddr,
+    pub relay_listen: SocketAddr,
+    pub gateway_listen: SocketAddr,
+    pub gateway_upstream: SocketAddr,
+    pub dns_servers: Vec<IpAddr>,
+    pub mtu: u32,
+    pub retention_days: u64,
+    pub websocket_path: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatedSettings {
+    pub admin_port: u16,
+    pub domain: String,
+    pub panel_url: String,
+    pub vpn_url: String,
+    pub decoy_url: String,
+    pub public_udp_endpoint: SocketAddr,
+    pub direct_udp_listen: SocketAddr,
+    pub relay_listen: SocketAddr,
+    pub gateway_listen: SocketAddr,
+    pub gateway_upstream: SocketAddr,
+    pub dns_servers: Vec<IpAddr>,
+    pub mtu: u32,
+    pub retention_days: u64,
+    pub websocket_path: String,
+}
+
+impl ValidatedSettings {
+    pub fn validate(
+        input: SettingsInput,
+        current: Option<&ValidatedSettings>,
+        checker: &dyn PortChecker,
+    ) -> Result<Self> {
+        if !(1024..=65535).contains(&input.admin_port) {
+            return Err(Error::InvalidSettingsField("admin_port"));
+        }
+        let admin_port = input.admin_port as u16;
+        validate_domain(&input.domain)?;
+        validate_url(
+            &input.panel_url,
+            "panel_url",
+            Some(&input.domain),
+            Some(admin_port),
+        )?;
+        validate_url(&input.vpn_url, "vpn_url", Some(&input.domain), None)?;
+        validate_url(&input.decoy_url, "decoy_url", None, None)?;
+        if !(MIN_MTU..=MAX_MTU).contains(&input.mtu) {
+            return Err(Error::InvalidSettingsField("mtu"));
+        }
+        if input.retention_days == 0 || input.retention_days > 3650 {
+            return Err(Error::InvalidSettingsField("retention_days"));
+        }
+        if input.dns_servers.is_empty()
+            || input.dns_servers.len() > 4
+            || input
+                .dns_servers
+                .iter()
+                .any(|address| address.is_unspecified() || address.is_multicast())
+            || input.dns_servers.iter().collect::<HashSet<_>>().len() != input.dns_servers.len()
+        {
+            return Err(Error::InvalidSettingsField("dns_servers"));
+        }
+        if input.websocket_path.is_empty()
+            || input.websocket_path.len() > 256
+            || !input.websocket_path.starts_with('/')
+            || input.websocket_path.contains(['?', '#'])
+        {
+            return Err(Error::InvalidSettingsField("websocket_path"));
+        }
+        if input.public_udp_endpoint.ip().is_unspecified()
+            || input.public_udp_endpoint.ip().is_multicast()
+            || input.public_udp_endpoint.port() == 0
+            || input.public_udp_endpoint.port() != input.direct_udp_listen.port()
+        {
+            return Err(Error::InvalidSettingsField("public_udp_endpoint"));
+        }
+        if input.direct_udp_listen.port() == 0 {
+            return Err(Error::InvalidSettingsField("direct_udp_listen"));
+        }
+        if input.relay_listen.port() == 0 || !input.relay_listen.ip().is_loopback() {
+            return Err(Error::InvalidSettingsField("relay_listen"));
+        }
+        if input.gateway_listen.port() == 0 || !input.gateway_listen.ip().is_loopback() {
+            return Err(Error::InvalidSettingsField("gateway_listen"));
+        }
+        if input.gateway_upstream != input.relay_listen {
+            return Err(Error::InvalidSettingsField("gateway_upstream"));
+        }
+        let listeners = [
+            (admin_port, "admin_port"),
+            (input.direct_udp_listen.port(), "direct_udp_listen"),
+            (input.relay_listen.port(), "relay_listen"),
+            (input.gateway_listen.port(), "gateway_listen"),
+        ];
+        let mut ports = HashSet::new();
+        if listeners.iter().any(|(port, _)| !ports.insert(*port)) {
+            return Err(Error::InvalidSettingsField("ports"));
+        }
+        let admin_address = SocketAddr::from(([127, 0, 0, 1], admin_port));
+        if current.map(|current| current.admin_port) != Some(admin_port)
+            && checker.is_occupied(admin_address, PortProtocol::Tcp)
+        {
+            return Err(Error::PortOccupied("admin_port"));
+        }
+        for (field, address, protocol, unchanged) in [
+            (
+                "direct_udp_listen",
+                input.direct_udp_listen,
+                PortProtocol::Udp,
+                current.is_some_and(|current| current.direct_udp_listen == input.direct_udp_listen),
+            ),
+            (
+                "relay_listen",
+                input.relay_listen,
+                PortProtocol::Udp,
+                current.is_some_and(|current| current.relay_listen == input.relay_listen),
+            ),
+            (
+                "gateway_listen",
+                input.gateway_listen,
+                PortProtocol::Tcp,
+                current.is_some_and(|current| current.gateway_listen == input.gateway_listen),
+            ),
+        ] {
+            if !unchanged && checker.is_occupied(address, protocol) {
+                return Err(Error::PortOccupied(field));
+            }
+        }
+        Ok(Self {
+            admin_port,
+            domain: input.domain,
+            panel_url: input.panel_url,
+            vpn_url: input.vpn_url,
+            decoy_url: input.decoy_url,
+            public_udp_endpoint: input.public_udp_endpoint,
+            direct_udp_listen: input.direct_udp_listen,
+            relay_listen: input.relay_listen,
+            gateway_listen: input.gateway_listen,
+            gateway_upstream: input.gateway_upstream,
+            dns_servers: input.dns_servers,
+            mtu: input.mtu,
+            retention_days: input.retention_days,
+            websocket_path: input.websocket_path,
+        })
+    }
+}
+
+fn validate_domain(domain: &str) -> Result<()> {
+    if domain.len() > 253
+        || !domain.is_ascii()
+        || domain != domain.to_ascii_lowercase()
+        || domain.split('.').count() < 2
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(Error::InvalidSettingsField("domain"));
+    }
+    Ok(())
+}
+
+fn validate_url(
+    value: &str,
+    field: &'static str,
+    expected_domain: Option<&str>,
+    expected_port: Option<u16>,
+) -> Result<()> {
+    let url = Url::parse(value).map_err(|_| Error::InvalidSettingsField(field))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || url.cannot_be_a_base()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || (field != "decoy_url" && (url.query().is_some() || !matches!(url.path(), "" | "/")))
+        || expected_domain.is_some_and(|domain| url.host_str() != Some(domain))
+        || expected_port.is_some_and(|port| url.port_or_known_default() != Some(port))
+    {
+        return Err(Error::InvalidSettingsField(field));
+    }
+    Ok(())
+}
+
+pub trait SettingsHelper: Send + Sync + 'static {
+    fn render_config(&self, revision: u64, settings: &ValidatedSettings) -> Result<()>;
+    fn reload(&self, revision: u64) -> Result<()>;
+    fn rollback(&self, revision: u64) -> Result<()>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UnavailableSettingsHelper;
+
+impl SettingsHelper for UnavailableSettingsHelper {
+    fn render_config(&self, _revision: u64, _settings: &ValidatedSettings) -> Result<()> {
+        Err(Error::MaintenanceUnavailable)
+    }
+
+    fn reload(&self, _revision: u64) -> Result<()> {
+        Err(Error::MaintenanceUnavailable)
+    }
+
+    fn rollback(&self, _revision: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SettingsView {
+    pub revision: u64,
+    pub settings: ValidatedSettings,
+}
+
+pub struct SettingsService {
+    db: Arc<ControlDb>,
+    checker: Arc<dyn PortChecker>,
+    helper: Arc<dyn SettingsHelper>,
+}
+
+impl SettingsService {
+    pub fn new(
+        db: Arc<ControlDb>,
+        initial: SettingsInput,
+        checker: Arc<dyn PortChecker>,
+        helper: Arc<dyn SettingsHelper>,
+    ) -> Result<Self> {
+        let service = Self {
+            db,
+            checker,
+            helper,
+        };
+        if let Some((revision, _)) = service.pending()? {
+            service.helper.rollback(revision)?;
+            service.mark_failed(revision, "system")?;
+        }
+        if service.current_optional()?.is_some() {
+            return Ok(service);
+        }
+        let validated = ValidatedSettings::validate(initial, None, service.checker.as_ref())?;
+        let serialized = serialize_settings(&validated)?;
+        let mut connection = service.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if active_settings(&transaction)?.is_some() || pending_revision(&transaction)?.is_some() {
+            return Err(Error::SettingsConflict);
+        }
+        transaction.execute(
+            "INSERT INTO settings_revisions (revision, state, settings_json, created_at) \
+             VALUES (1, 'active', ?1, ?2)",
+            params![serialized, crate::db::format_timestamp(chrono::Utc::now())],
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        Ok(service)
+    }
+
+    pub fn db(&self) -> Arc<ControlDb> {
+        Arc::clone(&self.db)
+    }
+
+    pub fn current(&self) -> Result<SettingsView> {
+        self.current_optional()?
+            .ok_or(Error::SettingsNotInitialized)
+    }
+
+    fn current_optional(&self) -> Result<Option<SettingsView>> {
+        let connection = self.db.lock_connection()?;
+        active_settings(&connection)
+    }
+
+    fn pending(&self) -> Result<Option<(u64, ValidatedSettings)>> {
+        let connection = self.db.lock_connection()?;
+        pending_settings(&connection)
+    }
+
+    pub fn apply(&self, input: SettingsInput) -> Result<SettingsView> {
+        let current = self.current()?;
+        self.apply_at("admin", current.revision, input)
+    }
+
+    pub fn apply_at(
+        &self,
+        actor: &str,
+        expected_revision: u64,
+        input: SettingsInput,
+    ) -> Result<SettingsView> {
+        let current = self.current()?;
+        if current.revision != expected_revision {
+            return Err(Error::SettingsConflict);
+        }
+        let validated =
+            ValidatedSettings::validate(input, Some(&current.settings), self.checker.as_ref())?;
+        let revision = self.begin_pending(current.revision, &validated)?;
+        let applied = self
+            .helper
+            .render_config(revision, &validated)
+            .and_then(|()| self.helper.reload(revision));
+        if let Err(error) = applied {
+            let _ = self.helper.rollback(revision);
+            let _ = self.mark_failed(revision, actor);
+            return Err(error);
+        }
+        match self.commit_active(current.revision, revision, validated, actor) {
+            Ok(view) => Ok(view),
+            Err(error) => {
+                let _ = self.helper.rollback(revision);
+                let _ = self.mark_failed(revision, actor);
+                Err(error)
+            }
+        }
+    }
+
+    fn begin_pending(&self, active_revision: u64, settings: &ValidatedSettings) -> Result<u64> {
+        let serialized = serialize_settings(settings)?;
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if pending_revision(&transaction)?.is_some()
+            || active_settings(&transaction)?.map(|view| view.revision) != Some(active_revision)
+        {
+            return Err(Error::SettingsConflict);
+        }
+        let maximum: Option<i64> =
+            transaction.query_row("SELECT max(revision) FROM settings_revisions", [], |row| {
+                row.get(0)
+            })?;
+        let maximum = maximum
+            .map_or(Ok(0), u64::try_from)
+            .map_err(|_| Error::IntegerOverflow {
+                field: "settings_revision",
+            })?;
+        let revision = maximum.checked_add(1).ok_or(Error::IntegerOverflow {
+            field: "settings_revision",
+        })?;
+        let stored_revision = i64::try_from(revision).map_err(|_| Error::IntegerOverflow {
+            field: "settings_revision",
+        })?;
+        transaction.execute(
+            "INSERT INTO settings_revisions (revision, state, settings_json, created_at) \
+             VALUES (?1, 'pending', ?2, ?3)",
+            params![
+                stored_revision,
+                serialized,
+                crate::db::format_timestamp(chrono::Utc::now())
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(revision)
+    }
+
+    fn commit_active(
+        &self,
+        previous_revision: u64,
+        revision: u64,
+        settings: ValidatedSettings,
+        actor: &str,
+    ) -> Result<SettingsView> {
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if pending_revision(&transaction)? != Some(revision)
+            || active_settings(&transaction)?.map(|view| view.revision) != Some(previous_revision)
+        {
+            return Err(Error::SettingsConflict);
+        }
+        let previous = i64::try_from(previous_revision).map_err(|_| Error::IntegerOverflow {
+            field: "settings_revision",
+        })?;
+        let current = i64::try_from(revision).map_err(|_| Error::IntegerOverflow {
+            field: "settings_revision",
+        })?;
+        transaction.execute(
+            "UPDATE settings_revisions SET state = 'superseded' WHERE revision = ?1 AND state = 'active'",
+            [previous],
+        )?;
+        transaction.execute(
+            "UPDATE settings_revisions SET state = 'active' WHERE revision = ?1 AND state = 'pending'",
+            [current],
+        )?;
+        insert_event(
+            &transaction,
+            actor,
+            AuditAction::SettingsApply,
+            None,
+            AuditMetadata::Revision(revision),
+        )?;
+        transaction.commit()?;
+        Ok(SettingsView { revision, settings })
+    }
+
+    fn mark_failed(&self, revision: u64, actor: &str) -> Result<()> {
+        let revision_i64 = i64::try_from(revision).map_err(|_| Error::IntegerOverflow {
+            field: "settings_revision",
+        })?;
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE settings_revisions SET state = 'failed' WHERE revision = ?1 AND state = 'pending'",
+            [revision_i64],
+        )?;
+        insert_event(
+            &transaction,
+            actor,
+            AuditAction::SettingsApplyFailed,
+            None,
+            AuditMetadata::Revision(revision),
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+fn serialize_settings(settings: &ValidatedSettings) -> Result<String> {
+    serde_json::to_string(settings).map_err(|_| Error::SettingsSerialization)
+}
+
+fn active_settings(connection: &Connection) -> Result<Option<SettingsView>> {
+    connection
+        .query_row(
+            "SELECT revision, settings_json FROM settings_revisions WHERE state = 'active'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .map(|(revision, settings)| {
+            decode_settings(revision, &settings).map(|settings| SettingsView {
+                revision: settings.0,
+                settings: settings.1,
+            })
+        })
+        .transpose()
+}
+
+fn pending_settings(connection: &Connection) -> Result<Option<(u64, ValidatedSettings)>> {
+    connection
+        .query_row(
+            "SELECT revision, settings_json FROM settings_revisions WHERE state = 'pending'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .map(|(revision, settings)| decode_settings(revision, &settings))
+        .transpose()
+}
+
+fn pending_revision(connection: &Connection) -> Result<Option<u64>> {
+    connection
+        .query_row(
+            "SELECT revision FROM settings_revisions WHERE state = 'pending'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|revision| {
+            u64::try_from(revision).map_err(|_| Error::IntegerOverflow {
+                field: "settings_revision",
+            })
+        })
+        .transpose()
+}
+
+fn decode_settings(revision: i64, serialized: &str) -> Result<(u64, ValidatedSettings)> {
+    let revision = u64::try_from(revision).map_err(|_| Error::IntegerOverflow {
+        field: "settings_revision",
+    })?;
+    let settings = serde_json::from_str(serialized).map_err(|_| Error::InvalidSettingsStorage)?;
+    Ok((revision, settings))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlConfig {
+    pub version: u32,
+    pub database_path: PathBuf,
+    pub runtime_path: PathBuf,
+    pub service_token: String,
+    pub server_identity_private_key: String,
+    pub maintenance_socket: PathBuf,
+    pub settings: SettingsInput,
+}
+
+impl ControlConfig {
+    pub fn parse(text: &str) -> Result<Self> {
+        let config: Self = toml::from_str(text).map_err(|_| Error::InvalidControlConfig)?;
+        if config.version != 1 || config.service_token.len() < 16 || config.service_token.is_empty()
+        {
+            return Err(Error::InvalidControlConfig);
+        }
+        Ok(config)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let file = std::fs::File::open(path).map_err(|_| Error::InvalidControlConfig)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::InvalidControlConfig)?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(Error::InvalidControlConfig);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| Error::InvalidControlConfig)?;
+        Self::parse(&text)
+    }
+}

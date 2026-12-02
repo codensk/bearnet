@@ -29,14 +29,34 @@ const MAX_BODY_BYTES: usize = 4 * 1024;
 struct ServiceToken([u8; 32]);
 
 pub fn router(service: Arc<AuthorizationService>, service_token: String) -> Router {
+    router_inner(service, service_token, true)
+}
+
+pub(crate) fn router_for_assembly(
+    service: Arc<AuthorizationService>,
+    service_token: String,
+) -> Router {
+    router_inner(service, service_token, false)
+}
+
+fn router_inner(
+    service: Arc<AuthorizationService>,
+    service_token: String,
+    fallback: bool,
+) -> Router {
     let token = ServiceToken(Sha256::digest(service_token.as_bytes()).into());
-    Router::new()
+    let router = Router::new()
         .route("/internal/v1/sessions/open", post(open))
         .route("/internal/v1/sessions/{id}/heartbeat", post(heartbeat))
         .route("/internal/v1/sessions/{id}/close", post(close))
         .route("/internal/v1/metrics/events", post(events))
-        .fallback(not_found)
-        .with_state(service)
+        .with_state(service);
+    let router = if fallback {
+        router.fallback(not_found)
+    } else {
+        router
+    };
+    router
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(token, authorize))
 }

@@ -1,0 +1,938 @@
+use axum::body::Body;
+use bearnet_control::http::{admin_router, admin_router_with_mode, AdminHttpMode, AdminServices};
+use bearnet_control::{
+    AdminAuthService, AuditService, AvailablePorts, BootstrapConfirmRequest, ControlDb,
+    HttpsProfileConfig, LoginRequest, MaintenanceService, NewUser, ProfileService,
+    ProfileServiceConfig, RuntimeSnapshot, SettingsHelper, SettingsInput, SettingsService,
+    ValidatedSettings,
+};
+use bearnet_protocol::IdentityKeyPair;
+use chrono::{DateTime, Utc};
+use data_encoding::BASE32;
+use hmac::{Hmac, Mac};
+use http::header::{CONTENT_TYPE, COOKIE};
+use http::{HeaderMap, Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use sha1::Sha1;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tempfile::{tempdir, TempDir};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PASSWORD: &str = "new correct horse battery staple";
+const SOURCE_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
+
+struct SuccessfulSettingsHelper;
+
+impl SettingsHelper for SuccessfulSettingsHelper {
+    fn render_config(
+        &self,
+        _revision: u64,
+        _settings: &ValidatedSettings,
+    ) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+
+    fn reload(&self, _revision: u64) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+
+    fn rollback(&self, _revision: u64) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+}
+
+struct Fixture {
+    _directory: TempDir,
+    database_path: PathBuf,
+    runtime_path: PathBuf,
+    db: Arc<ControlDb>,
+    app: axum::Router,
+    services: AdminServices,
+    cookie: String,
+    csrf: String,
+    session_secret: String,
+    bootstrap_secret: String,
+}
+
+fn totp_code_at(secret: &str, timestamp: DateTime<Utc>) -> String {
+    let secret = BASE32.decode(secret.as_bytes()).unwrap();
+    let step = u64::try_from(timestamp.timestamp()).unwrap() / 30;
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&secret).unwrap();
+    mac.update(&step.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = usize::from(digest[19] & 0x0f);
+    let binary = (u32::from(digest[offset] & 0x7f) << 24)
+        | (u32::from(digest[offset + 1]) << 16)
+        | (u32::from(digest[offset + 2]) << 8)
+        | u32::from(digest[offset + 3]);
+    format!("{:06}", binary % 1_000_000)
+}
+
+fn settings() -> SettingsInput {
+    SettingsInput {
+        admin_port: 9443,
+        domain: "vpn.example".to_owned(),
+        panel_url: "https://vpn.example:9443".to_owned(),
+        vpn_url: "https://vpn.example".to_owned(),
+        decoy_url: "https://decoy.example/news".to_owned(),
+        public_udp_endpoint: "192.0.2.20:51820".parse().unwrap(),
+        direct_udp_listen: "0.0.0.0:51820".parse().unwrap(),
+        relay_listen: "127.0.0.1:51821".parse().unwrap(),
+        gateway_listen: "127.0.0.1:8443".parse().unwrap(),
+        gateway_upstream: "127.0.0.1:51821".parse().unwrap(),
+        dns_servers: vec![
+            "1.1.1.1".parse().unwrap(),
+            "2606:4700:4700::1111".parse().unwrap(),
+        ],
+        mtu: 1420,
+        retention_days: 30,
+        websocket_path: "/private-relay".to_owned(),
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempdir().unwrap();
+        let database_path = directory.path().join("control.db");
+        let runtime_path = directory.path().join("runtime.json");
+        let db = Arc::new(ControlDb::open(&database_path).unwrap());
+        db.migrate().unwrap();
+        let auth = Arc::new(AdminAuthService::new(Arc::clone(&db)).unwrap());
+        let bootstrap = auth.bootstrap_begin("admin").unwrap();
+        let bootstrap_secret = bootstrap.totp_secret.clone();
+        auth.bootstrap_confirm(BootstrapConfirmRequest {
+            bootstrap_token: bootstrap.bootstrap_token.clone(),
+            password: bootstrap.password.clone(),
+            new_password: PASSWORD.to_owned(),
+            totp: totp_code_at(&bootstrap.totp_secret, Utc::now()),
+        })
+        .unwrap();
+        let session = auth
+            .login(
+                LoginRequest {
+                    username: "admin".to_owned(),
+                    password: PASSWORD.to_owned(),
+                    totp: totp_code_at(
+                        &bootstrap.totp_secret,
+                        Utc::now() + chrono::Duration::seconds(30),
+                    ),
+                },
+                SOURCE_IP,
+            )
+            .unwrap();
+        let session_secret = session.token.clone();
+        let cookie = format!("bearnet_admin_session={}", session.token);
+        let csrf = session.info.csrf_token.clone();
+        let identity = IdentityKeyPair::from_private(vec![0x42; 32]).unwrap();
+        let mut profile_config = ProfileServiceConfig::new(
+            identity.public_key(),
+            "192.0.2.20:51820",
+            runtime_path.clone(),
+        );
+        profile_config.https = Some(HttpsProfileConfig {
+            endpoint: "https://vpn.example".to_owned(),
+            websocket_path: "/private-relay".to_owned(),
+            certificate_sha256: None,
+        });
+        profile_config.transport_mode = bearnet_control::ProfileTransportMode::Auto;
+        let profiles = Arc::new(ProfileService::new(Arc::clone(&db), profile_config).unwrap());
+        let settings_service = Arc::new(
+            SettingsService::new(
+                Arc::clone(&db),
+                settings(),
+                Arc::new(AvailablePorts),
+                Arc::new(SuccessfulSettingsHelper),
+            )
+            .unwrap(),
+        );
+        let audit = Arc::new(AuditService::new(Arc::clone(&db)));
+        let maintenance = Arc::new(MaintenanceService::new(
+            directory.path().join("missing-helper.sock"),
+        ));
+        let services = AdminServices {
+            db: Arc::clone(&db),
+            auth,
+            profiles: Arc::clone(&profiles),
+            settings: settings_service,
+            audit,
+            maintenance,
+        };
+        let app = admin_router_with_mode(services.clone(), AdminHttpMode::LoopbackTest);
+        Self {
+            _directory: directory,
+            database_path,
+            runtime_path,
+            db,
+            app,
+            services,
+            cookie,
+            csrf,
+            session_secret,
+            bootstrap_secret,
+        }
+    }
+
+    fn auth(&self, mut request: Request<Body>, csrf: bool) -> Request<Body> {
+        request
+            .headers_mut()
+            .insert(COOKIE, self.cookie.parse().unwrap());
+        if csrf {
+            request
+                .headers_mut()
+                .insert("x-csrf-token", self.csrf.parse().unwrap());
+        }
+        request
+    }
+}
+
+struct TestResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl TestResponse {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.body.clone()).unwrap()
+    }
+}
+
+async fn send(app: &axum::Router, request: Request<Body>) -> TestResponse {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    TestResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let mut request = builder
+        .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            12345,
+        ))));
+    request
+}
+
+fn proxy_headers(request: &mut Request<Body>) {
+    request
+        .headers_mut()
+        .insert("x-forwarded-proto", "https".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-bearnet-client-ip", "192.0.2.10".parse().unwrap());
+}
+
+fn user_body(name: &str) -> Value {
+    json!({
+        "name": name,
+        "expires_at": "2030-01-02T03:04:05Z",
+        "quota_bytes": 1000,
+        "max_sessions": 2
+    })
+}
+
+fn mutation_cases() -> Vec<(Method, String, Option<Value>)> {
+    let id = Uuid::new_v4();
+    vec![
+        (
+            Method::POST,
+            "/api/v1/users".to_owned(),
+            Some(user_body("Alice")),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/users/{id}"),
+            Some(user_body("Alice")),
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/users/{id}/disable"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/users/{id}/reset-quota"),
+            Some(json!({})),
+        ),
+        (Method::DELETE, format!("/api/v1/users/{id}"), None),
+        (
+            Method::POST,
+            "/api/v1/profiles".to_owned(),
+            Some(json!({"user_id": id})),
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/profiles/{id}/reissue"),
+            Some(json!({})),
+        ),
+        (Method::DELETE, format!("/api/v1/profiles/{id}"), None),
+        (
+            Method::PUT,
+            "/api/v1/settings".to_owned(),
+            Some(serde_json::to_value(settings()).unwrap()),
+        ),
+        (Method::POST, "/api/v1/backup".to_owned(), Some(json!({}))),
+        (
+            Method::POST,
+            "/api/v1/backup/restore".to_owned(),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/maintenance/apply-update".to_owned(),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/maintenance/rollback".to_owned(),
+            Some(json!({})),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn every_management_route_requires_admin_and_every_mutation_requires_csrf() {
+    let fixture = Fixture::new();
+    for uri in [
+        "/api/v1/users?page=1&page_size=100",
+        "/api/v1/profiles?page=1&page_size=100",
+        "/api/v1/settings",
+        "/api/v1/audit?page=1&page_size=100",
+        "/api/v1/maintenance/status",
+        "/api/v1/maintenance/check-update",
+        "/api/v1/openapi.json",
+    ] {
+        let response = send(&fixture.app, request(Method::GET, uri, None)).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "GET {uri}");
+        assert_eq!(response.json()["code"], "authentication_required");
+    }
+
+    for (method, uri, body) in mutation_cases() {
+        let response = send(&fixture.app, request(method.clone(), &uri, body.clone())).await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated {method} {uri}"
+        );
+        let missing_csrf = fixture.auth(request(method.clone(), &uri, body.clone()), false);
+        let response = send(&fixture.app, missing_csrf).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "missing CSRF {method} {uri}"
+        );
+        assert_eq!(response.json()["code"], "invalid_csrf");
+        assert!(!response.json()["message"].as_str().unwrap().is_ascii());
+    }
+}
+
+#[tokio::test]
+async fn mutations_reject_wrong_content_types_oversized_unknown_and_invalid_bodies() {
+    let fixture = Fixture::new();
+    for (method, uri, _) in mutation_cases() {
+        let mut request = request(method.clone(), &uri, None);
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, "text/plain".parse().unwrap());
+        *request.body_mut() = Body::from("not json");
+        let response = send(&fixture.app, fixture.auth(request, true)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{method} {uri}"
+        );
+        assert_eq!(response.json()["code"], "unsupported_media_type");
+    }
+
+    let unknown = fixture.auth(
+        request(
+            Method::POST,
+            "/api/v1/users",
+            Some(json!({
+                "name": "Alice",
+                "expires_at": null,
+                "quota_bytes": null,
+                "max_sessions": 1,
+                "unexpected": true
+            })),
+        ),
+        true,
+    );
+    let response = send(&fixture.app, unknown).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(response.json()["code"], "invalid_request");
+
+    let mut malformed = request(Method::POST, "/api/v1/users", None);
+    malformed
+        .headers_mut()
+        .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    *malformed.body_mut() = Body::from("{broken");
+    let response = send(&fixture.app, fixture.auth(malformed, true)).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(response.json()["code"], "invalid_request");
+
+    let oversized = fixture.auth(
+        request(
+            Method::POST,
+            "/api/v1/users",
+            Some(json!({
+                "name": "x".repeat(17 * 1024),
+                "expires_at": null,
+                "quota_bytes": null,
+                "max_sessions": 1
+            })),
+        ),
+        true,
+    );
+    let response = send(&fixture.app, oversized).await;
+    assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response.json()["code"], "payload_too_large");
+}
+
+#[tokio::test]
+async fn crud_profile_secrets_runtime_revocation_and_audit_follow_the_privacy_contract() {
+    let fixture = Fixture::new();
+    let created = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::POST, "/api/v1/users", Some(user_body("Alice"))),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let user = created.json();
+    let user_id = user["id"].as_str().unwrap().to_owned();
+    assert_eq!(user["used_bytes"], 0);
+    assert_eq!(user["max_sessions"], 2);
+
+    let fetched = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::GET, &format!("/api/v1/users/{user_id}"), None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.json()["name"], "Alice");
+
+    let updated = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::PUT,
+                &format!("/api/v1/users/{user_id}"),
+                Some(json!({
+                    "name": "Alice renamed",
+                    "expires_at": "2031-02-03T04:05:06Z",
+                    "quota_bytes": 2000,
+                    "max_sessions": 3
+                })),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_eq!(updated.json()["max_sessions"], 3);
+    assert_eq!(updated.json()["used_bytes"], 0);
+
+    let issued = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/profiles",
+                Some(json!({"user_id": user_id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::CREATED);
+    let issued_json = issued.json();
+    let profile_id = issued_json["profile"]["id"].as_str().unwrap().to_owned();
+    assert!(issued_json["download"]["filename"]
+        .as_str()
+        .unwrap()
+        .ends_with(".bearnet"));
+    let download_text = issued_json["download"]["contents"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let download: Value = serde_json::from_str(&download_text).unwrap();
+    assert_eq!(download["format_version"], 1);
+    assert_eq!(download["profile_id"], profile_id);
+    let old_private = download["identity_private_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_credential = download["https_credential"].as_str().unwrap().to_owned();
+    assert_eq!(download["transport_mode"], "auto");
+
+    for uri in [
+        format!("/api/v1/profiles?user_id={user_id}&page=1&page_size=100"),
+        format!("/api/v1/profiles/{profile_id}"),
+    ] {
+        let response = send(
+            &fixture.app,
+            fixture.auth(request(Method::GET, &uri, None), false),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{uri}");
+        assert!(!response.text().contains(&old_private));
+        assert!(!response.text().contains(&old_credential));
+        assert!(response.json().get("identity_private_key").is_none());
+        assert!(response.json().get("https_credential").is_none());
+    }
+    let download_again = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::GET,
+                &format!("/api/v1/profiles/{profile_id}/download"),
+                None,
+            ),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(download_again.status, StatusCode::GONE);
+    assert_eq!(download_again.json()["code"], "profile_secret_unavailable");
+    assert!(!download_again.text().contains(&old_private));
+
+    let reissued = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                &format!("/api/v1/profiles/{profile_id}/reissue"),
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(reissued.status, StatusCode::OK);
+    let reissued_json = reissued.json();
+    let reissued_download: Value =
+        serde_json::from_str(reissued_json["download"]["contents"].as_str().unwrap()).unwrap();
+    let new_private = reissued_download["identity_private_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let new_credential = reissued_download["https_credential"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(old_private, new_private);
+    assert_ne!(old_credential, new_credential);
+    assert_eq!(
+        RuntimeSnapshot::load(&fixture.runtime_path)
+            .unwrap()
+            .profiles
+            .len(),
+        1
+    );
+
+    let disabled = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                &format!("/api/v1/users/{user_id}/disable"),
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::NO_CONTENT);
+    assert!(RuntimeSnapshot::load(&fixture.runtime_path)
+        .unwrap()
+        .profiles
+        .is_empty());
+    assert!(
+        !fixture
+            .db
+            .user(bearnet_control::UserId(user_id.parse().unwrap()))
+            .unwrap()
+            .enabled
+    );
+
+    let reset = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                &format!("/api/v1/users/{user_id}/reset-quota"),
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+
+    let revoked = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::DELETE,
+                &format!("/api/v1/profiles/{profile_id}"),
+                None,
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT);
+
+    let audit = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/audit?page=1&page_size=100", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    let audit_text = audit.text();
+    let audit_json = audit.json();
+    let actions: Vec<_> = audit_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "auth.bootstrap_begin",
+        "auth.bootstrap_confirm",
+        "auth.login",
+        "user.create",
+        "user.update",
+        "profile.create",
+        "profile.reissue",
+        "user.disable",
+        "user.reset_quota",
+        "profile.revoke",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing audit action {expected}"
+        );
+    }
+    for secret in [
+        old_private,
+        old_credential,
+        new_private,
+        new_credential,
+        fixture.session_secret.clone(),
+        fixture.csrf.clone(),
+        fixture.bootstrap_secret.clone(),
+        PASSWORD.to_owned(),
+        SOURCE_IP.to_string(),
+        download_text,
+    ] {
+        assert!(!audit_text.contains(&secret), "audit exposed a secret");
+        let stored = std::fs::read_to_string(&fixture.database_path).unwrap_or_default();
+        assert!(!stored.contains(&secret));
+    }
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let stored_audit: String = connection
+        .query_row(
+            "SELECT group_concat(action || ':' || metadata_json, '\n') FROM audit_events",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!stored_audit.contains(&SOURCE_IP.to_string()));
+    assert!(!stored_audit.contains(&fixture.csrf));
+
+    let deleted = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::DELETE, &format!("/api/v1/users/{user_id}"), None),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(
+            &fixture.app,
+            fixture.auth(
+                request(Method::GET, &format!("/api/v1/users/{user_id}"), None),
+                false
+            ),
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn user_and_profile_pages_are_bounded_and_searchable() {
+    let fixture = Fixture::new();
+    for index in 0..105 {
+        fixture
+            .db
+            .create_user(NewUser {
+                name: format!("Person {index:03}"),
+                expires_at: None,
+                quota_bytes: None,
+                max_sessions: 1,
+            })
+            .unwrap();
+    }
+    let first = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/users?page=1&page_size=100", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.json()["users"].as_array().unwrap().len(), 100);
+    assert_eq!(first.json()["total"], 105);
+    let second = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/users?page=2&page_size=100", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(second.json()["users"].as_array().unwrap().len(), 5);
+    let search = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::GET,
+                "/api/v1/users?search=person%20010&page=1&page_size=100",
+                None,
+            ),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(search.json()["total"], 1);
+
+    for uri in [
+        "/api/v1/users?page=1&page_size=101",
+        "/api/v1/users?page=0&page_size=100",
+        "/api/v1/users?page=1&page_size=0",
+        "/api/v1/profiles?page=1&page_size=101",
+        "/api/v1/audit?page=1&page_size=101",
+    ] {
+        let response = send(
+            &fixture.app,
+            fixture.auth(request(Method::GET, uri, None), false),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(response.json()["code"], "invalid_pagination");
+    }
+}
+
+#[tokio::test]
+async fn settings_backup_maintenance_and_openapi_routes_are_honest_and_versioned() {
+    let fixture = Fixture::new();
+    let mut changed = settings();
+    changed.retention_days = 45;
+    let applied = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::PUT,
+                "/api/v1/settings",
+                Some(json!({"expected_revision": 1, "settings": changed})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(applied.status, StatusCode::OK);
+    assert_eq!(applied.json()["revision"], 2);
+    assert_eq!(applied.json()["settings"]["retention_days"], 45);
+    let current = send(
+        &fixture.app,
+        fixture.auth(request(Method::GET, "/api/v1/settings", None), false),
+    )
+    .await;
+    assert_eq!(current.json()["settings"]["retention_days"], 45);
+
+    for uri in ["/api/v1/backup", "/api/v1/backup/restore"] {
+        let response = send(
+            &fixture.app,
+            fixture.auth(request(Method::POST, uri, Some(json!({}))), true),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(response.json()["code"], "backup_unavailable");
+        assert!(!response.text().contains("success"));
+    }
+    for (method, uri) in [
+        (Method::GET, "/api/v1/maintenance/status"),
+        (Method::GET, "/api/v1/maintenance/check-update"),
+        (Method::POST, "/api/v1/maintenance/apply-update"),
+        (Method::POST, "/api/v1/maintenance/rollback"),
+    ] {
+        let body = (method == Method::POST).then(|| json!({}));
+        let response = send(&fixture.app, fixture.auth(request(method, uri, body), true)).await;
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(response.json()["code"], "maintenance_unavailable");
+    }
+
+    let schema = send(
+        &fixture.app,
+        fixture.auth(request(Method::GET, "/api/v1/openapi.json", None), false),
+    )
+    .await;
+    assert_eq!(schema.status, StatusCode::OK);
+    let response_headers = schema.headers.clone();
+    let schema = schema.json();
+    assert_eq!(schema["openapi"], "3.0.3");
+    for path in [
+        "/api/v1/users",
+        "/api/v1/profiles",
+        "/api/v1/settings",
+        "/api/v1/audit",
+        "/api/v1/backup",
+        "/api/v1/maintenance/status",
+        "/api/v1/auth/login",
+        "/api/v1/metrics/summary",
+    ] {
+        assert!(
+            schema["paths"].get(path).is_some(),
+            "missing OpenAPI path {path}"
+        );
+    }
+    assert_eq!(
+        schema["components"]["schemas"]["ApiError"]["example"]["code"],
+        "invalid_csrf"
+    );
+    assert_eq!(
+        schema["components"]["schemas"]["LegacyAuthError"]["example"],
+        json!({"error": "authentication failed"})
+    );
+    assert_eq!(
+        schema["paths"]["/api/v1/auth/session"]["get"]["responses"]["401"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/LegacyAuthError"
+    );
+    assert!(
+        schema["paths"]["/api/v1/profiles/{id}/download"]["get"]["responses"]
+            .get("410")
+            .is_some()
+    );
+    assert!(schema["paths"]["/api/v1/backup"]["post"]["responses"]
+        .get("501")
+        .is_some());
+    assert!(
+        schema["paths"]["/api/v1/maintenance/status"]["get"]["responses"]
+            .get("503")
+            .is_some()
+    );
+    assert_eq!(
+        schema["paths"]["/api/v1/settings"]["put"]["requestBody"]["content"]["application/json"]
+            ["example"]["expected_revision"],
+        1
+    );
+    assert_eq!(response_headers[http::header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn production_admin_router_keeps_proxy_https_policy() {
+    let fixture = Fixture::new();
+    let production = admin_router(fixture.services.clone());
+    let response = send(&production, request(Method::GET, "/api/v1/users", None)).await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+    let mut proxied = request(Method::GET, "/api/v1/users", None);
+    proxy_headers(&mut proxied);
+    let response = send(&production, proxied).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn settings_fixture_uses_nonproduction_coherent_values() {
+    let parsed =
+        bearnet_control::ControlConfig::parse(include_str!("fixtures/control.toml")).unwrap();
+    assert_eq!(parsed.version, 1);
+    assert!(parsed.service_token.starts_with("test-only-"));
+    let validated = ValidatedSettings::validate(parsed.settings, None, &AvailablePorts).unwrap();
+    assert_eq!(validated.gateway_upstream, validated.relay_listen);
+    assert!(validated.relay_listen.ip().is_loopback());
+    assert!(validated.gateway_listen.ip().is_loopback());
+    assert!(validated.admin_port >= 1024);
+}
+
+#[tokio::test]
+async fn complete_production_application_mounts_admin_and_internal_routers_without_panic() {
+    let fixture = Fixture::new();
+    let metrics = Arc::new(bearnet_control::MetricsService::new(Arc::clone(
+        &fixture.db,
+    )));
+    let authorization = Arc::new(bearnet_control::AuthorizationService::new(Arc::clone(
+        &fixture.db,
+    )));
+    let app = bearnet_control::production_router(
+        fixture.services.clone(),
+        metrics,
+        authorization,
+        "test-only-internal-token".to_owned(),
+    );
+
+    let mut admin = request(Method::GET, "/api/v1/users", None);
+    proxy_headers(&mut admin);
+    let response = send(&app, admin).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+
+    let mut internal = request(
+        Method::POST,
+        "/internal/v1/metrics/events",
+        Some(json!({
+            "source_id": Uuid::new_v4(),
+            "transport": "udp",
+            "reconnects": 0,
+            "handshake_errors": 0
+        })),
+    );
+    internal.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        "Bearer test-only-internal-token".parse().unwrap(),
+    );
+    let response = send(&app, internal).await;
+    assert_eq!(response.status, StatusCode::NO_CONTENT);
+}

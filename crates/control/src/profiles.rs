@@ -1,8 +1,11 @@
 use crate::{
-    db::{conversion_error, format_timestamp, parse_timestamp, query_user},
+    db::{
+        conversion_error, create_user_in, delete_user_in, disable_user_in, format_timestamp,
+        parse_timestamp, query_user, reset_user_quota_in, update_user_in,
+    },
     error::{Error, Result},
     ipam::IpamConfig,
-    models::{Profile, ProfileTransportMode, UserId},
+    models::{NewUser, Profile, ProfileTransportMode, User, UserId},
     profile_file::ProfileFile,
     runtime::{RuntimeProfile, RuntimeSnapshot},
     ControlDb,
@@ -123,6 +126,12 @@ impl ProfileServiceConfig {
 pub struct IssuedProfile {
     pub profile: Profile,
     pub download: crate::ProfileDownload,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfilePage {
+    pub profiles: Vec<Profile>,
+    pub total: u64,
 }
 
 impl fmt::Debug for IssuedProfile {
@@ -357,6 +366,104 @@ impl ProfileService {
         drop(connection);
         self.reconcile()?;
         Ok(stored.profile)
+    }
+
+    pub fn create_user(&self, new_user: NewUser) -> Result<User> {
+        self.publish_user_change(|transaction| create_user_in(transaction, new_user))
+    }
+
+    pub fn update_user(&self, id: UserId, new_user: NewUser) -> Result<User> {
+        self.publish_user_change(|transaction| update_user_in(transaction, id, new_user))
+    }
+
+    pub fn disable_user(&self, id: UserId) -> Result<()> {
+        self.publish_user_change(|transaction| disable_user_in(transaction, id))
+    }
+
+    pub fn delete_user(&self, id: UserId) -> Result<()> {
+        self.publish_user_change(|transaction| delete_user_in(transaction, id))
+    }
+
+    pub fn reset_user_quota(&self, id: UserId) -> Result<()> {
+        self.publish_user_change(|transaction| reset_user_quota_in(transaction, id))
+    }
+
+    fn publish_user_change<T>(
+        &self,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = change(&transaction)?;
+        record_outbox(&transaction)?;
+        self.commit(transaction)?;
+        drop(connection);
+        self.reconcile()?;
+        Ok(result)
+    }
+
+    pub fn get(&self, id: ProfileId) -> Result<Profile> {
+        let connection = self.db.lock_connection()?;
+        Ok(stored_profile(&connection, id)?.profile)
+    }
+
+    pub fn list_page(
+        &self,
+        user_id: Option<UserId>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<ProfilePage> {
+        if page == 0 || page_size == 0 || page_size > 100 {
+            return Err(Error::InvalidPagination);
+        }
+        let offset = u64::from(page - 1)
+            .checked_mul(u64::from(page_size))
+            .ok_or(Error::InvalidPagination)?;
+        let offset = i64::try_from(offset).map_err(|_| Error::InvalidPagination)?;
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction()?;
+        if let Some(user_id) = user_id {
+            query_user(&transaction, user_id)?;
+        }
+        let total = if let Some(user_id) = user_id {
+            transaction.query_row(
+                "SELECT count(*) FROM profiles WHERE user_id = ?1",
+                [user_id.0.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?
+        } else {
+            transaction.query_row("SELECT count(*) FROM profiles", [], |row| row.get(0))?
+        };
+        let sql = format!(
+            "{SELECT_STORED_PROFILE} \
+             WHERE p.public_key IS NOT NULL AND p.tunnel_ipv4 IS NOT NULL \
+             AND p.tunnel_ipv6 IS NOT NULL AND p.created_at IS NOT NULL \
+             AND p.transport_mode IS NOT NULL"
+        );
+        let profiles = if let Some(user_id) = user_id {
+            transaction
+                .prepare(&format!(
+                    "{sql} AND p.user_id = ?1 ORDER BY p.created_at, p.id LIMIT ?2 OFFSET ?3"
+                ))?
+                .query_map(
+                    params![user_id.0.to_string(), page_size, offset],
+                    StoredProfile::from_row,
+                )?
+                .map(|row| Ok(row?.profile))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            transaction
+                .prepare(&format!(
+                    "{sql} ORDER BY p.created_at, p.id LIMIT ?1 OFFSET ?2"
+                ))?
+                .query_map(params![page_size, offset], StoredProfile::from_row)?
+                .map(|row| Ok(row?.profile))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let total = u64::try_from(total).map_err(|_| Error::IntegerOverflow {
+            field: "profile_total",
+        })?;
+        Ok(ProfilePage { profiles, total })
     }
 
     pub fn list(&self, user_id: UserId) -> Result<Vec<Profile>> {

@@ -40,14 +40,27 @@ pub fn router(service: Arc<AdminAuthService>) -> Router {
 }
 
 pub fn router_with_mode(service: Arc<AdminAuthService>, mode: AdminHttpMode) -> Router {
-    Router::new()
+    router_inner(service, mode, true)
+}
+
+pub(crate) fn router_for_assembly(service: Arc<AdminAuthService>, mode: AdminHttpMode) -> Router {
+    router_inner(service, mode, false)
+}
+
+fn router_inner(service: Arc<AdminAuthService>, mode: AdminHttpMode, fallback: bool) -> Router {
+    let router = Router::new()
         .route("/api/v1/auth/bootstrap/begin", post(bootstrap_begin))
         .route("/api/v1/auth/bootstrap/confirm", post(bootstrap_confirm))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/session", get(session))
-        .fallback(not_found)
-        .with_state(service)
+        .with_state(service);
+    let router = if fallback {
+        router.fallback(not_found)
+    } else {
+        router
+    };
+    router
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             mode,

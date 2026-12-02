@@ -31,7 +31,7 @@ fn fresh_migration_creates_versioned_schema_in_wal_mode() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let journal_mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
@@ -55,6 +55,8 @@ fn fresh_migration_creates_versioned_schema_in_wal_mode() {
         "metric_rollups",
         "metric_session_cursors",
         "metric_event_cursors",
+        "settings_revisions",
+        "audit_events",
     ] {
         assert!(
             tables.iter().any(|table| table == expected),
@@ -92,7 +94,7 @@ fn v1_profiles_gain_public_material_columns_without_secret_backfill() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(stored, ("legacy-profile".to_owned(), None, None));
 }
 
@@ -159,7 +161,7 @@ fn v4_sessions_backfill_lease_from_their_start_timestamp() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(last_heartbeat_at, started_at);
 }
 

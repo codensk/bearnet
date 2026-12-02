@@ -1,3 +1,4 @@
+use crate::audit::{insert_event, AuditAction, AuditMetadata};
 use crate::error::{Error, Result};
 use crate::{password, totp, ControlDb};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -117,6 +118,13 @@ impl AdminAuthService {
             csrf_key,
             now,
         )?;
+        insert_event(
+            &transaction,
+            &username,
+            AuditAction::AuthBootstrapBegin,
+            None,
+            AuditMetadata::None,
+        )?;
         transaction.commit()?;
 
         let totp_secret = totp::encode_secret(&totp_secret);
@@ -155,6 +163,13 @@ impl AdminAuthService {
         let step = totp::verify(&admin.totp_secret, &request.totp, now, None)
             .ok_or(Error::BootstrapConfirmationFailed)?;
         repository::activate_admin(&transaction, &password_hash, step, now)?;
+        insert_event(
+            &transaction,
+            &admin.username,
+            AuditAction::AuthBootstrapConfirm,
+            None,
+            AuditMetadata::None,
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -237,6 +252,13 @@ impl AdminAuthService {
         repository::record_success(&transaction, totp_step, now)?;
         repository::delete_expired_sessions(&transaction, now)?;
         repository::insert_session(&transaction, token_hash, now, expires_at)?;
+        insert_event(
+            &transaction,
+            &current.username,
+            AuditAction::AuthLogin,
+            None,
+            AuditMetadata::None,
+        )?;
         transaction.commit()?;
         self.clear_source(source_ip)?;
         Ok(AdminSession {

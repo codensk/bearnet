@@ -70,6 +70,34 @@ pub enum Error {
     InvalidRuntimeSnapshot,
     #[error("runtime snapshot I/O failed")]
     RuntimeIo(#[source] std::io::Error),
+    #[error("settings field {0} is invalid")]
+    InvalidSettingsField(&'static str),
+    #[error("port for {0} is occupied")]
+    PortOccupied(&'static str),
+    #[error("settings revision conflict")]
+    SettingsConflict,
+    #[error("settings are not initialized")]
+    SettingsNotInitialized,
+    #[error("settings serialization failed")]
+    SettingsSerialization,
+    #[error("stored settings are invalid")]
+    InvalidSettingsStorage,
+    #[error("control configuration is invalid")]
+    InvalidControlConfig,
+    #[error("audit serialization failed")]
+    AuditSerialization,
+    #[error("maintenance helper is unavailable")]
+    MaintenanceUnavailable,
+    #[error("maintenance helper permissions are invalid")]
+    MaintenancePermission,
+    #[error("maintenance helper response is invalid")]
+    MaintenanceProtocol,
+    #[error("maintenance helper timed out")]
+    MaintenanceTimeout,
+    #[error("backup and restore are not implemented in this boundary")]
+    BackupUnavailable,
+    #[error("control server I/O failed")]
+    ControlServerIo(#[source] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

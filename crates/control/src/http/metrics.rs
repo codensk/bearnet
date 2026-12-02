@@ -53,12 +53,30 @@ pub fn router_with_mode(
     mode: AdminHttpMode,
 ) -> Router {
     let state = MetricsHttpState { metrics, auth };
-    Router::new()
+    router_inner(state, mode, true)
+}
+
+pub(crate) fn router_for_assembly(
+    metrics: Arc<MetricsService>,
+    auth: Arc<AdminAuthService>,
+    mode: AdminHttpMode,
+) -> Router {
+    let state = MetricsHttpState { metrics, auth };
+    router_inner(state, mode, false)
+}
+
+fn router_inner(state: MetricsHttpState, mode: AdminHttpMode, fallback: bool) -> Router {
+    let router = Router::new()
         .route("/api/v1/metrics/summary", get(summary))
         .route("/api/v1/metrics/timeseries", get(timeseries))
         .route("/api/v1/sessions", get(sessions))
-        .fallback(not_found)
-        .with_state(state.clone())
+        .with_state(state.clone());
+    let router = if fallback {
+        router.fallback(not_found)
+    } else {
+        router
+    };
+    router
         .layer(middleware::from_fn_with_state(state, authorize))
         .layer(middleware::from_fn_with_state(
             mode,

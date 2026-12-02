@@ -11,18 +11,25 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const PROFILES_MIGRATION: &str = include_str!("../migrations/0002_profiles.sql");
 const RUNTIME_OUTBOX_MIGRATION: &str = include_str!("../migrations/0003_runtime_outbox.sql");
 const AUTHORIZATION_MIGRATION: &str = include_str!("../migrations/0004_authorization.sql");
 const SESSION_LEASES_MIGRATION: &str = include_str!("../migrations/0005_session_leases.sql");
 const METRICS_MIGRATION: &str = include_str!("../migrations/0006_metrics.sql");
+const ADMIN_API_MIGRATION: &str = include_str!("../migrations/0007_admin_api.sql");
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECT_USER: &str = "SELECT id, name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at FROM users";
 
 pub struct ControlDb {
     connection: Mutex<Connection>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserPage {
+    pub users: Vec<User>,
+    pub total: u64,
 }
 
 struct PreparedUser {
@@ -58,7 +65,8 @@ impl ControlDb {
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
                 transaction.execute_batch(METRICS_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 6;")?;
+                transaction.execute_batch(ADMIN_API_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 7;")?;
             }
             1 => {
                 transaction.execute_batch(PROFILES_MIGRATION)?;
@@ -66,29 +74,38 @@ impl ControlDb {
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
                 transaction.execute_batch(METRICS_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 6;")?;
+                transaction.execute_batch(ADMIN_API_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 7;")?;
             }
             2 => {
                 transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
                 transaction.execute_batch(METRICS_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 6;")?;
+                transaction.execute_batch(ADMIN_API_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 7;")?;
             }
             3 => {
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
                 transaction.execute_batch(METRICS_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 6;")?;
+                transaction.execute_batch(ADMIN_API_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 7;")?;
             }
             4 => {
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
                 transaction.execute_batch(METRICS_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 6;")?;
+                transaction.execute_batch(ADMIN_API_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 7;")?;
             }
             5 => {
                 transaction.execute_batch(METRICS_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 6;")?;
+                transaction.execute_batch(ADMIN_API_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 7;")?;
+            }
+            6 => {
+                transaction.execute_batch(ADMIN_API_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 7;")?;
             }
             SCHEMA_VERSION => {}
             version => return Err(Error::UnsupportedSchemaVersion(version)),
@@ -98,55 +115,17 @@ impl ControlDb {
     }
 
     pub fn create_user(&self, new_user: NewUser) -> Result<User> {
-        let prepared = PreparedUser::new(new_user)?;
-        let id = UserId(Uuid::new_v4());
-        let created_at = Utc::now();
         let mut connection = self.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction
-            .execute(
-                "INSERT INTO users (\
-                    id, name, normalized_name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at\
-                 ) VALUES (?1, ?2, ?3, 1, ?4, ?5, 0, ?6, ?7)",
-                params![
-                    id.0.to_string(),
-                    prepared.name,
-                    prepared.normalized_name,
-                    prepared.expires_at,
-                    prepared.quota_bytes,
-                    prepared.max_sessions,
-                    format_timestamp(created_at),
-                ],
-            )
-            .map_err(map_user_write_error)?;
-        let user = query_user(&transaction, id)?;
+        let user = create_user_in(&transaction, new_user)?;
         transaction.commit()?;
         Ok(user)
     }
 
     pub fn update_user(&self, id: UserId, new_user: NewUser) -> Result<User> {
-        let prepared = PreparedUser::new(new_user)?;
         let mut connection = self.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let affected = transaction
-            .execute(
-                "UPDATE users \
-                 SET name = ?2, normalized_name = ?3, expires_at = ?4, quota_bytes = ?5, max_sessions = ?6 \
-                 WHERE id = ?1",
-                params![
-                    id.0.to_string(),
-                    prepared.name,
-                    prepared.normalized_name,
-                    prepared.expires_at,
-                    prepared.quota_bytes,
-                    prepared.max_sessions,
-                ],
-            )
-            .map_err(map_user_write_error)?;
-        if affected == 0 {
-            return Err(Error::UserNotFound);
-        }
-        let user = query_user(&transaction, id)?;
+        let user = update_user_in(&transaction, id, new_user)?;
         transaction.commit()?;
         Ok(user)
     }
@@ -164,13 +143,7 @@ impl ControlDb {
     pub fn disable_user(&self, id: UserId) -> Result<()> {
         let mut connection = self.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let affected = transaction.execute(
-            "UPDATE users SET enabled = 0 WHERE id = ?1",
-            params![id.0.to_string()],
-        )?;
-        if affected == 0 {
-            return Err(Error::UserNotFound);
-        }
+        disable_user_in(&transaction, id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -178,11 +151,7 @@ impl ControlDb {
     pub fn delete_user(&self, id: UserId) -> Result<()> {
         let mut connection = self.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let affected =
-            transaction.execute("DELETE FROM users WHERE id = ?1", params![id.0.to_string()])?;
-        if affected == 0 {
-            return Err(Error::UserNotFound);
-        }
+        delete_user_in(&transaction, id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -190,20 +159,68 @@ impl ControlDb {
     pub fn reset_user_quota(&self, id: UserId) -> Result<()> {
         let mut connection = self.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE profile_usage SET used_bytes = 0 \
-             WHERE profile_id IN (SELECT id FROM profiles WHERE user_id = ?1)",
-            params![id.0.to_string()],
-        )?;
-        let affected = transaction.execute(
-            "UPDATE users SET used_bytes = 0 WHERE id = ?1",
-            params![id.0.to_string()],
-        )?;
-        if affected == 0 {
-            return Err(Error::UserNotFound);
-        }
+        reset_user_quota_in(&transaction, id)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn user(&self, id: UserId) -> Result<User> {
+        let connection = self.lock_connection()?;
+        query_user(&connection, id)
+    }
+
+    pub fn list_users_page(
+        &self,
+        search: Option<&str>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<UserPage> {
+        if page == 0 || page_size == 0 || page_size > 100 {
+            return Err(Error::InvalidPagination);
+        }
+        let offset = u64::from(page - 1)
+            .checked_mul(u64::from(page_size))
+            .ok_or(Error::InvalidPagination)?;
+        let offset = i64::try_from(offset).map_err(|_| Error::InvalidPagination)?;
+        let search = search.map(str::trim).filter(|search| !search.is_empty());
+        let connection = self.lock_connection()?;
+        let (total, users) = if let Some(search) = search {
+            let pattern = format!(
+                "%{}%",
+                search
+                    .to_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            );
+            let total = connection.query_row(
+                "SELECT count(*) FROM users WHERE normalized_name LIKE ?1 ESCAPE '\\'",
+                [&pattern],
+                |row| row.get::<_, i64>(0),
+            )?;
+            let users = connection
+                .prepare(&format!(
+                    "{SELECT_USER} WHERE normalized_name LIKE ?1 ESCAPE '\\' \
+                     ORDER BY created_at, id LIMIT ?2 OFFSET ?3"
+                ))?
+                .query_map(params![pattern, page_size, offset], user_from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            (total, users)
+        } else {
+            let total = connection
+                .query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0))?;
+            let users = connection
+                .prepare(&format!(
+                    "{SELECT_USER} ORDER BY created_at, id LIMIT ?1 OFFSET ?2"
+                ))?
+                .query_map(params![page_size, offset], user_from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            (total, users)
+        };
+        let total = u64::try_from(total).map_err(|_| Error::IntegerOverflow {
+            field: "user_total",
+        })?;
+        Ok(UserPage { users, total })
     }
 
     pub(crate) fn lock_connection(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -211,6 +228,92 @@ impl ControlDb {
             .lock()
             .map_err(|_| Error::ConnectionPoisoned)
     }
+}
+
+pub(crate) fn create_user_in(connection: &Connection, new_user: NewUser) -> Result<User> {
+    let prepared = PreparedUser::new(new_user)?;
+    let id = UserId(Uuid::new_v4());
+    let created_at = Utc::now();
+    connection
+        .execute(
+            "INSERT INTO users (\
+                id, name, normalized_name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at\
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, 0, ?6, ?7)",
+            params![
+                id.0.to_string(),
+                prepared.name,
+                prepared.normalized_name,
+                prepared.expires_at,
+                prepared.quota_bytes,
+                prepared.max_sessions,
+                format_timestamp(created_at),
+            ],
+        )
+        .map_err(map_user_write_error)?;
+    query_user(connection, id)
+}
+
+pub(crate) fn update_user_in(
+    connection: &Connection,
+    id: UserId,
+    new_user: NewUser,
+) -> Result<User> {
+    let prepared = PreparedUser::new(new_user)?;
+    let affected = connection
+        .execute(
+            "UPDATE users \
+             SET name = ?2, normalized_name = ?3, expires_at = ?4, quota_bytes = ?5, max_sessions = ?6 \
+             WHERE id = ?1",
+            params![
+                id.0.to_string(),
+                prepared.name,
+                prepared.normalized_name,
+                prepared.expires_at,
+                prepared.quota_bytes,
+                prepared.max_sessions,
+            ],
+        )
+        .map_err(map_user_write_error)?;
+    if affected == 0 {
+        return Err(Error::UserNotFound);
+    }
+    query_user(connection, id)
+}
+
+pub(crate) fn disable_user_in(connection: &Connection, id: UserId) -> Result<()> {
+    let affected = connection.execute(
+        "UPDATE users SET enabled = 0 WHERE id = ?1",
+        params![id.0.to_string()],
+    )?;
+    if affected == 0 {
+        return Err(Error::UserNotFound);
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_user_in(connection: &Connection, id: UserId) -> Result<()> {
+    let affected =
+        connection.execute("DELETE FROM users WHERE id = ?1", params![id.0.to_string()])?;
+    if affected == 0 {
+        return Err(Error::UserNotFound);
+    }
+    Ok(())
+}
+
+pub(crate) fn reset_user_quota_in(connection: &Connection, id: UserId) -> Result<()> {
+    connection.execute(
+        "UPDATE profile_usage SET used_bytes = 0 \
+         WHERE profile_id IN (SELECT id FROM profiles WHERE user_id = ?1)",
+        params![id.0.to_string()],
+    )?;
+    let affected = connection.execute(
+        "UPDATE users SET used_bytes = 0 WHERE id = ?1",
+        params![id.0.to_string()],
+    )?;
+    if affected == 0 {
+        return Err(Error::UserNotFound);
+    }
+    Ok(())
 }
 
 impl PreparedUser {

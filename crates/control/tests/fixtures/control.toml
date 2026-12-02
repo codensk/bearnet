@@ -1,0 +1,22 @@
+version = 1
+database_path = "target/bearnet-control-smoke/control.db"
+runtime_path = "target/bearnet-control-smoke/runtime.json"
+service_token = "test-only-service-token-not-for-production"
+server_identity_private_key = "1111111111111111111111111111111111111111111111111111111111111111"
+maintenance_socket = "target/bearnet-control-smoke/helper.sock"
+
+[settings]
+admin_port = 38443
+domain = "vpn.example"
+panel_url = "https://vpn.example:38443"
+vpn_url = "https://vpn.example"
+decoy_url = "https://decoy.example/news"
+public_udp_endpoint = "192.0.2.20:55120"
+direct_udp_listen = "0.0.0.0:55120"
+relay_listen = "127.0.0.1:55121"
+gateway_listen = "127.0.0.1:38444"
+gateway_upstream = "127.0.0.1:55121"
+dns_servers = ["1.1.1.1", "2606:4700:4700::1111"]
+mtu = 1420
+retention_days = 30
+websocket_path = "/private-relay"

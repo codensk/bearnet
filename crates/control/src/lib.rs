@@ -1,8 +1,10 @@
+mod audit;
 mod auth;
 mod authorization;
 mod db;
 mod error;
 mod ipam;
+pub mod maintenance;
 pub mod metrics;
 mod models;
 mod password;
@@ -10,11 +12,16 @@ mod profile_file;
 mod profiles;
 pub mod retention;
 mod runtime;
+pub mod scheduler;
+pub mod settings;
 mod totp;
+
+pub use http::production_router;
 
 pub mod http;
 pub mod internal_api;
 
+pub use audit::{AuditEvent, AuditPage, AuditService};
 pub use auth::{
     AdminAuthService, AdminSession, BootstrapBegin, BootstrapBeginRequest, BootstrapConfirmRequest,
     LoginRequest, SessionInfo,
@@ -24,15 +31,23 @@ pub use bearnet_control_client::{
     AuthorizationDecision, ControlSessionId, DataPlaneEventCounters, DenyReason, Heartbeat,
     OpenSession, SessionTransport, UserId,
 };
-pub use db::ControlDb;
+pub use db::{ControlDb, UserPage};
 pub use error::{Error, Result};
 pub use ipam::IpamConfig;
+pub use maintenance::{MaintenanceService, MaintenanceState, MaintenanceStatus};
 pub use metrics::{
     EventCounters, HostMetrics, HostMetricsSource, MetricRange, MetricsBucket, MetricsService,
     MetricsSummary, MetricsTimeseries, SessionHistory, SessionRecord, SystemHostMetrics,
 };
 pub use models::{NewUser, Profile, ProfileTransportMode, User};
 pub use profile_file::ProfileDownload;
-pub use profiles::{HttpsProfileConfig, IssuedProfile, ProfileService, ProfileServiceConfig};
+pub use profiles::{
+    HttpsProfileConfig, IssuedProfile, ProfilePage, ProfileService, ProfileServiceConfig,
+};
 pub use retention::{RetentionReport, RetentionService, DEFAULT_RETENTION_DAYS};
 pub use runtime::{RuntimeProfile, RuntimeSnapshot};
+pub use scheduler::{spawn_schedulers, RetentionTask, RollupTask, SchedulerHandles};
+pub use settings::{
+    AvailablePorts, ControlConfig, PortChecker, PortProtocol, SettingsHelper, SettingsInput,
+    SettingsService, SettingsView, SystemPortChecker, UnavailableSettingsHelper, ValidatedSettings,
+};
