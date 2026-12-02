@@ -4,5 +4,9 @@
 /target/
 *.rs.bk
 *.profraw
+/web/node_modules/
+/web/dist/
+/web/test-results/
+/web/playwright-report/
 tests/e2e/.runtime/
 tests/load/.runtime/
