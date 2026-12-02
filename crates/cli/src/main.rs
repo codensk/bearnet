@@ -3,7 +3,8 @@ use bearnet_client_core::{
     BearNetClient, ClientConfig, ClientError, ClientProfile, HttpsConfig, HttpsConfigError,
     TransportMode,
 };
-use bearnet_protocol::{IdentityKeyPair, PublicKey, SessionLimits};
+use bearnet_protocol::{IdentityKeyPair, PaddingPolicy, PublicKey, SessionLimits};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::{
     ffi::OsString,
@@ -19,6 +20,7 @@ const PROFILE_VERSION: u32 = 1;
 const MAX_PROFILE_SIZE: u64 = 1024 * 1024;
 const MIN_MTU: u32 = 1280;
 const MAX_MTU: u32 = 65_517;
+const MAX_PADDING: u16 = 1_024;
 const USAGE: &str =
     "usage: bearnet-cli connect --profile <path> --tun <name> [--mode auto|https-only|udp-only]";
 
@@ -40,12 +42,36 @@ struct ProfileFile {
     certificate_sha256: Option<String>,
     tunnel_ips: Vec<IpAddr>,
     mtu: u32,
+    #[serde(default)]
+    transport_mode: Option<ProfileTransportMode>,
+    #[serde(default)]
+    padding: Option<u16>,
+    #[serde(default)]
+    expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ProfileTransportMode {
+    Auto,
+    UdpOnly,
+    HttpsOnly,
+}
+
+impl From<ProfileTransportMode> for TransportMode {
+    fn from(mode: ProfileTransportMode) -> Self {
+        match mode {
+            ProfileTransportMode::Auto => Self::Auto,
+            ProfileTransportMode::UdpOnly => Self::UdpOnly,
+            ProfileTransportMode::HttpsOnly => Self::HttpsOnly,
+        }
+    }
 }
 
 struct ConnectOptions {
     profile: PathBuf,
     tun: String,
-    mode: TransportMode,
+    mode: Option<TransportMode>,
 }
 
 #[derive(Debug)]
@@ -55,8 +81,10 @@ enum CliError {
     ProfileTooLarge,
     ProfileJson,
     ProfileVersion,
+    ProfileExpired,
     InvalidEndpoint,
     InvalidMtu,
+    InvalidPadding,
     InvalidIdentity,
     InvalidServerKey,
     IncompleteHttps,
@@ -75,10 +103,12 @@ impl fmt::Display for CliError {
             Self::ProfileTooLarge => formatter.write_str("profile exceeds 1 MiB"),
             Self::ProfileJson => formatter.write_str("profile JSON is invalid"),
             Self::ProfileVersion => formatter.write_str("unsupported profile version"),
+            Self::ProfileExpired => formatter.write_str("profile has expired"),
             Self::InvalidEndpoint => formatter.write_str("UDP endpoint is not a socket address"),
             Self::InvalidMtu => {
                 write!(formatter, "MTU must be in {MIN_MTU}..={MAX_MTU}")
             }
+            Self::InvalidPadding => formatter.write_str("profile padding exceeds 1024 bytes"),
             Self::InvalidIdentity => {
                 formatter.write_str("profile identity is not a 32-byte hex key")
             }
@@ -146,7 +176,7 @@ fn parse_connect(arguments: Vec<OsString>) -> Result<Option<ConnectOptions>, Cli
     Ok(Some(ConnectOptions {
         profile: profile.ok_or(CliError::Usage)?,
         tun: tun.ok_or(CliError::Usage)?,
-        mode: mode.unwrap_or(TransportMode::UdpOnly),
+        mode,
     }))
 }
 
@@ -167,7 +197,10 @@ fn decode_key(value: &str, identity: bool) -> Result<[u8; 32], CliError> {
     })
 }
 
-fn load_profile(path: &Path, mode: TransportMode) -> Result<(ClientConfig, u32), CliError> {
+fn load_profile(
+    path: &Path,
+    mode_override: Option<TransportMode>,
+) -> Result<(ClientConfig, u32), CliError> {
     let file = fs::File::open(path).map_err(|error| CliError::ProfileIo {
         path: path.to_path_buf(),
         error,
@@ -192,10 +225,32 @@ fn load_profile(path: &Path, mode: TransportMode) -> Result<(ClientConfig, u32),
     if !(MIN_MTU..=MAX_MTU).contains(&profile.mtu) {
         return Err(CliError::InvalidMtu);
     }
+    if profile
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= Utc::now())
+    {
+        return Err(CliError::ProfileExpired);
+    }
+    if profile.padding.is_some_and(|padding| padding > MAX_PADDING) {
+        return Err(CliError::InvalidPadding);
+    }
+    let mode = mode_override
+        .or(profile.transport_mode.map(TransportMode::from))
+        .unwrap_or(TransportMode::UdpOnly);
+    let limits = SessionLimits {
+        padding: match profile.padding {
+            None | Some(0) => PaddingPolicy::Disabled,
+            Some(max_padding) => PaddingPolicy::Randomized { max_padding },
+        },
+        ..SessionLimits::default()
+    };
     let server_addr: SocketAddr = profile
         .udp_endpoint
         .parse()
         .map_err(|_| CliError::InvalidEndpoint)?;
+    if server_addr.port() == 0 {
+        return Err(CliError::InvalidEndpoint);
+    }
     let https_present = profile.https_endpoint.is_some()
         || profile.websocket_path.is_some()
         || profile.https_credential.is_some()
@@ -241,7 +296,7 @@ fn load_profile(path: &Path, mode: TransportMode) -> Result<(ClientConfig, u32),
             server_addr,
             mode,
             https,
-            limits: SessionLimits::default(),
+            limits,
         },
         profile.mtu,
     ))

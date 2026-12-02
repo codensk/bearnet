@@ -38,6 +38,24 @@ pub enum Error {
     AuthenticationCryptography,
     #[error("authentication state lock is poisoned")]
     AuthenticationStatePoisoned,
+    #[error("profile not found")]
+    ProfileNotFound,
+    #[error("profile has been revoked")]
+    ProfileRevoked,
+    #[error("tunnel address pool is exhausted")]
+    AddressPoolExhausted,
+    #[error("tunnel address pool is invalid")]
+    InvalidAddressPool,
+    #[error("profile configuration field {0} is invalid")]
+    InvalidProfileConfig(&'static str),
+    #[error("profile key or credential generation failed")]
+    ProfileCryptography,
+    #[error("profile serialization failed")]
+    ProfileSerialization,
+    #[error("runtime snapshot is invalid")]
+    InvalidRuntimeSnapshot,
+    #[error("runtime snapshot I/O failed")]
+    RuntimeIo(#[source] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

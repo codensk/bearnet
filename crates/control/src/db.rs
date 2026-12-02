@@ -11,8 +11,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+const PROFILES_MIGRATION: &str = include_str!("../migrations/0002_profiles.sql");
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECT_USER: &str = "SELECT id, name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at FROM users";
 
@@ -48,7 +49,12 @@ impl ControlDb {
         match version {
             0 => {
                 transaction.execute_batch(INITIAL_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 1;")?;
+                transaction.execute_batch(PROFILES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 2;")?;
+            }
+            1 => {
+                transaction.execute_batch(PROFILES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 2;")?;
             }
             SCHEMA_VERSION => {}
             version => return Err(Error::UnsupportedSchemaVersion(version)),
@@ -199,7 +205,7 @@ impl PreparedUser {
     }
 }
 
-fn query_user(connection: &Connection, id: UserId) -> Result<User> {
+pub(crate) fn query_user(connection: &Connection, id: UserId) -> Result<User> {
     connection
         .query_row(
             &format!("{SELECT_USER} WHERE id = ?1"),
@@ -253,7 +259,7 @@ pub(crate) fn parse_timestamp(value: &str, column: usize) -> rusqlite::Result<Da
         .map_err(|error| conversion_error(column, Type::Text, error))
 }
 
-fn conversion_error(
+pub(crate) fn conversion_error(
     column: usize,
     column_type: Type,
     error: impl std::error::Error + Send + Sync + 'static,

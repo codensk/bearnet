@@ -31,7 +31,7 @@ fn fresh_migration_creates_versioned_schema_in_wal_mode() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     let journal_mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
@@ -51,6 +51,39 @@ fn fresh_migration_creates_versioned_schema_in_wal_mode() {
             "missing {expected}"
         );
     }
+}
+
+#[test]
+fn v1_profiles_gain_public_material_columns_without_secret_backfill() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("control.db");
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE profiles (id TEXT PRIMARY KEY, user_id TEXT NOT NULL) STRICT;\
+                 INSERT INTO profiles (id, user_id) VALUES ('legacy-profile', 'legacy-user');\
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+    }
+    let db = ControlDb::open(&path).unwrap();
+
+    db.migrate().unwrap();
+
+    let connection = Connection::open(path).unwrap();
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    let stored: (String, Option<Vec<u8>>, Option<Vec<u8>>) = connection
+        .query_row(
+            "SELECT id, public_key, credential_hash FROM profiles",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(stored, ("legacy-profile".to_owned(), None, None));
 }
 
 #[test]

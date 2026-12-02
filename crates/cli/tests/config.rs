@@ -1,9 +1,18 @@
+use bearnet_control::{
+    ControlDb, HttpsProfileConfig, NewUser, ProfileService, ProfileServiceConfig,
+    ProfileTransportMode,
+};
+use bearnet_protocol::{IdentityKeyPair, PaddingPolicy};
+use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 use uuid::Uuid;
 
@@ -231,6 +240,167 @@ fn transport_modes_accept_compatible_profiles_without_leaking_secrets() {
             "private path leaked: {text}"
         );
     }
+}
+
+#[test]
+fn real_issued_profile_with_additive_fields_imports_through_the_cli() {
+    let directory = TestDir::new();
+    let db = Arc::new(ControlDb::open(directory.path().join("control.db")).unwrap());
+    db.migrate().unwrap();
+    let user = db
+        .create_user(NewUser {
+            name: "CLI import".to_owned(),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            quota_bytes: None,
+            max_sessions: 1,
+        })
+        .unwrap();
+    let mut config = ProfileServiceConfig::new(
+        IdentityKeyPair::from_private(vec![0x73; 32])
+            .unwrap()
+            .public_key(),
+        "192.0.2.30:51820",
+        directory.path().join("runtime.json"),
+    );
+    config.https = Some(HttpsProfileConfig {
+        endpoint: "https://vpn.example:443".to_owned(),
+        websocket_path: "/issued-private-relay-marker".to_owned(),
+        certificate_sha256: Some([0x42; 32]),
+    });
+    config.transport_mode = ProfileTransportMode::HttpsOnly;
+    config.padding = PaddingPolicy::Randomized { max_padding: 32 };
+    config.mtu = 1_400;
+    let service = ProfileService::new(db, config).unwrap();
+    let issued = service.create(user.id).unwrap();
+    let json: Value = serde_json::from_str(issued.download.contents.as_str()).unwrap();
+    let private_key = json["identity_private_key"].as_str().unwrap().to_owned();
+    let credential = json["https_credential"].as_str().unwrap().to_owned();
+    assert_eq!(json["transport_mode"], "https-only");
+    assert_eq!(json["padding"], 32);
+    assert!(json["expires_at"].as_str().is_some());
+    let path = directory.write("issued.bearnet", issued.download.contents.as_str());
+
+    let output = run_cli(&[
+        "connect",
+        "--profile",
+        path.to_str().unwrap(),
+        "--tun",
+        "invalid/name",
+    ]);
+
+    let text = output_text(&output);
+    assert!(!output.status.success(), "unexpected success: {text}");
+    assert!(
+        text.contains("cannot open TUN device"),
+        "issued profile was not accepted: {text}"
+    );
+    assert!(!text.contains(&private_key), "private key leaked: {text}");
+    assert!(!text.contains(&credential), "credential leaked: {text}");
+    assert!(!text.contains("issued-private-relay-marker"));
+}
+
+#[test]
+fn expired_profile_is_rejected_before_tun_access_without_leaks() {
+    let directory = TestDir::new();
+    let private_key = generated_key();
+    let credential = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    let mut profile: Value =
+        serde_json::from_str(&https_profile(&private_key, credential)).unwrap();
+    profile["expires_at"] = json!("2000-01-01T00:00:00Z");
+    let path = directory.write("expired.bearnet", &profile.to_string());
+
+    let output = run_cli(&[
+        "connect",
+        "--profile",
+        path.to_str().unwrap(),
+        "--tun",
+        "invalid/name",
+    ]);
+
+    assert_redacted_failure(&output, &private_key, "profile has expired");
+    assert!(!output_text(&output).contains(credential));
+}
+
+#[test]
+fn invalid_additive_fields_are_rejected_without_leaks() {
+    let directory = TestDir::new();
+    for (name, field, value, expected) in [
+        ("padding", "padding", json!(1_025), "padding"),
+        (
+            "transport",
+            "transport_mode",
+            json!("tcp-only"),
+            "profile JSON",
+        ),
+        ("expiry", "expires_at", json!("not-a-time"), "profile JSON"),
+    ] {
+        let private_key = generated_key();
+        let mut profile: Value =
+            serde_json::from_str(&profile("127.0.0.1:51820", 1280, &private_key)).unwrap();
+        profile[field] = value;
+        let path = directory.write(&format!("invalid-{name}.bearnet"), &profile.to_string());
+        let output = run_cli(&[
+            "connect",
+            "--profile",
+            path.to_str().unwrap(),
+            "--tun",
+            "invalid/name",
+        ]);
+        assert_redacted_failure(&output, &private_key, expected);
+    }
+}
+
+#[test]
+fn invalid_identity_and_server_keys_are_rejected_without_leaks() {
+    let directory = TestDir::new();
+    let short_private = hex::encode([0x11; 31]);
+    let cases = [
+        (
+            "identity",
+            short_private.clone(),
+            generated_key(),
+            "identity",
+        ),
+        (
+            "server-key",
+            generated_key(),
+            "not-a-key".to_owned(),
+            "server public key",
+        ),
+    ];
+    for (name, private_key, server_key, expected) in cases {
+        let mut profile: Value =
+            serde_json::from_str(&profile("127.0.0.1:51820", 1280, &private_key)).unwrap();
+        profile["server_public_key"] = json!(server_key);
+        let path = directory.write(&format!("invalid-{name}.bearnet"), &profile.to_string());
+        let output = run_cli(&[
+            "connect",
+            "--profile",
+            path.to_str().unwrap(),
+            "--tun",
+            "invalid/name",
+        ]);
+        assert_redacted_failure(&output, &private_key, expected);
+        assert!(!output_text(&output).contains(&short_private));
+    }
+}
+
+#[test]
+fn zero_port_udp_endpoint_is_rejected() {
+    let directory = TestDir::new();
+    let private_key = generated_key();
+    let path = directory.write(
+        "zero-port.bearnet",
+        &profile("127.0.0.1:0", 1280, &private_key),
+    );
+    let output = run_cli(&[
+        "connect",
+        "--profile",
+        path.to_str().unwrap(),
+        "--tun",
+        "invalid/name",
+    ]);
+    assert_redacted_failure(&output, &private_key, "UDP endpoint");
 }
 
 #[test]
