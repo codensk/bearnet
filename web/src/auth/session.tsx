@@ -1,7 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, apiClient } from '../api/client';
 import type { LoginRequest, SessionInfo } from '../api/types';
 import { useRouter } from '../router';
+import { subscribeToSessionExpiry } from './session-events';
 
 export type SessionState =
   | { status: 'loading'; controlReachable: boolean }
@@ -22,7 +23,14 @@ const SessionContext = createContext<SessionValue | null>(null);
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<SessionState>({ status: 'loading', controlReachable: false });
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const { navigate } = useRouter();
+
+  useEffect(() => subscribeToSessionExpiry(() => {
+    if (stateRef.current.status !== 'authenticated') return;
+    setState({ status: 'unauthenticated', controlReachable: true });
+  }), []);
 
   useEffect(() => {
     let active = true;

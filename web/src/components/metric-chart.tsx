@@ -4,26 +4,64 @@ import { formatBytes, formatRate, formatUtc, isSafeCounter } from '../format';
 
 type MetricMode = 'bytes' | 'rates';
 
-function linePath(values: Array<number | null>, max: number): string {
-  const width = 680;
-  const height = 180;
+interface ChartGeometry {
+  times: Array<number | null>;
+  positions: Array<number | null>;
+}
+
+function chartGeometry(points: MetricsBucket[]): ChartGeometry {
+  const times = points.map((point) => {
+    const timestamp = Date.parse(point.timestamp);
+    return Number.isFinite(timestamp) ? timestamp : null;
+  });
+  const validTimes = times.filter((time): time is number => time !== null);
+  const start = validTimes.length > 0 ? Math.min(...validTimes) : 0;
+  const end = validTimes.length > 0 ? Math.max(...validTimes) : 0;
+  const centered = validTimes.length === 1 || start === end;
+  const positions = times.map((time) => {
+    if (time === null) return null;
+    if (centered) return 380;
+    return 40 + ((time - start) / (end - start)) * 680;
+  });
+  return { times, positions };
+}
+
+function linePath(
+  values: Array<number | null>,
+  geometry: ChartGeometry,
+  max: number,
+  bucketSeconds: number,
+): string {
+  const bucketMilliseconds = isSafeCounter(bucketSeconds) && bucketSeconds > 0 ? bucketSeconds * 1000 : null;
   let path = '';
-  let continuing = false;
+  let previousTime: number | null = null;
   values.forEach((value, index) => {
-    if (value === null) {
-      continuing = false;
+    const time = geometry.times[index];
+    const x = geometry.positions[index];
+    if (value === null || time === null || x === null) {
+      previousTime = null;
       return;
     }
-    const x = 40 + (values.length === 1 ? width / 2 : (index / (values.length - 1)) * width);
-    const y = 200 - (value / max) * height;
-    path += `${continuing ? 'L' : 'M'}${x.toFixed(2)},${y.toFixed(2)} `;
-    continuing = true;
+    const adjacent = previousTime !== null &&
+      time > previousTime &&
+      bucketMilliseconds !== null &&
+      Number.isSafeInteger(bucketMilliseconds) &&
+      time - previousTime <= bucketMilliseconds;
+    const y = 200 - (value / max) * 180;
+    path += `${adjacent ? 'L' : 'M'}${x.toFixed(2)},${y.toFixed(2)} `;
+    previousTime = time;
   });
   return path.trim();
 }
 
-export function MetricChart({ points, mode, title }: { points: MetricsBucket[]; mode: MetricMode; title: string }) {
+export function MetricChart({ points, mode, title, bucketSeconds }: {
+  points: MetricsBucket[];
+  mode: MetricMode;
+  title: string;
+  bucketSeconds: number;
+}) {
   const descriptionId = useId();
+  const geometry = chartGeometry(points);
   const incoming = points.map((point) => {
     const value = mode === 'bytes' ? point.bytes_in : point.bits_per_second_in;
     return isSafeCounter(value) ? value : null;
@@ -35,7 +73,7 @@ export function MetricChart({ points, mode, title }: { points: MetricsBucket[]; 
   const valid = [...incoming, ...outgoing].filter((value): value is number => value !== null);
   const max = Math.max(1, ...valid);
   const format = mode === 'bytes' ? formatBytes : formatRate;
-  const hasUnavailable = incoming.some((value) => value === null) || outgoing.some((value) => value === null);
+  const hasUnavailable = geometry.times.some((time) => time === null) || incoming.some((value) => value === null) || outgoing.some((value) => value === null);
 
   return (
     <figure className="metric-figure">
@@ -45,12 +83,16 @@ export function MetricChart({ points, mode, title }: { points: MetricsBucket[]; 
         <title>{title}</title>
         <desc id={descriptionId}>{points.length} завершённых интервалов. Точные значения доступны в семантической таблице ниже.</desc>
         <line className="chart-axis" x1="40" y1="200" x2="720" y2="200" />
-        <path className="chart-line chart-line-in" d={linePath(incoming, max)} />
-        <path className="chart-line chart-line-out" d={linePath(outgoing, max)} />
-        {points.length === 1 ? <>
-          {incoming[0] !== null ? <circle className="chart-point-in" cx="380" cy={200 - (incoming[0] / max) * 180} r="5" /> : null}
-          {outgoing[0] !== null ? <circle className="chart-point-out" cx="380" cy={200 - (outgoing[0] / max) * 180} r="5" /> : null}
-        </> : null}
+        <path className="chart-line chart-line-in" d={linePath(incoming, geometry, max, bucketSeconds)} />
+        <path className="chart-line chart-line-out" d={linePath(outgoing, geometry, max, bucketSeconds)} />
+        {points.map((_, index) => {
+          const x = geometry.positions[index];
+          if (x === null) return null;
+          return <g key={`${points[index].timestamp}-${index}`}>
+            {incoming[index] !== null ? <circle className="chart-point-in" cx={x} cy={200 - (incoming[index] / max) * 180} r="5" /> : null}
+            {outgoing[index] !== null ? <circle className="chart-point-out" cx={x} cy={200 - (outgoing[index] / max) * 180} r="5" /> : null}
+          </g>;
+        })}
       </svg>
       {hasUnavailable ? <p className="chart-warning">Некоторые значения недоступны; они не заменены нулём.</p> : null}
       <details className="chart-data">

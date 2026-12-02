@@ -101,6 +101,55 @@ describe('App session routing', () => {
     expect(window.location.pathname).toBe(`/users/${id}`);
   });
 
+  it('keeps logout 401 idempotent while returning to login', async () => {
+    window.history.replaceState(null, '', '/users');
+    let logoutCalls = 0;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
+      const value = String(path);
+      if (value === '/api/v1/auth/session') return json(200, session);
+      if (value === '/api/v1/auth/logout') {
+        logoutCalls += 1;
+        return json(401, { error: 'authentication required' });
+      }
+      if (value.startsWith('/api/v1/users')) return json(200, { users: [], total: 0, page: 1, page_size: 20 });
+      throw new Error(`Unexpected API request ${value}`);
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText('Пользователей пока нет');
+    await user.click(screen.getByRole('button', { name: 'Выйти' }));
+
+    expect(await screen.findByRole('heading', { name: 'Вход в панель', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/login');
+    expect(logoutCalls).toBe(1);
+  });
+
+  it('returns to login with the safe route when an authenticated management API expires', async () => {
+    let expired = false;
+    window.history.replaceState(null, '', '/users?status=active');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
+      const value = String(path);
+      if (value === '/api/v1/auth/session') return json(200, session);
+      if (value.startsWith('/api/v1/users')) {
+        if (expired) return json(401, { error: 'authentication required' });
+        return json(200, { users: [], total: 0, page: 1, page_size: 20 });
+      }
+      throw new Error(`Unexpected API request ${value}`);
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Пользователей пока нет')).toBeVisible();
+
+    expired = true;
+    await user.type(screen.getByLabelText('Поиск пользователей'), 'expired');
+    await user.click(screen.getByRole('button', { name: 'Найти' }));
+
+    expect(await screen.findByRole('heading', { name: 'Вход в панель', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/login');
+    expect(window.history.state).toMatchObject({ from: '/users?status=active' });
+    expect(document.title).toBe('Вход | BearNet');
+  });
+
   it('keeps focus on the confirmation heading when bootstrap becomes pending', async () => {
     window.history.replaceState(null, '', '/bootstrap');
     const fetchMock = vi.fn<typeof fetch>(async (path, init) => {

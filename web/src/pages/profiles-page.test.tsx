@@ -126,6 +126,53 @@ describe('ProfilesPage', () => {
     expect(calls).toContainEqual({ path: `/api/v1/profiles/${profileId}`, method: 'DELETE', body: undefined });
   });
 
+  it('does not issue to a retained user after a new picker search', async () => {
+    const secondUserId = '20000000-0000-4000-8000-000000000002';
+    const userA = { id: userId, name: 'Оператор A', enabled: true, expires_at: null, quota_bytes: null, used_bytes: 0, max_sessions: 1, created_at: '2026-12-01T00:00:00Z' };
+    const userB = { ...userA, id: secondUserId, name: 'Оператор B' };
+    let resolveB: ((response: Response) => void) | undefined;
+    const pendingB = new Promise<Response>((resolve) => { resolveB = resolve; });
+    const profilePosts: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>((path, init) => {
+      const value = String(path);
+      if (value.startsWith('/api/v1/profiles') && init?.method === 'POST') {
+        profilePosts.push(JSON.parse(String(init.body)));
+        return new Promise<Response>(() => undefined);
+      }
+      if (value.startsWith('/api/v1/users')) {
+        if (value.includes('search=B')) return pendingB;
+        return Promise.resolve(json(200, { users: [userA], total: 1, page: 1, page_size: 20 }));
+      }
+      return Promise.resolve(json(200, profilesBody([])));
+    }));
+    const user = userEvent.setup();
+    render(<ProfilesPage csrf="csrf-test" />);
+    await screen.findByText('Профилей пока нет');
+    await user.click(screen.getByRole('button', { name: 'Выдать профиль' }));
+    const dialog = screen.getByRole('dialog', { name: 'Выдать профиль' });
+    await user.type(within(dialog).getByLabelText('Поиск пользователя для выпуска'), 'A');
+    await user.click(within(dialog).getByRole('button', { name: 'Найти пользователя' }));
+    await user.click(await within(dialog).findByRole('radio', { name: userA.name }));
+    const issueButton = within(dialog).getByRole('button', { name: 'Выдать выбранному пользователю' });
+    expect(issueButton).toBeEnabled();
+
+    await user.clear(within(dialog).getByLabelText('Поиск пользователя для выпуска'));
+    await user.type(within(dialog).getByLabelText('Поиск пользователя для выпуска'), 'B');
+    await user.click(within(dialog).getByRole('button', { name: 'Найти пользователя' }));
+    await user.click(issueButton);
+    expect(profilePosts).toEqual([]);
+
+    await act(async () => {
+      resolveB?.(json(200, { users: [userB], total: 1, page: 1, page_size: 20 }));
+      await pendingB;
+    });
+    await within(dialog).findByRole('radio', { name: userB.name });
+    expect(within(dialog).getByRole('radio', { name: userB.name })).not.toBeChecked();
+    expect(issueButton).toBeDisabled();
+    await user.click(issueButton);
+    expect(profilePosts).toEqual([]);
+  });
+
   it('ignores a late reissue secret after its confirmation dialog closes', async () => {
     let resolveReissue: ((response: Response) => void) | undefined;
     const pendingReissue = new Promise<Response>((resolve) => { resolveReissue = resolve; });

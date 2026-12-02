@@ -138,4 +138,61 @@ describe('UserDetailPage', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await waitFor(() => expect(window.location.pathname).toBe('/profiles'));
   });
+
+  it('ignores a deferred edit completion after cancel and reopen', async () => {
+    let resolveEdit: ((response: Response) => void) | undefined;
+    const pendingEdit = new Promise<Response>((resolve) => { resolveEdit = resolve; });
+    const fetchMock = vi.fn<typeof fetch>((_path, init) => {
+      if (init?.method === 'PUT') return pendingEdit;
+      return Promise.resolve(json(200, baseUser));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    renderDetail();
+    await screen.findByRole('heading', { name: baseUser.name, level: 1 });
+    await user.click(screen.getByRole('button', { name: 'Редактировать пользователя' }));
+    await user.clear(screen.getByLabelText('Имя', { exact: true }));
+    await user.type(screen.getByLabelText('Имя', { exact: true }), 'Старое сохранение');
+    await user.click(screen.getByRole('button', { name: 'Сохранить изменения' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true));
+    await user.click(screen.getByRole('button', { name: 'Отмена' }));
+    await user.click(screen.getByRole('button', { name: 'Редактировать пользователя' }));
+    await user.clear(screen.getByLabelText('Имя', { exact: true }));
+    await user.type(screen.getByLabelText('Имя', { exact: true }), 'Новый черновик');
+
+    resolveEdit?.(json(200, { ...baseUser, name: 'Старое сохранение' }));
+    await pendingEdit;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.getByLabelText('Имя', { exact: true })).toHaveValue('Новый черновик');
+    expect(screen.getByRole('heading', { name: baseUser.name, level: 1 })).toBeVisible();
+    expect(screen.queryByRole('heading', { name: 'Старое сохранение', level: 1 })).not.toBeInTheDocument();
+  });
+
+  it('ignores a deferred edit completion after the user route changes', async () => {
+    const secondId = '00000000-0000-4000-8000-000000000002';
+    const secondUser = { ...baseUser, id: secondId, name: 'Второй оператор' };
+    let resolveEdit: ((response: Response) => void) | undefined;
+    const pendingEdit = new Promise<Response>((resolve) => { resolveEdit = resolve; });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>((path, init) => {
+      if (init?.method === 'PUT') return pendingEdit;
+      return Promise.resolve(json(200, String(path).endsWith(secondId) ? secondUser : baseUser));
+    }));
+    const user = userEvent.setup();
+    const view = render(<RouterProvider><UserDetailPage userId={userId} csrf="csrf-test" /></RouterProvider>);
+    await screen.findByRole('heading', { name: baseUser.name, level: 1 });
+    await user.click(screen.getByRole('button', { name: 'Редактировать пользователя' }));
+    await user.clear(screen.getByLabelText('Имя', { exact: true }));
+    await user.type(screen.getByLabelText('Имя', { exact: true }), 'Старое сохранение');
+    await user.click(screen.getByRole('button', { name: 'Сохранить изменения' }));
+    view.rerender(<RouterProvider><UserDetailPage userId={secondId} csrf="csrf-test" /></RouterProvider>);
+    await screen.findByRole('heading', { name: secondUser.name, level: 1 });
+
+    resolveEdit?.(json(200, { ...baseUser, name: 'Старое сохранение' }));
+    await pendingEdit;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(screen.getByRole('heading', { name: secondUser.name, level: 1 })).toBeVisible();
+    expect(screen.queryByRole('heading', { name: 'Старое сохранение', level: 1 })).not.toBeInTheDocument();
+  });
 });

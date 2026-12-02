@@ -109,6 +109,43 @@ describe('UsersPage', () => {
     });
   });
 
+  it('ignores a deferred create completion after close and reopen', async () => {
+    let resolveCreate: ((response: Response) => void) | undefined;
+    const pendingCreate = new Promise<Response>((resolve) => { resolveCreate = resolve; });
+    const fetchMock = vi.fn<typeof fetch>((path, init) => {
+      const value = String(path);
+      if (value === '/api/v1/users' && init?.method === 'POST') return pendingCreate;
+      const page = Number(new URLSearchParams(value.split('?')[1]).get('page') ?? '1');
+      return Promise.resolve(json(200, pageBody([userFixture(page)], 101, page)));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    render(<UsersPage csrf="csrf-test" />);
+    await screen.findByText('Пользователь 1');
+    await user.click(screen.getByRole('button', { name: 'Вперёд' }));
+    await screen.findByText('Пользователь 2');
+
+    await user.click(screen.getByRole('button', { name: 'Новый пользователь' }));
+    await user.type(screen.getByLabelText('Имя', { exact: true }), 'Старый запрос');
+    await user.click(screen.getByRole('button', { name: 'Создать пользователя' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await user.type(screen.getByLabelText('Поиск пользователей'), 'Новый поиск');
+    await user.click(screen.getByRole('button', { name: 'Новый пользователь' }));
+    await user.type(screen.getByLabelText('Имя', { exact: true }), 'Новый черновик');
+
+    await act(async () => {
+      resolveCreate?.(json(201, userFixture(10, { name: 'Старый запрос' })));
+      await pendingCreate;
+    });
+
+    expect(screen.getByRole('dialog', { name: 'Создать пользователя' })).toBeVisible();
+    expect(screen.getByLabelText('Имя', { exact: true })).toHaveValue('Новый черновик');
+    expect(screen.getByLabelText('Поиск пользователей')).toHaveValue('Новый поиск');
+    expect(screen.getByText('Страница 2 из 6')).toBeVisible();
+  });
+
   it('handles 0, 1, exactly 100 and 101 records without a phantom next page', async () => {
     for (const total of [0, 1, 100, 101]) {
       const rows = Array.from({ length: total === 101 ? 20 : Math.min(total, 20) }, (_, index) => userFixture(index + 1));

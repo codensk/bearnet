@@ -1,4 +1,5 @@
 import type { SessionInfo } from './types';
+import { notifySessionExpired } from '../auth/session-events';
 
 const MAX_RESPONSE_BYTES = 128 * 1024;
 
@@ -152,7 +153,15 @@ async function request<T>(
   requireJson(response);
   const text = await responseText(response);
   const payload = parseJson(text);
-  if (!response.ok) throw errorFromPayload(response, payload);
+  if (!response.ok) {
+    const error = errorFromPayload(response, payload);
+    const excludedAuthRequest = path === '/api/v1/auth/login' ||
+      path === '/api/v1/auth/logout' ||
+      path === '/api/v1/auth/bootstrap/begin' ||
+      path === '/api/v1/auth/bootstrap/confirm';
+    if (response.status === 401 && !excludedAuthRequest) notifySessionExpired();
+    throw error;
+  }
   return payload as T;
 }
 

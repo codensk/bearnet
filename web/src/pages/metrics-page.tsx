@@ -44,8 +44,8 @@ export function MetricsPage() {
         {series ? <>
           <p className="bucket-disclosure">График содержит только завершённые интервалы и может отставать на один интервал (до {bucketLag(series.bucket_seconds)}). Сводка использует текущие данные.</p>
           {series.points.length === 0 ? <p className="empty-state">За выбранный диапазон нет завершённых интервалов</p> : <>
-            <MetricChart title="Входящий и исходящий трафик" points={series.points} mode="bytes" />
-            <MetricChart title="Скорость входящего и исходящего трафика" points={series.points} mode="rates" />
+            <MetricChart title="Входящий и исходящий трафик" points={series.points} mode="bytes" bucketSeconds={series.bucket_seconds} />
+            <MetricChart title="Скорость входящего и исходящего трафика" points={series.points} mode="rates" bucketSeconds={series.bucket_seconds} />
           </>}
         </> : null}
       </section>

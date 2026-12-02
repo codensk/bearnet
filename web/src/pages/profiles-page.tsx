@@ -87,6 +87,7 @@ export function ProfilesPage({ csrf, initialUserId = '' }: { csrf: string; initi
   const refresh = () => setReload((value) => value + 1);
   const totalPages = data && Number.isSafeInteger(data.total) && data.total >= 0 ? Math.max(1, Math.ceil(data.total / pageSize)) : 1;
   const userPages = users && Number.isSafeInteger(users.total) && users.total >= 0 ? Math.max(1, Math.ceil(users.total / pageSize)) : 1;
+  const selectedUserVisible = Boolean(selectedUser) && !usersLoading && Boolean(users?.users.some((user) => user.id === selectedUser));
 
   const closeIssue = () => {
     issueOperation.current += 1;
@@ -112,7 +113,7 @@ export function ProfilesPage({ csrf, initialUserId = '' }: { csrf: string; initi
   };
 
   const issue = async () => {
-    if (!selectedUser || issuePending) return;
+    if (!selectedUserVisible || issuePending) return;
     const identity = ++issueOperation.current;
     setIssuePending(true);
     setIssueError('');
@@ -195,6 +196,8 @@ export function ProfilesPage({ csrf, initialUserId = '' }: { csrf: string; initi
               event.preventDefault();
               setUserPage(1);
               setUserQuery(userInput.trim());
+              setSelectedUser('');
+              setUsers(null);
               setUserReload((value) => value + 1);
             }}>
               <label htmlFor="issue-user-search">Поиск пользователя для выпуска</label>
@@ -213,7 +216,7 @@ export function ProfilesPage({ csrf, initialUserId = '' }: { csrf: string; initi
             </fieldset>
           ) : null}
           {issueError ? <p className="form-summary" role="alert">{issueError}</p> : null}
-          <div className="dialog-actions"><form method="dialog"><button className="secondary-button" value="cancel" autoFocus>Отмена</button></form><button className="primary-button" type="button" disabled={!selectedUser || issuePending} onClick={issue}>{issuePending ? 'Выпуск…' : 'Выдать выбранному пользователю'}</button></div>
+          <div className="dialog-actions"><form method="dialog"><button className="secondary-button" value="cancel" autoFocus>Отмена</button></form><button className="primary-button" type="button" disabled={!selectedUserVisible || issuePending} onClick={issue}>{issuePending ? 'Выпуск…' : 'Выдать выбранному пользователю'}</button></div>
         </NativeDialog>
       ) : null}
       {action ? (

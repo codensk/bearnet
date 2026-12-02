@@ -22,6 +22,9 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
   const [issuePending, setIssuePending] = useState(false);
   const issueOperation = useRef(0);
   const actionOperation = useRef(0);
+  const editOperation = useRef(0);
+  const userIdRef = useRef(userId);
+  userIdRef.current = userId;
 
   useEffect(() => {
     let active = true;
@@ -33,6 +36,7 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
     setAction(null);
     issueOperation.current += 1;
     actionOperation.current += 1;
+    editOperation.current += 1;
     apiClient<User>(`/api/v1/users/${userId}`)
       .then((result) => {
         if (active) setUser(result);
@@ -47,6 +51,7 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
       active = false;
       issueOperation.current += 1;
       actionOperation.current += 1;
+      editOperation.current += 1;
     };
   }, [userId, reload]);
 
@@ -57,8 +62,19 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
   };
 
   const save = async (input: UserInput) => {
-    const updated = await apiClient<User>(`/api/v1/users/${userId}`, { method: 'PUT', body: input, csrf });
+    const identity = editOperation.current;
+    const editedUserId = userId;
+    const updated = await apiClient<User>(`/api/v1/users/${editedUserId}`, { method: 'PUT', body: input, csrf });
+    if (identity !== editOperation.current || userIdRef.current !== editedUserId) return;
     setUser(updated);
+    setEditing(false);
+  };
+  const openEdit = () => {
+    editOperation.current += 1;
+    setEditing(true);
+  };
+  const cancelEdit = () => {
+    editOperation.current += 1;
     setEditing(false);
   };
 
@@ -107,7 +123,7 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
       {editing ? (
         <section className="raised-panel" aria-labelledby="edit-user-heading">
           <h2 id="edit-user-heading">Редактирование политики</h2>
-          <UserForm key={user.id} initial={user} submitLabel="Сохранить изменения" onSubmit={save} onCancel={() => setEditing(false)} />
+          <UserForm key={user.id} initial={user} submitLabel="Сохранить изменения" onSubmit={save} onCancel={cancelEdit} />
         </section>
       ) : (
         <section className="detail-ledger" aria-labelledby="policy-heading">
@@ -120,7 +136,7 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
             <div><dt>UUID</dt><dd className="identifier">{user.id}</dd></div>
           </dl>
           <div className="management-actions">
-            <button className="primary-button" type="button" onClick={() => setEditing(true)}>Редактировать пользователя</button>
+            <button className="primary-button" type="button" onClick={openEdit}>Редактировать пользователя</button>
             <button className="secondary-button" type="button" disabled={issuePending} onClick={issue}>{issuePending ? 'Выпуск…' : 'Выдать профиль'}</button>
             <button className="secondary-button" type="button" onClick={() => openAction('reset')}>Сбросить квоту</button>
             {user.enabled ? <button className="danger-button" type="button" onClick={() => openAction('disable')}>Отключить пользователя</button> : null}

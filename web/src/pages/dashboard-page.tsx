@@ -34,7 +34,7 @@ export function DashboardPage() {
         {resources.seriesLoading ? <p>Загрузка графика…</p> : null}
         {series ? <>
           <p className="bucket-disclosure">График содержит только завершённые интервалы и может отставать на один интервал (до {bucketLag(series.bucket_seconds)}). Сводка использует текущие данные.</p>
-          {series.points.length === 0 ? <p className="empty-state">За выбранный диапазон нет завершённых интервалов</p> : <MetricChart title="Входящий и исходящий трафик" points={series.points} mode="bytes" />}
+          {series.points.length === 0 ? <p className="empty-state">За выбранный диапазон нет завершённых интервалов</p> : <MetricChart title="Входящий и исходящий трафик" points={series.points} mode="bytes" bucketSeconds={series.bucket_seconds} />}
         </> : null}
       </section>
     </>

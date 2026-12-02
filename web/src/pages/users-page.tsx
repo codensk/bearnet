@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import type { User, UserInput, UserPage } from '../api/types';
 import { ConfirmDialog } from '../components/confirm-dialog';
@@ -20,6 +20,11 @@ export function UsersPage({ csrf }: { csrf: string }) {
   const [reload, setReload] = useState(0);
   const [createOpen, setCreateOpen] = useState(false);
   const [disableUser, setDisableUser] = useState<User | null>(null);
+  const createOperation = useRef(0);
+
+  useEffect(() => () => {
+    createOperation.current += 1;
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -48,7 +53,9 @@ export function UsersPage({ csrf }: { csrf: string }) {
     : 1;
 
   const create = async (input: UserInput) => {
+    const identity = createOperation.current;
     await apiClient<User>('/api/v1/users', { method: 'POST', body: input, csrf });
+    if (identity !== createOperation.current) return;
     setCreateOpen(false);
     if (page !== 1 || search) {
       setPage(1);
@@ -59,6 +66,15 @@ export function UsersPage({ csrf }: { csrf: string }) {
     }
   };
 
+  const openCreate = () => {
+    createOperation.current += 1;
+    setCreateOpen(true);
+  };
+  const closeCreate = () => {
+    createOperation.current += 1;
+    setCreateOpen(false);
+  };
+
   return (
     <>
       <p className="page-kicker">Доступ и общие ограничения</p>
@@ -67,7 +83,7 @@ export function UsersPage({ csrf }: { csrf: string }) {
           <h1 id="content" tabIndex={-1}>Пользователи</h1>
           <p className="page-intro">Квота, срок действия и лимит сессий применяются ко всем профилям пользователя.</p>
         </div>
-        <button className="primary-button" type="button" onClick={() => setCreateOpen(true)}>Новый пользователь</button>
+        <button className="primary-button" type="button" onClick={openCreate}>Новый пользователь</button>
       </div>
       <div className="list-toolbar">
         <form role="search"
@@ -136,7 +152,7 @@ export function UsersPage({ csrf }: { csrf: string }) {
         </section>
       ) : null}
       {createOpen ? (
-        <NativeDialog title="Создать пользователя" onClose={() => setCreateOpen(false)}>
+        <NativeDialog title="Создать пользователя" onClose={closeCreate}>
           <UserForm submitLabel="Создать пользователя" onSubmit={create} />
         </NativeDialog>
       ) : null}
