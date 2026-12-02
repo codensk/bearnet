@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './app';
@@ -89,5 +89,42 @@ describe('App session routing', () => {
 
     const stepHeading = await screen.findByRole('heading', { name: 'Подтвердите настройку', level: 2 });
     await waitFor(() => expect(stepHeading).toHaveFocus());
+  });
+
+  it('ignores a stale login completion after navigation to bootstrap', async () => {
+    window.history.replaceState(null, '', '/login');
+    let resolveLogin: ((value: Response) => void) | undefined;
+    const pendingLogin = new Promise<Response>((resolve) => { resolveLogin = resolve; });
+    const fetchMock = vi.fn<typeof fetch>((path) => {
+      if (path === '/api/v1/auth/session') {
+        return Promise.resolve(json(401, { error: 'authentication required' }));
+      }
+      if (path === '/api/v1/auth/login') return pendingLogin;
+      return Promise.reject(new Error('unexpected API request'));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Вход в панель', level: 1 })).toBeVisible();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Имя пользователя', { exact: false }), 'Admin');
+    await user.type(screen.getByLabelText('Пароль', { exact: false }), 'correct-password');
+    await user.type(screen.getByLabelText('Код из приложения', { exact: false }), '012345');
+    await user.click(screen.getByRole('button', { name: 'Войти' }));
+    await user.click(screen.getByRole('link', { name: 'Первичная настройка' }));
+    expect(await screen.findByRole('heading', { name: 'Первичная настройка', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/bootstrap');
+
+    await act(async () => {
+      resolveLogin?.(json(200, session));
+      await pendingLogin;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    await waitFor(() => expect(window.location.pathname).toBe('/bootstrap'));
+    expect(screen.getByRole('heading', { name: 'Первичная настройка', level: 1 })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Выйти' })).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
   });
 });

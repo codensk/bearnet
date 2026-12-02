@@ -43,11 +43,15 @@ export function LoginPage({
   const [serverError, setServerError] = useState(initialError);
   const [submitting, setSubmitting] = useState(false);
   const submitGuard = useRef(false);
+  const operationRef = useRef(0);
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
   const totpRef = useRef<HTMLInputElement>(null);
   const summaryRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => () => {
+    operationRef.current += 1;
+  }, []);
   useEffect(() => {
     if (serverError) summaryRef.current?.focus();
   }, [serverError]);
@@ -75,15 +79,18 @@ export function LoginPage({
       return;
     }
 
+    const operation = ++operationRef.current;
     submitGuard.current = true;
     setSubmitting(true);
     try {
       const info = await authenticate({ username, password, totp });
+      if (operation !== operationRef.current) return;
       setUsername('');
       setPassword('');
       setTotp('');
       onAuthenticated(info);
     } catch (error) {
+      if (operation !== operationRef.current) return;
       setPassword('');
       setTotp('');
       if (error instanceof ApiError && error.code === 'rate_limited') {
