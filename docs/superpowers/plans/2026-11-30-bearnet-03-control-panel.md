@@ -73,7 +73,7 @@ git commit -m "feat: add BearNet control database"
 
 **Files:**
 - Create: `crates/control/src/auth.rs`, `crates/control/src/password.rs`, `crates/control/src/totp.rs`, `crates/control/src/http/mod.rs`, `crates/control/src/http/auth.rs`
-- Modify: `crates/control/migrations/0001_initial.sql`
+- Modify: `crates/control/migrations/0001_initial.sql`, `deploy/caddy/admin.snippet` to overwrite the dedicated trusted client-IP header for the future public proxy route.
 - Test: `crates/control/tests/auth.rs`, `crates/control/tests/auth_http.rs`
 
 **Interfaces:**
@@ -84,7 +84,7 @@ git commit -m "feat: add BearNet control database"
 
 - [ ] **Step 1: Write failing authentication tests**
 
-Cover one-time bootstrap token, forced new password, TOTP confirmation, second bootstrap rejection, wrong password/TOTP, TOTP replay within the same timestep, concurrent bootstrap, expired session, CSRF rejection, logout revocation, per-IP/account rate limit and generic login errors. Assert Secure/HttpOnly/SameSite=Strict cookies and no secret logging.
+Cover one-time bootstrap token, forced new password, TOTP confirmation, second bootstrap rejection, wrong password/TOTP, TOTP replay within the same timestep and enrollment-code replay at login, concurrent bootstrap, expired session, CSRF rejection, logout revocation, per-IP/account rate limit and generic login errors. Assert Secure/HttpOnly/SameSite=Strict cookies and no secret logging. Add production ProxyHttps missing-header failure, test-only LoopbackTest isolation, spoofed XFF/dedicated client-IP headers, actual 256-entry churn, locked-account pre-Argon2 rejection and a 16-permit in-flight burst regression.
 
 - [ ] **Step 2: Run auth tests to verify failure**
 
@@ -93,7 +93,7 @@ Expected: FAIL because auth service and routes are missing.
 
 - [ ] **Step 3: Implement Argon2id and TOTP flow with hashed session tokens**
 
-Use OS randomness, Argon2id password hashing, constant-time token comparisons and server-side session records. Keep bootstrap and TOTP pending states short-lived and single-use. Apply uniform login errors and bounded rate-limit state; never log request bodies.
+Use OS randomness, Argon2id password hashing, constant-time token comparisons and server-side session records. Keep bootstrap and TOTP pending states short-lived and single-use. Apply uniform login errors and bounded rate-limit state; never log request bodies. Production defaults to explicit ProxyHttps with a trusted dedicated client-IP header, while direct loopback HTTP is test-only. Check persistent locks before expensive password/TOTP work, retain failure accounting on locked requests and cap in-flight authentication at 16.
 
 - [ ] **Step 4: Run auth tests and verify cookie/security headers**
 
