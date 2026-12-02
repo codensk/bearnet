@@ -1,10 +1,12 @@
 mod auth;
 mod config;
 mod decoy;
+mod runtime;
 mod websocket;
 
 pub use auth::CredentialVerifier;
 pub use config::{GatewayConfig, MAX_FRAME_BYTES};
+pub use runtime::{GatewayRuntimeReloader, RuntimeReloadError};
 
 use auth::AttemptLimiter;
 use axum::{
@@ -19,7 +21,9 @@ use http::{
 };
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{convert::Infallible, fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible, fmt, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -90,12 +94,33 @@ struct GatewayState {
 }
 
 pub async fn run_gateway(config: GatewayConfig, shutdown: CancellationToken) -> Result<()> {
+    run_gateway_inner(config, None, shutdown).await
+}
+
+pub async fn run_gateway_with_runtime(
+    config: GatewayConfig,
+    runtime_path: PathBuf,
+    initial_revision: u64,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    run_gateway_inner(config, Some((runtime_path, initial_revision)), shutdown).await
+}
+
+async fn run_gateway_inner(
+    config: GatewayConfig,
+    runtime: Option<(PathBuf, u64)>,
+    shutdown: CancellationToken,
+) -> Result<()> {
     config.validate()?;
     let listener = TcpListener::bind(config.listen).await?;
     let verifier = CredentialVerifier::new(config.credential_hashes.clone());
     let decoy =
         DecoyClient::new(config.decoy_upstream.clone()).map_err(|_| GatewayError::DecoyClient)?;
     let worker_shutdown = shutdown.child_token();
+    let runtime_task = runtime.map(|(path, revision)| {
+        let reloader = GatewayRuntimeReloader::new(path, verifier.clone(), revision);
+        tokio::spawn(reloader.run(worker_shutdown.clone()))
+    });
     let state = Arc::new(GatewayState {
         config,
         verifier,
@@ -126,6 +151,9 @@ pub async fn run_gateway(config: GatewayConfig, shutdown: CancellationToken) -> 
     };
 
     worker_shutdown.cancel();
+    if let Some(task) = runtime_task {
+        let _ = task.await;
+    }
     let drain = async { while connections.join_next().await.is_some() {} };
     if timeout(HTTP_SHUTDOWN_TIMEOUT, drain).await.is_err() {
         connections.abort_all();

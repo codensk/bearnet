@@ -157,13 +157,32 @@ impl Forwarder {
             .await
     }
 
-    pub async fn apply_public_config(&self, mut public: PublicConfig) -> Result<(), ConfigError> {
+    pub async fn apply_public_config(&self, public: PublicConfig) -> Result<(), ConfigError> {
+        self.apply_config(public, None).await
+    }
+
+    pub(crate) async fn apply_runtime_config(
+        &self,
+        public: PublicConfig,
+        revision: u64,
+    ) -> Result<(), ConfigError> {
+        self.apply_config(public, Some(revision)).await
+    }
+
+    async fn apply_config(
+        &self,
+        mut public: PublicConfig,
+        revision: Option<u64>,
+    ) -> Result<(), ConfigError> {
         let _control = self.control.lock().await;
         let previous = self.public_config();
-        public.generation = previous
-            .generation
-            .checked_add(1)
-            .ok_or(ConfigError::RegistryGenerationExhausted)?;
+        public.generation = match revision {
+            Some(revision) => revision,
+            None => previous
+                .generation
+                .checked_add(1)
+                .ok_or(ConfigError::RegistryGenerationExhausted)?,
+        };
         let changed = previous
             .profiles()
             .filter(|profile| public.profile(profile.id) != Some(profile))

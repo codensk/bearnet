@@ -11,9 +11,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const PROFILES_MIGRATION: &str = include_str!("../migrations/0002_profiles.sql");
+const RUNTIME_OUTBOX_MIGRATION: &str = include_str!("../migrations/0003_runtime_outbox.sql");
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECT_USER: &str = "SELECT id, name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at FROM users";
 
@@ -50,11 +51,17 @@ impl ControlDb {
             0 => {
                 transaction.execute_batch(INITIAL_MIGRATION)?;
                 transaction.execute_batch(PROFILES_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 2;")?;
+                transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 3;")?;
             }
             1 => {
                 transaction.execute_batch(PROFILES_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 2;")?;
+                transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 3;")?;
+            }
+            2 => {
+                transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 3;")?;
             }
             SCHEMA_VERSION => {}
             version => return Err(Error::UnsupportedSchemaVersion(version)),

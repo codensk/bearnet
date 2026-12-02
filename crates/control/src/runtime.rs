@@ -10,6 +10,20 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RuntimeFaults {
+    pub rename: Arc<AtomicBool>,
+    pub directory_sync: Arc<AtomicBool>,
+    pub commit: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeSnapshot {
@@ -42,6 +56,26 @@ impl RuntimeSnapshot {
     }
 
     pub fn write_atomic(&self, path: impl AsRef<Path>) -> Result<()> {
+        #[cfg(not(test))]
+        return self.write_atomic_inner(path);
+        #[cfg(test)]
+        return self.write_atomic_inner(path, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_atomic_with_faults(
+        &self,
+        path: impl AsRef<Path>,
+        faults: &RuntimeFaults,
+    ) -> Result<()> {
+        self.write_atomic_inner(path, Some(faults))
+    }
+
+    fn write_atomic_inner(
+        &self,
+        path: impl AsRef<Path>,
+        #[cfg(test)] faults: Option<&RuntimeFaults>,
+    ) -> Result<()> {
         self.validate()?;
         let path = path.as_ref();
         let parent = path
@@ -53,14 +87,17 @@ impl RuntimeSnapshot {
             .to_string_lossy();
         let bytes = serde_json::to_vec_pretty(self).map_err(|_| Error::ProfileSerialization)?;
         let temporary = parent.join(format!(".{filename}.{}.tmp", Uuid::new_v4()));
+        #[cfg(not(test))]
         let result = write_and_rename(&temporary, path, &bytes);
+        #[cfg(test)]
+        let result = write_and_rename(&temporary, path, &bytes, faults);
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
         result
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let mut profile_ids = HashSet::new();
         let mut public_keys = HashSet::new();
         let mut credential_hashes = HashSet::new();
@@ -94,7 +131,12 @@ fn decode_32(value: &str) -> Option<[u8; 32]> {
     hex::decode(value).ok()?.try_into().ok()
 }
 
-fn write_and_rename(temporary: &Path, destination: &Path, bytes: &[u8]) -> Result<()> {
+fn write_and_rename(
+    temporary: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    #[cfg(test)] faults: Option<&RuntimeFaults>,
+) -> Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -106,6 +148,12 @@ fn write_and_rename(temporary: &Path, destination: &Path, bytes: &[u8]) -> Resul
     file.write_all(bytes).map_err(Error::RuntimeIo)?;
     file.sync_all().map_err(Error::RuntimeIo)?;
     drop(file);
+    #[cfg(test)]
+    if faults.is_some_and(|faults| faults.rename.load(Ordering::SeqCst)) {
+        return Err(Error::RuntimeIo(std::io::Error::other(
+            "injected rename fault",
+        )));
+    }
     fs::rename(temporary, destination).map_err(Error::RuntimeIo)?;
     let directory = fs::File::open(
         destination
@@ -113,5 +161,11 @@ fn write_and_rename(temporary: &Path, destination: &Path, bytes: &[u8]) -> Resul
             .ok_or(Error::InvalidProfileConfig("runtime_path"))?,
     )
     .map_err(Error::RuntimeIo)?;
+    #[cfg(test)]
+    if faults.is_some_and(|faults| faults.directory_sync.load(Ordering::SeqCst)) {
+        return Err(Error::RuntimeIo(std::io::Error::other(
+            "injected directory sync fault",
+        )));
+    }
     directory.sync_all().map_err(Error::RuntimeIo)
 }

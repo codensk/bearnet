@@ -22,6 +22,9 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+use crate::runtime::RuntimeFaults;
+
 const MIN_MTU: u32 = 1_280;
 const MAX_MTU: u32 = 65_517;
 const MAX_PADDING: u16 = 1_024;
@@ -135,6 +138,8 @@ impl fmt::Debug for IssuedProfile {
 pub struct ProfileService {
     db: Arc<ControlDb>,
     config: ProfileServiceConfig,
+    #[cfg(test)]
+    faults: RuntimeFaults,
 }
 
 struct IdentityMaterial {
@@ -154,16 +159,97 @@ struct StoredProfile {
 
 impl ProfileService {
     pub fn new(db: Arc<ControlDb>, config: ProfileServiceConfig) -> Result<Self> {
+        #[cfg(not(test))]
+        return Self::new_inner(db, config);
+        #[cfg(test)]
+        return Self::new_inner(db, config, RuntimeFaults::default());
+    }
+
+    #[cfg(test)]
+    fn new_with_faults(
+        db: Arc<ControlDb>,
+        config: ProfileServiceConfig,
+        faults: RuntimeFaults,
+    ) -> Result<Self> {
+        Self::new_inner(db, config, faults)
+    }
+
+    fn new_inner(
+        db: Arc<ControlDb>,
+        config: ProfileServiceConfig,
+        #[cfg(test)] faults: RuntimeFaults,
+    ) -> Result<Self> {
         config.validate()?;
-        let service = Self { db, config };
-        let mut connection = service.db.lock_connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let revision = current_revision(&transaction)?;
-        let snapshot = runtime_snapshot(&transaction, revision)?;
-        snapshot.write_atomic(&service.config.runtime_path)?;
-        transaction.commit()?;
-        drop(connection);
+        let service = Self {
+            db,
+            config,
+            #[cfg(test)]
+            faults,
+        };
+        service.initialize_outbox()?;
+        service.reconcile()?;
         Ok(service)
+    }
+
+    fn initialize_outbox(&self) -> Result<()> {
+        let file_revision = RuntimeSnapshot::load(&self.config.runtime_path)
+            .ok()
+            .map(|snapshot| snapshot.revision);
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let desired_revision = current_revision(&transaction)?;
+        let outbox_revision = stored_outbox(&transaction)?.map(|snapshot| snapshot.revision);
+        let maximum_revision = desired_revision
+            .max(outbox_revision.unwrap_or(0))
+            .max(file_revision.unwrap_or(0));
+        if outbox_revision != Some(desired_revision)
+            || file_revision.is_some_and(|revision| revision > desired_revision)
+        {
+            let revision = if maximum_revision > desired_revision {
+                maximum_revision
+                    .checked_add(1)
+                    .ok_or(Error::IntegerOverflow {
+                        field: "runtime_revision",
+                    })?
+            } else {
+                desired_revision
+            };
+            let snapshot = runtime_snapshot(&transaction, revision)?;
+            store_outbox(&transaction, &snapshot)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn reconcile(&self) -> Result<()> {
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let snapshot = stored_outbox(&transaction)?.ok_or(Error::InvalidRuntimeSnapshot)?;
+        if snapshot.revision != current_revision(&transaction)? {
+            return Err(Error::InvalidRuntimeSnapshot);
+        }
+        let published = published_revision(&transaction)?;
+        let on_disk = RuntimeSnapshot::load(&self.config.runtime_path).ok();
+        if published != Some(snapshot.revision) || on_disk.as_ref() != Some(&snapshot) {
+            #[cfg(not(test))]
+            snapshot.write_atomic(&self.config.runtime_path)?;
+            #[cfg(test)]
+            snapshot.write_atomic_with_faults(&self.config.runtime_path, &self.faults)?;
+        }
+        store_published_revision(&transaction, snapshot.revision)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn commit(&self, transaction: Transaction<'_>) -> Result<()> {
+        #[cfg(test)]
+        if self.faults.commit.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::RuntimeIo(std::io::Error::other(
+                "injected commit fault",
+            )));
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn create(&self, user_id: UserId) -> Result<IssuedProfile> {
@@ -210,8 +296,10 @@ impl ProfileService {
             user.expires_at,
             &material,
         )?;
-        publish(&transaction, &self.config.runtime_path)?;
-        transaction.commit()?;
+        record_outbox(&transaction)?;
+        self.commit(transaction)?;
+        drop(connection);
+        self.reconcile()?;
         Ok(IssuedProfile { profile, download })
     }
 
@@ -241,8 +329,10 @@ impl ProfileService {
             stored.user_expires_at,
             &material,
         )?;
-        publish(&transaction, &self.config.runtime_path)?;
-        transaction.commit()?;
+        record_outbox(&transaction)?;
+        self.commit(transaction)?;
+        drop(connection);
+        self.reconcile()?;
         Ok(IssuedProfile {
             profile: stored.profile,
             download,
@@ -262,8 +352,10 @@ impl ProfileService {
             params![id.0.to_string(), format_timestamp(now)],
         )?;
         stored.profile.revoked_at = Some(now);
-        publish(&transaction, &self.config.runtime_path)?;
-        transaction.commit()?;
+        record_outbox(&transaction)?;
+        self.commit(transaction)?;
+        drop(connection);
+        self.reconcile()?;
         Ok(stored.profile)
     }
 
@@ -413,22 +505,80 @@ fn stored_profile(connection: &Connection, id: ProfileId) -> Result<StoredProfil
     }
 }
 
-fn publish(transaction: &Transaction<'_>, runtime_path: &PathBuf) -> Result<()> {
+fn record_outbox(transaction: &Transaction<'_>) -> Result<()> {
     let revision = current_revision(transaction)?
         .checked_add(1)
         .ok_or(Error::IntegerOverflow {
             field: "runtime_revision",
         })?;
-    let stored_revision = i64::try_from(revision).map_err(|_| Error::IntegerOverflow {
+    let snapshot = runtime_snapshot(transaction, revision)?;
+    store_outbox(transaction, &snapshot)
+}
+
+fn store_outbox(transaction: &Transaction<'_>, snapshot: &RuntimeSnapshot) -> Result<()> {
+    snapshot.validate()?;
+    let revision = i64::try_from(snapshot.revision).map_err(|_| Error::IntegerOverflow {
         field: "runtime_revision",
     })?;
+    let serialized = serde_json::to_string(snapshot).map_err(|_| Error::ProfileSerialization)?;
     transaction.execute(
         "INSERT INTO control_state (key, value) VALUES ('runtime_revision', ?1) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![stored_revision],
+        params![revision],
     )?;
-    let snapshot = runtime_snapshot(transaction, revision)?;
-    snapshot.write_atomic(runtime_path)
+    transaction.execute(
+        "INSERT INTO runtime_outbox (id, revision, snapshot) VALUES (1, ?1, ?2) \
+         ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, snapshot = excluded.snapshot",
+        params![revision, serialized],
+    )?;
+    Ok(())
+}
+
+fn stored_outbox(connection: &Connection) -> Result<Option<RuntimeSnapshot>> {
+    let stored = connection
+        .query_row(
+            "SELECT revision, snapshot FROM runtime_outbox WHERE id = 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    stored
+        .map(|(revision, serialized)| {
+            let revision = u64::try_from(revision).map_err(|_| Error::InvalidRuntimeSnapshot)?;
+            let snapshot: RuntimeSnapshot =
+                serde_json::from_str(&serialized).map_err(|_| Error::InvalidRuntimeSnapshot)?;
+            snapshot.validate()?;
+            if snapshot.revision != revision {
+                return Err(Error::InvalidRuntimeSnapshot);
+            }
+            Ok(snapshot)
+        })
+        .transpose()
+}
+
+fn published_revision(connection: &Connection) -> Result<Option<u64>> {
+    connection
+        .query_row(
+            "SELECT value FROM control_state WHERE key = 'runtime_published_revision'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| Error::InvalidRuntimeSnapshot)
+}
+
+fn store_published_revision(transaction: &Transaction<'_>, revision: u64) -> Result<()> {
+    let revision = i64::try_from(revision).map_err(|_| Error::IntegerOverflow {
+        field: "runtime_revision",
+    })?;
+    transaction.execute(
+        "INSERT INTO control_state (key, value) VALUES ('runtime_published_revision', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![revision],
+    )?;
+    Ok(())
 }
 
 fn current_revision(connection: &Connection) -> Result<u64> {
@@ -537,3 +687,193 @@ impl fmt::Display for InvalidStoredProfile {
 }
 
 impl std::error::Error for InvalidStoredProfile {}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::{runtime::RuntimeFaults, NewUser};
+    use std::sync::atomic::Ordering;
+    use tempfile::{tempdir, TempDir};
+
+    struct FaultFixture {
+        _directory: TempDir,
+        db: Arc<ControlDb>,
+        database_path: PathBuf,
+        runtime_path: PathBuf,
+        user_id: UserId,
+        service: ProfileService,
+        faults: RuntimeFaults,
+    }
+
+    impl FaultFixture {
+        fn new() -> Self {
+            let directory = tempdir().unwrap();
+            let database_path = directory.path().join("control.db");
+            let runtime_path = directory.path().join("runtime.json");
+            let db = Arc::new(ControlDb::open(&database_path).unwrap());
+            db.migrate().unwrap();
+            let user_id = db
+                .create_user(NewUser {
+                    name: "Fault injection".to_owned(),
+                    expires_at: None,
+                    quota_bytes: None,
+                    max_sessions: 1,
+                })
+                .unwrap()
+                .id;
+            let faults = RuntimeFaults::default();
+            let service = ProfileService::new_with_faults(
+                Arc::clone(&db),
+                test_config(runtime_path.clone()),
+                faults.clone(),
+            )
+            .unwrap();
+            Self {
+                _directory: directory,
+                db,
+                database_path,
+                runtime_path,
+                user_id,
+                service,
+                faults,
+            }
+        }
+
+        fn outbox(&self) -> RuntimeSnapshot {
+            outbox(&self.database_path)
+        }
+
+        fn file(&self) -> RuntimeSnapshot {
+            RuntimeSnapshot::load(&self.runtime_path).unwrap()
+        }
+    }
+
+    fn test_config(runtime_path: PathBuf) -> ProfileServiceConfig {
+        ProfileServiceConfig::new(
+            IdentityKeyPair::from_private(vec![0x19; 32])
+                .unwrap()
+                .public_key(),
+            "192.0.2.19:51820",
+            runtime_path,
+        )
+    }
+
+    fn outbox(path: &std::path::Path) -> RuntimeSnapshot {
+        let connection = Connection::open(path).unwrap();
+        let (revision, snapshot): (i64, String) = connection
+            .query_row(
+                "SELECT revision, snapshot FROM runtime_outbox WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let snapshot: RuntimeSnapshot = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(u64::try_from(revision).unwrap(), snapshot.revision);
+        snapshot
+    }
+
+    fn published_revision(path: &std::path::Path) -> u64 {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .query_row(
+                "SELECT value FROM control_state WHERE key = 'runtime_published_revision'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap()
+            .map_or(0, |revision| u64::try_from(revision).unwrap())
+    }
+
+    #[test]
+    fn rename_failure_retains_committed_outbox_until_reconcile() {
+        let fixture = FaultFixture::new();
+        fixture.faults.rename.store(true, Ordering::SeqCst);
+
+        assert!(fixture.service.create(fixture.user_id).is_err());
+
+        assert_eq!(fixture.file().revision, 0);
+        assert_eq!(fixture.outbox().revision, 1);
+        assert_eq!(published_revision(&fixture.database_path), 0);
+        let profile = fixture.service.list(fixture.user_id).unwrap()[0].clone();
+        fixture.faults.rename.store(false, Ordering::SeqCst);
+        fixture.service.reconcile().unwrap();
+        assert_eq!(fixture.file(), fixture.outbox());
+        assert_eq!(published_revision(&fixture.database_path), 1);
+
+        fixture.service.reissue(profile.id).unwrap();
+        assert_eq!(fixture.file().revision, 2);
+        assert_eq!(fixture.outbox().revision, 2);
+    }
+
+    #[test]
+    fn directory_sync_failure_cannot_diverge_from_committed_outbox() {
+        let fixture = FaultFixture::new();
+        fixture.faults.directory_sync.store(true, Ordering::SeqCst);
+
+        assert!(fixture.service.create(fixture.user_id).is_err());
+
+        assert_eq!(fixture.file().revision, 1);
+        assert_eq!(fixture.outbox().revision, 1);
+        assert_eq!(fixture.file(), fixture.outbox());
+        assert_eq!(published_revision(&fixture.database_path), 0);
+        fixture.faults.directory_sync.store(false, Ordering::SeqCst);
+        fixture.service.reconcile().unwrap();
+        assert_eq!(published_revision(&fixture.database_path), 1);
+        let profile = fixture.service.list(fixture.user_id).unwrap()[0].clone();
+
+        fixture.service.reissue(profile.id).unwrap();
+        assert_eq!(fixture.file().revision, 2);
+        assert_eq!(fixture.outbox().revision, 2);
+    }
+
+    #[test]
+    fn commit_failure_publishes_nothing_before_a_safe_retry() {
+        let fixture = FaultFixture::new();
+        fixture.faults.commit.store(true, Ordering::SeqCst);
+
+        assert!(fixture.service.create(fixture.user_id).is_err());
+
+        assert_eq!(fixture.file().revision, 0);
+        assert_eq!(fixture.outbox().revision, 0);
+        assert!(fixture.service.list(fixture.user_id).unwrap().is_empty());
+        assert_eq!(published_revision(&fixture.database_path), 0);
+        fixture.faults.commit.store(false, Ordering::SeqCst);
+
+        fixture.service.create(fixture.user_id).unwrap();
+        assert_eq!(fixture.file().revision, 1);
+        assert_eq!(fixture.outbox().revision, 1);
+        assert_eq!(published_revision(&fixture.database_path), 1);
+    }
+
+    #[test]
+    fn restart_republishes_pending_committed_state_before_new_writes() {
+        let fixture = FaultFixture::new();
+        fixture.faults.rename.store(true, Ordering::SeqCst);
+        assert!(fixture.service.create(fixture.user_id).is_err());
+        assert_eq!(fixture.file().revision, 0);
+        assert_eq!(fixture.outbox().revision, 1);
+        let profile = fixture.service.list(fixture.user_id).unwrap()[0].clone();
+        let FaultFixture {
+            _directory,
+            db,
+            database_path,
+            runtime_path,
+            user_id,
+            service,
+            faults,
+        } = fixture;
+        drop(service);
+        faults.rename.store(false, Ordering::SeqCst);
+
+        let reopened = ProfileService::new(db, test_config(runtime_path.clone())).unwrap();
+
+        assert_eq!(RuntimeSnapshot::load(&runtime_path).unwrap().revision, 1);
+        assert_eq!(outbox(&database_path).revision, 1);
+        assert_eq!(published_revision(&database_path), 1);
+        reopened.reissue(profile.id).unwrap();
+        assert_eq!(RuntimeSnapshot::load(runtime_path).unwrap().revision, 2);
+        assert_eq!(reopened.list(user_id).unwrap().len(), 1);
+        drop(_directory);
+    }
+}

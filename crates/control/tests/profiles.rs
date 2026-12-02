@@ -2,15 +2,21 @@ use bearnet_control::{
     ControlDb, Error, HttpsProfileConfig, NewUser, ProfileService, ProfileServiceConfig,
     RuntimeProfile, RuntimeSnapshot,
 };
-use bearnet_gateway::CredentialVerifier;
+use bearnet_gateway::{
+    run_gateway_with_runtime, CredentialVerifier, GatewayConfig, MAX_FRAME_BYTES,
+};
 use bearnet_protocol::{
     HandshakeActivation, HandshakeOutput, IdentityKeyPair, ProfileId, PublicKey, SessionId,
 };
-use bearnet_server::{Forwarder, PublicConfig, ServerConfig, SessionTableError, StaticProfile};
+use bearnet_server::{
+    Forwarder, PublicConfig, ServerConfig, ServerRuntimeReloader, SessionTableError, StaticProfile,
+};
 use rusqlite::{params, Connection};
 use serde_json::Value;
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tempfile::{tempdir, TempDir};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct Fixture {
@@ -249,60 +255,205 @@ fn missing_profile_operations_do_not_publish_a_new_revision() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn reissued_snapshot_atomically_removes_the_old_forwarder_session() {
+async fn long_lived_server_reloader_applies_create_reissue_and_revoke() {
     let fixture = fixture();
-    let original = fixture.service.create(fixture.user.id).unwrap();
-    let old_snapshot = RuntimeSnapshot::load(&fixture.runtime_path).unwrap();
-    let old_profiles = static_profiles(&old_snapshot.profiles);
-    let old_profile = old_profiles[0].clone();
     let server_identity = IdentityKeyPair::from_private(vec![0x71; 32]).unwrap();
     let server = ServerConfig::new(
         "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         "bn-test0",
         server_identity,
-        old_profiles,
+        Vec::new(),
     )
     .unwrap();
     let (forwarder, _tun_rx, _udp_rx) = Forwarder::new(server).unwrap();
-    forwarder
-        .accept_handshake(
-            output(&old_profile, 41, old_snapshot.revision),
-            "127.0.0.1:10000".parse().unwrap(),
-            std::time::Instant::now(),
-        )
-        .await
-        .unwrap();
+    let reloader = ServerRuntimeReloader::new(fixture.runtime_path.clone(), forwarder.clone(), 0);
+    let shutdown = CancellationToken::new();
+    let reloader_task = tokio::spawn(reloader.run(shutdown.clone()));
+    let peer = "127.0.0.1:10000".parse().unwrap();
+
+    let original = fixture.service.create(fixture.user.id).unwrap();
+    let old_profile = StaticProfile {
+        id: original.profile.id,
+        public_key: original.profile.public_key,
+        tunnel_ips: original.profile.tunnel_ips.clone(),
+    };
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match forwarder
+                .accept_handshake(output(&old_profile, 41, 1), peer, std::time::Instant::now())
+                .await
+            {
+                Ok(_) => break,
+                Err(SessionTableError::Revoked) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(error) => panic!("unexpected handshake error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("server reloader did not apply profile creation");
     assert!(forwarder.table().lookup(SessionId(41)).await.is_some());
 
-    fixture.service.reissue(original.profile.id).unwrap();
-    let new_snapshot = RuntimeSnapshot::load(&fixture.runtime_path).unwrap();
-    forwarder
-        .apply_public_config(public_config(&new_snapshot))
-        .await
-        .unwrap();
-
-    assert!(forwarder.table().lookup(SessionId(41)).await.is_none());
+    let reissued = fixture.service.reissue(original.profile.id).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while forwarder.table().lookup(SessionId(41)).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("server reloader did not remove the reissued session");
+    let new_profile = StaticProfile {
+        id: reissued.profile.id,
+        public_key: reissued.profile.public_key,
+        tunnel_ips: reissued.profile.tunnel_ips.clone(),
+    };
     assert!(matches!(
         forwarder
-            .accept_handshake(
-                output(&old_profile, 42, old_snapshot.revision),
-                "127.0.0.1:10000".parse().unwrap(),
-                std::time::Instant::now(),
-            )
+            .accept_handshake(output(&old_profile, 42, 1), peer, std::time::Instant::now())
             .await,
         Err(SessionTableError::Revoked)
     ));
-    let new_profile = static_profiles(&new_snapshot.profiles)[0].clone();
-    assert_ne!(new_profile.public_key, old_profile.public_key);
     forwarder
-        .accept_handshake(
-            output(&new_profile, 43, new_snapshot.revision),
-            "127.0.0.1:10000".parse().unwrap(),
-            std::time::Instant::now(),
-        )
+        .accept_handshake(output(&new_profile, 51, 2), peer, std::time::Instant::now())
         .await
         .unwrap();
-    assert!(forwarder.table().lookup(SessionId(43)).await.is_some());
+    assert!(forwarder.table().lookup(SessionId(51)).await.is_some());
+
+    fixture.service.revoke(original.profile.id).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while forwarder.table().lookup(SessionId(51)).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("server reloader did not remove the revoked session");
+    assert!(matches!(
+        forwarder
+            .accept_handshake(output(&new_profile, 52, 2), peer, std::time::Instant::now())
+            .await,
+        Err(SessionTableError::Revoked)
+    ));
+    shutdown.cancel();
+    timeout(Duration::from_secs(3), reloader_task)
+        .await
+        .expect("server reloader did not stop")
+        .expect("server reloader panicked");
+}
+
+async fn gateway_upgrade_accepted(address: SocketAddr, credential: &str) -> std::io::Result<bool> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(address).await?;
+    stream
+        .write_all(
+            format!(
+                "GET /_private-relay HTTP/1.1\r\n\
+                 Host: vpn.example\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Protocol: bearnet.v1\r\n\
+                 Authorization: Bearer {credential}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    let mut chunk = [0_u8; 256];
+    while !response.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 || response.len() > 16_384 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+    }
+    let first_line = response
+        .split(|byte| *byte == b'\r')
+        .next()
+        .unwrap_or_default();
+    Ok(first_line.starts_with(b"HTTP/1.1 101"))
+}
+
+async fn wait_for_gateway_auth(address: SocketAddr, credential: &str, expected: bool) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(actual) = gateway_upgrade_accepted(address, credential).await {
+                if actual == expected {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway reloader did not reach the expected authorization state");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn long_lived_gateway_reloader_applies_create_reissue_and_revoke() {
+    use tokio::io::AsyncWriteExt;
+
+    let fixture = fixture();
+    let decoy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_address = decoy.local_addr().unwrap();
+    let decoy_task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = decoy.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_address = listener.local_addr().unwrap();
+    drop(listener);
+    let config = GatewayConfig {
+        listen: gateway_address,
+        websocket_path: "/_private-relay".to_owned(),
+        credential_hashes: HashMap::new(),
+        decoy_upstream: url::Url::parse(&format!("http://{decoy_address}")).unwrap(),
+        tunnel_upstream: "127.0.0.1:9".parse().unwrap(),
+        max_frame_bytes: MAX_FRAME_BYTES,
+    };
+    let shutdown = CancellationToken::new();
+    let gateway_task = tokio::spawn(run_gateway_with_runtime(
+        config,
+        fixture.runtime_path.clone(),
+        0,
+        shutdown.clone(),
+    ));
+
+    let original = fixture.service.create(fixture.user.id).unwrap();
+    let original_json = download_json(original.download.contents.as_str());
+    let old_credential = original_json["https_credential"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for_gateway_auth(gateway_address, &old_credential, true).await;
+
+    let reissued = fixture.service.reissue(original.profile.id).unwrap();
+    let reissued_json = download_json(reissued.download.contents.as_str());
+    let new_credential = reissued_json["https_credential"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for_gateway_auth(gateway_address, &new_credential, true).await;
+    wait_for_gateway_auth(gateway_address, &old_credential, false).await;
+
+    fixture.service.revoke(original.profile.id).unwrap();
+    wait_for_gateway_auth(gateway_address, &new_credential, false).await;
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(3), gateway_task)
+        .await
+        .expect("gateway did not stop")
+        .expect("gateway task panicked")
+        .expect("gateway returned an error");
+    decoy_task.abort();
 }
 
 #[test]

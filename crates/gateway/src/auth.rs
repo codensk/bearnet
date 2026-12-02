@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::Mutex,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -14,15 +14,28 @@ const MAX_ATTEMPTS_PER_IP: usize = 32;
 const MAX_TRACKED_IPS: usize = 4_096;
 const MAX_CREDENTIAL_BYTES: usize = 4_096;
 
+type CredentialProfiles = Arc<Vec<([u8; 32], ProfileId)>>;
+
+#[derive(Clone)]
 pub struct CredentialVerifier {
-    profiles: Vec<([u8; 32], ProfileId)>,
+    profiles: Arc<RwLock<CredentialProfiles>>,
 }
 
 impl CredentialVerifier {
     pub fn new(credential_hashes: HashMap<[u8; 32], ProfileId>) -> Self {
         Self {
-            profiles: credential_hashes.into_iter().collect(),
+            profiles: Arc::new(RwLock::new(Arc::new(
+                credential_hashes.into_iter().collect(),
+            ))),
         }
+    }
+
+    pub(crate) fn replace(&self, credential_hashes: HashMap<[u8; 32], ProfileId>) {
+        *self
+            .profiles
+            .write()
+            .expect("credential verifier lock poisoned") =
+            Arc::new(credential_hashes.into_iter().collect());
     }
 
     pub fn verify(&self, credential: &str) -> Option<ProfileId> {
@@ -30,9 +43,15 @@ impl CredentialVerifier {
             return None;
         }
         let candidate = Sha256::digest(credential.as_bytes());
+        let profiles = Arc::clone(
+            &self
+                .profiles
+                .read()
+                .expect("credential verifier lock poisoned"),
+        );
         let mut selected = [0_u8; 16];
         let mut found = Choice::from(0);
-        for (expected, profile) in &self.profiles {
+        for (expected, profile) in profiles.iter() {
             let matches = candidate.as_slice().ct_eq(expected);
             found |= matches;
             selected = <[u8; 16]>::conditional_select(&selected, profile.0.as_bytes(), matches);
