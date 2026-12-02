@@ -1,6 +1,6 @@
 import type { SessionInfo } from './types';
 
-const MAX_RESPONSE_BYTES = 64 * 1024;
+const MAX_RESPONSE_BYTES = 128 * 1024;
 
 export interface ApiRequestOptions {
   method?: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';

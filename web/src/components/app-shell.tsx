@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { SessionInfo } from '../api/types';
+import { DashboardPage } from '../pages/dashboard-page';
+import { MetricsPage } from '../pages/metrics-page';
+import { ProfilesPage } from '../pages/profiles-page';
+import { UserDetailPage } from '../pages/user-detail-page';
+import { UsersPage } from '../pages/users-page';
 import { pathname, RouterLink, useRouter } from '../router';
 
 const navigation = [
@@ -13,9 +18,6 @@ const navigation = [
 ] as const;
 
 const placeholders: Record<string, { title: string; text: string }> = {
-  '/users': { title: 'Пользователи', text: 'Список не загружен; управление пользователями будет реализовано в следующей задаче.' },
-  '/profiles': { title: 'Профили', text: 'Профили не загружены; выпуск и отзыв будут реализованы в следующей задаче.' },
-  '/metrics': { title: 'Метрики', text: 'Метрики не загружены; этот экран будет реализован в следующей задаче.' },
   '/settings': { title: 'Настройки', text: 'Настройки не загружены и не изменялись; редактор появится в следующей задаче.' },
   '/audit': { title: 'Аудит', text: 'События не загружены; журнал аудита будет реализован в следующей задаче.' },
   '/maintenance': { title: 'Обслуживание', text: 'Операции не запрашивались и не выполнялись; экран обслуживания появится в следующей задаче.' },
@@ -24,6 +26,10 @@ const placeholders: Record<string, { title: string; text: string }> = {
 export function titleForPath(path: string): string {
   const route = pathname(path);
   if (route === '/') return 'Обзор';
+  if (route === '/users') return 'Пользователи';
+  if (/^\/users\/[0-9a-f-]{36}$/iu.test(route)) return 'Пользователь';
+  if (route === '/profiles') return 'Профили';
+  if (route === '/metrics') return 'Метрики';
   return placeholders[route]?.title ?? 'Страница не найдена';
 }
 
@@ -61,22 +67,18 @@ export function AppShell({ info, onLogout }: { info: SessionInfo; onLogout: () =
   };
 
   let content: ReactNode;
+  const userDetail = /^\/users\/([0-9a-f-]{36})$/iu.exec(route);
   if (route === '/') {
-    content = (
-      <>
-        <p className="page-kicker">Узел управления</p>
-        <h1 id="content" tabIndex={-1}>Обзор узла</h1>
-        <p className="page-intro">Сеанс установлен. Экраны рабочих данных будут добавлены отдельными задачами.</p>
-        <section className="session-facts" aria-labelledby="session-heading">
-          <h2 id="session-heading">Сеанс администратора</h2>
-          <dl>
-            <div><dt>Учётная запись</dt><dd>{info.username}</dd></div>
-            <div><dt>Действует до</dt><dd><time dateTime={info.expires_at}>{new Date(info.expires_at).toLocaleString('ru-RU')}</time></dd></div>
-            <div><dt>Канал</dt><dd>{window.location.protocol === 'https:' ? 'HTTPS через доверенный прокси' : 'Требуется HTTPS'}</dd></div>
-          </dl>
-        </section>
-      </>
-    );
+    content = <DashboardPage />;
+  } else if (route === '/users') {
+    content = <UsersPage csrf={info.csrf_token} />;
+  } else if (userDetail) {
+    content = <UserDetailPage userId={userDetail[1]} csrf={info.csrf_token} />;
+  } else if (route === '/profiles') {
+    const query = location.path.split('?', 2)[1] ?? '';
+    content = <ProfilesPage csrf={info.csrf_token} initialUserId={new URLSearchParams(query).get('user_id') ?? ''} />;
+  } else if (route === '/metrics') {
+    content = <MetricsPage />;
   } else if (placeholders[route]) {
     const placeholder = placeholders[route];
     content = (
@@ -123,7 +125,7 @@ export function AppShell({ info, onLogout }: { info: SessionInfo; onLogout: () =
           <ul>
             {navigation.map(([to, label]) => (
               <li key={to}>
-                <RouterLink to={to} aria-current={route === to ? 'page' : undefined}>{label}</RouterLink>
+                <RouterLink to={to} aria-current={route === to || (to === '/users' && route.startsWith('/users/')) ? 'page' : undefined}>{label}</RouterLink>
               </li>
             ))}
           </ul>

@@ -81,7 +81,8 @@ test('real bootstrap, TOTP login, protected routing, revocation, keyboard and mo
   await page.getByLabel('Код из приложения', { exact: false }).press('Enter');
   await expect(page).toHaveURL(/\/users$/u);
   await expect(page.getByRole('heading', { name: 'Пользователи', level: 1 })).toBeVisible();
-  await expect(page.getByText('Список не загружен; управление пользователями будет реализовано в следующей задаче.')).toBeVisible();
+  await expect(page.getByText('Пользователей пока нет')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Новый пользователь' })).toBeVisible();
   expect(await page.title()).toBe('Пользователи | BearNet');
   await screenshot(page, 'users-desktop.png');
 
@@ -97,6 +98,7 @@ test('real bootstrap, TOTP login, protected routing, revocation, keyboard and mo
   await page.getByRole('link', { name: 'Метрики', exact: true }).click();
   await expect(page).toHaveURL(/\/metrics$/u);
   expect(await page.title()).toBe('Метрики | BearNet');
+  await expect(page.getByText('Завершённых сессий пока нет')).toBeVisible();
   await page.goBack();
   await expect(page).toHaveURL(/\/users$/u);
 

@@ -20,9 +20,13 @@ describe('App session routing', () => {
 
   it('redirects a protected deep link to login once and returns there after authentication', async () => {
     window.history.replaceState(null, '', '/users');
-    const fetchMock = vi.fn<typeof fetch>(async (path) => {
+    const fetchMock = vi.fn<typeof fetch>(async (path, init) => {
       if (path === '/api/v1/auth/session') return json(401, { error: 'authentication required' });
-      return json(200, session);
+      if (path === '/api/v1/auth/login') return json(200, session);
+      if (String(path).startsWith('/api/v1/users') && init?.method !== 'POST') {
+        return json(200, { users: [], total: 0, page: 1, page_size: 20 });
+      }
+      throw new Error(`Unexpected API request ${String(path)}`);
     });
     vi.stubGlobal('fetch', fetchMock);
     render(<App />);
@@ -42,11 +46,22 @@ describe('App session routing', () => {
     expect(await screen.findByRole('heading', { name: 'Пользователи', level: 1 })).toBeVisible();
     expect(window.location.pathname).toBe('/users');
     expect(document.title).toBe('Пользователи | BearNet');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it('keeps SPA titles, honest placeholders, and browser back navigation', async () => {
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(json(200, session)));
+  it('keeps SPA titles, real management routes, and browser back navigation', async () => {
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
+      const value = String(path);
+      if (value === '/api/v1/auth/session') return json(200, session);
+      if (value.startsWith('/api/v1/metrics/summary')) return json(200, {
+        active_sessions: 0, udp_sessions: 0, https_sessions: 0,
+        bits_per_second_in: 0, bits_per_second_out: 0,
+        cpu_percent: null, memory_bytes: null, reconnects: 0, handshake_errors: 0,
+      });
+      if (value.startsWith('/api/v1/metrics/timeseries')) return json(200, { bucket_seconds: 60, points: [] });
+      if (value.startsWith('/api/v1/sessions')) return json(200, { sessions: [], total: 0 });
+      throw new Error(`Unexpected API request ${value}`);
+    }));
     render(<App />);
     expect(await screen.findByRole('heading', { name: 'Обзор узла', level: 1 })).toBeVisible();
     expect(document.title).toBe('Обзор | BearNet');
@@ -54,7 +69,8 @@ describe('App session routing', () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole('link', { name: 'Метрики' }));
     expect(await screen.findByRole('heading', { name: 'Метрики', level: 1 })).toBeVisible();
-    expect(screen.getByText('Метрики не загружены; этот экран будет реализован в следующей задаче.')).toBeVisible();
+    expect(screen.queryByText('Метрики не загружены; этот экран будет реализован в следующей задаче.')).not.toBeInTheDocument();
+    expect(await screen.findByText('Завершённых сессий пока нет')).toBeVisible();
     expect(document.title).toBe('Метрики | BearNet');
     expect(window.location.pathname).toBe('/metrics');
 
@@ -64,6 +80,25 @@ describe('App session routing', () => {
     expect(document.title).toBe('Обзор | BearNet');
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it('routes a dynamic user detail deep link without a router dependency', async () => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    window.history.replaceState(null, '', `/users/${id}`);
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
+      const value = String(path);
+      if (value === '/api/v1/auth/session') return json(200, session);
+      if (value === `/api/v1/users/${id}`) return json(200, {
+        id, name: 'Детальный оператор', enabled: true, expires_at: null,
+        quota_bytes: null, used_bytes: 0, max_sessions: 1, created_at: '2026-12-01T10:00:00.000Z',
+      });
+      throw new Error(`Unexpected API request ${value}`);
+    }));
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: 'Детальный оператор', level: 1 })).toBeVisible();
+    expect(document.title).toBe('Пользователь | BearNet');
+    expect(window.location.pathname).toBe(`/users/${id}`);
   });
 
   it('keeps focus on the confirmation heading when bootstrap becomes pending', async () => {

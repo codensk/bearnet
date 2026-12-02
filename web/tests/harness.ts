@@ -1,12 +1,22 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+export interface RuntimeSnapshot {
+  revision: number;
+  profiles: Array<{ id: string; user_id: string; public_key: string; credential_hash: string }>;
+}
+
 export interface E2EHarness {
   origin: string;
+  openSession: (profileId: string, transport: 'udp' | 'https') => Promise<string>;
+  heartbeat: (sessionId: string, incoming: number, outgoing: number) => Promise<void>;
+  closeSession: (sessionId: string, incoming?: number, outgoing?: number) => Promise<void>;
+  readRuntime: () => Promise<RuntimeSnapshot>;
+  restartBackend: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -76,7 +86,7 @@ async function terminate(child: ChildProcess | undefined): Promise<void> {
 }
 
 export async function startE2EHarness(): Promise<E2EHarness> {
-  const directory = await mkdtemp(path.join(tmpdir(), 'bearnet-control-task7-e2e-'));
+  const directory = await mkdtemp(path.join(tmpdir(), 'bearnet-control-panel-e2e-'));
   let backend: ChildProcess | undefined;
   let caddy: ChildProcess | undefined;
   let backendLogs = () => '';
@@ -99,10 +109,12 @@ export async function startE2EHarness(): Promise<E2EHarness> {
     if (openssl.status !== 0) throw new Error('Could not generate the isolated test certificate');
 
     const configPath = path.join(directory, 'control.toml');
+    const runtimePath = path.join(directory, 'runtime.json');
+    const serviceToken = randomBytes(32).toString('hex');
     const config = `version = 1
 database_path = ${JSON.stringify(path.join(directory, 'control.db'))}
-runtime_path = ${JSON.stringify(path.join(directory, 'runtime.json'))}
-service_token = ${JSON.stringify(randomBytes(32).toString('hex'))}
+runtime_path = ${JSON.stringify(runtimePath)}
+service_token = ${JSON.stringify(serviceToken)}
 server_identity_private_key = "${'11'.repeat(32)}"
 maintenance_socket = ${JSON.stringify(path.join(directory, 'helper.sock'))}
 
@@ -125,13 +137,16 @@ websocket_path = "/private-relay"
     await writeFile(configPath, config, { mode: 0o600 });
 
     const binary = process.env.BEARNET_CONTROL_BIN ?? path.resolve('../target/release/bearnet-control');
-    backend = spawn(binary, ['--config', configPath], {
-      cwd: directory,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, RUST_LOG: 'info' },
-    });
-    backendLogs = observe(backend);
-    await waitForPort(backendPort, backend, () => backendLogs());
+    const launchBackend = async () => {
+      backend = spawn(binary, ['--config', configPath], {
+        cwd: directory,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, RUST_LOG: 'info' },
+      });
+      backendLogs = observe(backend);
+      await waitForPort(backendPort, backend, () => backendLogs());
+    };
+    await launchBackend();
 
     const caddyfile = `{
 \tadmin off
@@ -196,8 +211,43 @@ https://127.0.0.1:${httpsPort} {
     caddyLogs = observe(caddy);
     await waitForPort(httpsPort, caddy, () => caddyLogs());
 
+    const internal = async <T>(route: string, body: unknown): Promise<T> => {
+      const response = await fetch(`http://127.0.0.1:${backendPort}${route}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${serviceToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`Internal accounting request failed with HTTP ${response.status}`);
+      if (response.status === 204) return undefined as T;
+      return response.json() as Promise<T>;
+    };
+
     return {
       origin,
+      openSession: async (profileId, transport) => {
+        const decision = await internal<{ decision?: string; control_session_id?: string; reason?: string }>('/internal/v1/sessions/open', {
+          profile_id: profileId, request_id: randomUUID(), transport,
+        });
+        if (decision.decision !== 'allowed' || typeof decision.control_session_id !== 'string') {
+          throw new Error(`Session was not allowed: ${decision.reason ?? 'invalid decision'}`);
+        }
+        return decision.control_session_id;
+      },
+      heartbeat: async (sessionId, incoming, outgoing) => {
+        await internal(`/internal/v1/sessions/${sessionId}/heartbeat`, {
+          request_id: randomUUID(), ip_bytes_in_delta: incoming, ip_bytes_out_delta: outgoing,
+        });
+      },
+      closeSession: async (sessionId, incoming = 0, outgoing = 0) => {
+        await internal(`/internal/v1/sessions/${sessionId}/close`, {
+          request_id: randomUUID(), ip_bytes_in_delta: incoming, ip_bytes_out_delta: outgoing,
+        });
+      },
+      readRuntime: async () => JSON.parse(await readFile(runtimePath, 'utf8')) as RuntimeSnapshot,
+      restartBackend: async () => {
+        await terminate(backend);
+        await launchBackend();
+      },
       stop: async () => {
         await terminate(caddy);
         await terminate(backend);

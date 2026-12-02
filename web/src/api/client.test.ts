@@ -92,13 +92,47 @@ describe('apiClient', () => {
   it.each([
     ['malformed JSON', new Response('{', { status: 200, headers: { 'Content-Type': 'application/json' } })],
     ['wrong media type', new Response('{}', { status: 200, headers: { 'Content-Type': 'text/plain' } })],
-    ['an oversized body', new Response(`{"value":"${'x'.repeat(70 * 1024)}"}`, { status: 200, headers: { 'Content-Type': 'application/json' } })],
   ])('rejects %s as an invalid response', async (_name, response) => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
 
     await expect(
       apiClient('/api/v1/auth/session', { method: 'GET' }, fetchMock),
     ).rejects.toMatchObject({ code: 'invalid_response', status: 0 });
+  });
+
+  it('accepts a valid 100-user page with 200-character CJK names and every field', async () => {
+    const user = {
+      id: '00000000-0000-4000-8000-000000000000',
+      name: '王'.repeat(200),
+      enabled: true,
+      expires_at: '2030-01-02T03:04:05.000Z',
+      quota_bytes: Number.MAX_SAFE_INTEGER,
+      used_bytes: Number.MAX_SAFE_INTEGER,
+      max_sessions: 4_294_967_295,
+      created_at: '2026-12-02T20:00:00.000Z',
+    };
+    const page = { users: Array.from({ length: 100 }, () => user), total: 101, page: 1, page_size: 100 };
+    expect(new TextEncoder().encode(JSON.stringify(page)).byteLength).toBeGreaterThan(64 * 1024);
+    expect(new TextEncoder().encode(JSON.stringify(page)).byteLength).toBeLessThan(128 * 1024);
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json(200, page));
+
+    await expect(apiClient<typeof page>('/api/v1/users?page=1&page_size=100', {}, fetchMock)).resolves.toEqual(page);
+  });
+
+  it('rejects a streamed JSON body at exactly 128 KiB plus one byte', async () => {
+    const cap = 128 * 1024;
+    const overhead = new TextEncoder().encode('{"value":""}').byteLength;
+    const body = `{"value":"${'x'.repeat(cap + 1 - overhead)}"}`;
+    expect(new TextEncoder().encode(body).byteLength).toBe(cap + 1);
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+
+    await expect(apiClient('/api/v1/users', {}, fetchMock)).rejects.toMatchObject({
+      code: 'invalid_response',
+      status: 0,
+    });
   });
 
   it('normalizes structured and legacy errors without inventing field data', async () => {
