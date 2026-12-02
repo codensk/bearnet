@@ -1,7 +1,10 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
+use uuid::Uuid;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 256;
@@ -16,12 +19,37 @@ pub enum MaintenanceState {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceOperationKind {
+    ApplyUpdate,
+    Rollback,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceReceiptOutcome {
+    Accepted,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceOperationReceipt {
+    pub operation_id: Uuid,
+    pub operation: MaintenanceOperationKind,
+    pub outcome: MaintenanceReceiptOutcome,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaintenanceStatus {
     pub state: MaintenanceState,
     pub current_version: Option<String>,
     pub available_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MaintenanceOperationReceipt>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -36,6 +64,8 @@ enum MaintenanceOperation {
 #[derive(Serialize)]
 struct MaintenanceRequest {
     operation: MaintenanceOperation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug)]
@@ -45,11 +75,11 @@ pub struct MaintenanceService {
 }
 
 impl MaintenanceService {
-    pub fn new(path: impl AsRef<Path>) -> Self {
+    pub fn new(path: impl AsRef<std::path::Path>) -> Self {
         Self::with_timeout(path, DEFAULT_TIMEOUT)
     }
 
-    pub fn with_timeout(path: impl AsRef<Path>, timeout: Duration) -> Self {
+    pub fn with_timeout(path: impl AsRef<std::path::Path>, timeout: Duration) -> Self {
         Self {
             socket_path: path.as_ref().to_path_buf(),
             timeout,
@@ -57,28 +87,42 @@ impl MaintenanceService {
     }
 
     pub async fn status(&self) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::Status).await
+        self.call(MaintenanceOperation::Status, None).await
+    }
+
+    pub async fn status_for(&self, operation_id: Uuid) -> Result<MaintenanceStatus> {
+        self.call(MaintenanceOperation::Status, Some(operation_id))
+            .await
     }
 
     pub async fn check_update(&self) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::CheckUpdate).await
+        self.call(MaintenanceOperation::CheckUpdate, None).await
     }
 
-    pub async fn apply_update(&self) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::ApplyUpdate).await
+    pub async fn apply_update(&self, operation_id: Uuid) -> Result<MaintenanceStatus> {
+        self.call(MaintenanceOperation::ApplyUpdate, Some(operation_id))
+            .await
     }
 
-    pub async fn rollback(&self) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::Rollback).await
+    pub async fn rollback(&self, operation_id: Uuid) -> Result<MaintenanceStatus> {
+        self.call(MaintenanceOperation::Rollback, Some(operation_id))
+            .await
     }
 
     #[cfg(target_os = "linux")]
-    async fn call(&self, operation: MaintenanceOperation) -> Result<MaintenanceStatus> {
+    async fn call(
+        &self,
+        operation: MaintenanceOperation,
+        operation_id: Option<Uuid>,
+    ) -> Result<MaintenanceStatus> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixStream;
 
-        let request = serde_json::to_vec(&MaintenanceRequest { operation })
-            .map_err(|_| Error::MaintenanceProtocol)?;
+        let request = serde_json::to_vec(&MaintenanceRequest {
+            operation,
+            operation_id,
+        })
+        .map_err(|_| Error::MaintenanceProtocol)?;
         if request.len() > MAX_REQUEST_BYTES {
             return Err(Error::MaintenanceProtocol);
         }
@@ -91,18 +135,18 @@ impl MaintenanceService {
             stream
                 .write_all(&request)
                 .await
-                .map_err(|_| Error::MaintenanceUnavailable)?;
+                .map_err(|_| Error::MaintenanceUncertain)?;
             stream
                 .write_all(b"\n")
                 .await
-                .map_err(|_| Error::MaintenanceUnavailable)?;
+                .map_err(|_| Error::MaintenanceUncertain)?;
             let mut response = Vec::new();
             let mut buffer = [0_u8; 1024];
             loop {
                 let read = stream
                     .read(&mut buffer)
                     .await
-                    .map_err(|_| Error::MaintenanceUnavailable)?;
+                    .map_err(|_| Error::MaintenanceUncertain)?;
                 if read == 0 {
                     break;
                 }
@@ -132,10 +176,23 @@ impl MaintenanceService {
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn call(&self, _operation: MaintenanceOperation) -> Result<MaintenanceStatus> {
+    async fn call(
+        &self,
+        _operation: MaintenanceOperation,
+        _operation_id: Option<Uuid>,
+    ) -> Result<MaintenanceStatus> {
         ensure_maintenance_platform(std::env::consts::OS)?;
         Err(Error::MaintenanceUnsupportedPlatform)
     }
+}
+
+pub(crate) fn definite_pre_dispatch(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::MaintenanceUnavailable
+            | Error::MaintenancePermission
+            | Error::MaintenanceUnsupportedPlatform
+    )
 }
 
 #[cfg(target_os = "linux")]

@@ -74,6 +74,12 @@ pub enum Error {
     SettingsRecoveryRequired,
     #[error("maintenance outcome is uncertain and requires recovery")]
     MaintenanceRecoveryRequired,
+    #[error("maintenance transport outcome is uncertain")]
+    MaintenanceUncertain,
+    #[error("maintenance operation is unknown")]
+    MaintenanceOperationUnknown,
+    #[error("maintenance reconciliation target is ambiguous")]
+    MaintenanceOperationAmbiguous,
     #[error("maintenance is supported only on Linux")]
     MaintenanceUnsupportedPlatform,
     #[error("settings field {0} is invalid")]

@@ -542,15 +542,32 @@ async fn fake_maintenance_peer(
             let mut stream = BufReader::new(stream);
             let mut request = String::new();
             stream.read_line(&mut request).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&request).unwrap(),
-                json!({"operation": operation})
-            );
-            let response = if operation == "check_update" {
+            let request = serde_json::from_str::<serde_json::Value>(&request).unwrap();
+            assert_eq!(request["operation"], operation);
+            let operation_id = request
+                .get("operation_id")
+                .and_then(|value| value.as_str())
+                .map(|value| value.parse::<uuid::Uuid>().unwrap());
+            if matches!(operation, "apply_update" | "rollback") {
+                assert!(
+                    operation_id.is_some(),
+                    "mutation omitted its operation UUID"
+                );
+            } else {
+                assert!(operation_id.is_none());
+            }
+            let mut response = if operation == "check_update" {
                 json!({"state":"update_available","current_version":"1.0.0","available_version":"1.1.0"})
             } else {
                 json!({"state":"healthy","current_version":"1.0.0","available_version":null})
             };
+            if let Some(id) = operation_id {
+                response["receipt"] = json!({
+                    "operation_id": id,
+                    "operation": operation,
+                    "outcome": "completed"
+                });
+            }
             stream
                 .write_all(response.to_string().as_bytes())
                 .await
@@ -582,12 +599,14 @@ async fn maintenance_socket_supports_exactly_four_bounded_typed_operations() {
     );
     let update = service.check_update().await.unwrap();
     assert_eq!(update.available_version.as_deref(), Some("1.1.0"));
+    let apply_id = uuid::Uuid::new_v4();
+    let rollback_id = uuid::Uuid::new_v4();
     assert_eq!(
-        service.apply_update().await.unwrap().state,
+        service.apply_update(apply_id).await.unwrap().state,
         bearnet_control::MaintenanceState::Healthy
     );
     assert_eq!(
-        service.rollback().await.unwrap().state,
+        service.rollback(rollback_id).await.unwrap().state,
         bearnet_control::MaintenanceState::Healthy
     );
     peer.await.unwrap();

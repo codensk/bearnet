@@ -246,7 +246,7 @@ fn operation_specs() -> Vec<OperationSpec> {
             path: "/api/v1/maintenance/status",
             method: "get",
             success: Some("200"),
-            response_schema: Some("MaintenanceStatus"),
+            response_schema: Some("MaintenanceApiStatus"),
             request_schema: None,
             access: Admin,
             errors: &["503"],
@@ -255,7 +255,7 @@ fn operation_specs() -> Vec<OperationSpec> {
             path: "/api/v1/maintenance/check-update",
             method: "get",
             success: Some("200"),
-            response_schema: Some("MaintenanceStatus"),
+            response_schema: Some("MaintenanceApiStatus"),
             request_schema: None,
             access: Admin,
             errors: &["503"],
@@ -264,7 +264,7 @@ fn operation_specs() -> Vec<OperationSpec> {
             path: "/api/v1/maintenance/apply-update",
             method: "post",
             success: Some("200"),
-            response_schema: Some("MaintenanceStatus"),
+            response_schema: Some("MaintenanceApiStatus"),
             request_schema: Some("EmptyObject"),
             access: Mutation,
             errors: &["503"],
@@ -273,10 +273,19 @@ fn operation_specs() -> Vec<OperationSpec> {
             path: "/api/v1/maintenance/rollback",
             method: "post",
             success: Some("200"),
-            response_schema: Some("MaintenanceStatus"),
+            response_schema: Some("MaintenanceApiStatus"),
             request_schema: Some("EmptyObject"),
             access: Mutation,
             errors: &["503"],
+        },
+        OperationSpec {
+            path: "/api/v1/maintenance/reconcile",
+            method: "post",
+            success: Some("200"),
+            response_schema: Some("MaintenanceApiStatus"),
+            request_schema: Some("MaintenanceReconcileRequest"),
+            access: Mutation,
+            errors: &["404", "409", "503"],
         },
         OperationSpec {
             path: "/api/v1/metrics/summary",
@@ -476,6 +485,9 @@ fn request_example(schema: &str) -> Option<Value> {
         "SettingsApplyRequest" => {
             Some(json!({"expected_revision":1,"settings":complete_settings_example()}))
         }
+        "MaintenanceReconcileRequest" => {
+            Some(json!({"operation_id":"123e4567-e89b-42d3-a456-426614174000"}))
+        }
         "LegacyLoginRequest" => {
             Some(json!({"username":"admin","password":"<password>","totp":"123456"}))
         }
@@ -520,7 +532,7 @@ fn components() -> Value {
             "SettingsView": {"type":"object","required":["revision","settings"],"properties":{"revision":{"type":"integer"},"settings":{"$ref":"#/components/schemas/SettingsInput"}}},
             "AuditPage": {"type":"object","required":["events","total","page","page_size"],"properties":{"events":{"type":"array","items":{"$ref":"#/components/schemas/AuditEvent"}},"total":{"type":"integer"},"page":{"type":"integer"},"page_size":{"type":"integer","maximum":100}}},
             "AuditEvent": {"type":"object","required":["id","created_at","actor","action","entity_id","metadata"],"properties":{"id":{"type":"integer"},"created_at":{"type":"string","format":"date-time"},"actor":{"type":"string"},"action":{"type":"string"},"entity_id":{"type":"string","format":"uuid","nullable":true},"metadata":{"type":"object","description":"Allowlisted revision or changed-field names only"}}},
-            "MaintenanceStatus": {"type":"object","required":["state","current_version","available_version"],"properties":{"state":{"type":"string","enum":["healthy","update_available","applying","failed"]},"current_version":{"type":"string","nullable":true},"available_version":{"type":"string","nullable":true}}}
+            "MaintenanceStatus": {"type":"object","required":["state","current_version","available_version"],"properties":{"state":{"type":"string","enum":["healthy","update_available","applying","failed"]},"current_version":{"type":"string","nullable":true},"available_version":{"type":"string","nullable":true},"receipt":{"$ref":"#/components/schemas/MaintenanceOperationReceipt"}}}
     });
     let transport = json!({
             "SessionInfo": {"type":"object","required":["username","csrf_token","expires_at"],"properties":{"username":{"type":"string"},"csrf_token":{"type":"string"},"expires_at":{"type":"string","format":"date-time"}}},
@@ -533,6 +545,13 @@ fn components() -> Value {
             "InternalHeartbeatRequest": {"type":"object","additionalProperties":false,"required":["request_id","ip_bytes_in_delta","ip_bytes_out_delta"],"properties":{"request_id":{"type":"string","format":"uuid"},"ip_bytes_in_delta":{"type":"integer","minimum":0},"ip_bytes_out_delta":{"type":"integer","minimum":0}}},
             "InternalEventCounters": {"type":"object","additionalProperties":false,"required":["source_id","transport","reconnects","handshake_errors"],"properties":{"source_id":{"type":"string","format":"uuid"},"transport":{"type":"string","enum":["udp","https"]},"reconnects":{"type":"integer","minimum":0},"handshake_errors":{"type":"integer","minimum":0}}}
     });
+    let recovery = json!({
+        "MaintenanceOperationReceipt": {"type":"object","additionalProperties":false,"required":["operation_id","operation","outcome"],"properties":{"operation_id":{"type":"string","format":"uuid"},"operation":{"type":"string","enum":["apply_update","rollback"]},"outcome":{"type":"string","enum":["accepted","completed","failed"]}}},
+        "MaintenanceRecoveryMetadata": {"type":"object","required":["operation_id","operation","state"],"properties":{"operation_id":{"type":"string","format":"uuid"},"operation":{"type":"string","enum":["apply_update","rollback"]},"state":{"type":"string","enum":["pending","recovery_required"]}}},
+        "MaintenanceRecovery": {"type":"object","required":["required","operations"],"properties":{"required":{"type":"boolean"},"operations":{"type":"array","items":{"$ref":"#/components/schemas/MaintenanceRecoveryMetadata"}}}},
+        "MaintenanceApiStatus": {"type":"object","required":["state","current_version","available_version","recovery"],"properties":{"state":{"type":"string","enum":["healthy","update_available","applying","failed"]},"current_version":{"type":"string","nullable":true},"available_version":{"type":"string","nullable":true},"receipt":{"$ref":"#/components/schemas/MaintenanceOperationReceipt"},"recovery":{"$ref":"#/components/schemas/MaintenanceRecovery"}}},
+        "MaintenanceReconcileRequest": {"type":"object","additionalProperties":false,"properties":{"operation_id":{"type":"string","format":"uuid"}},"description":"Empty object selects the sole unresolved operation; otherwise supply its UUID. Panel-supplied outcomes are not accepted."}
+    });
     schemas
         .as_object_mut()
         .expect("schema map is an object")
@@ -540,6 +559,15 @@ fn components() -> Value {
             transport
                 .as_object()
                 .expect("transport schemas are an object")
+                .clone(),
+        );
+    schemas
+        .as_object_mut()
+        .expect("schema map is an object")
+        .extend(
+            recovery
+                .as_object()
+                .expect("recovery schemas are an object")
                 .clone(),
         );
     json!({

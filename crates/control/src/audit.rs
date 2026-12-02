@@ -1,4 +1,5 @@
 use crate::db::{format_timestamp, parse_timestamp};
+use crate::maintenance::MaintenanceOperationKind;
 use crate::{ControlDb, Error, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, Row, TransactionBehavior};
@@ -130,12 +131,6 @@ impl AuditService {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum MaintenanceOperationKind {
-    ApplyUpdate,
-    Rollback,
-}
-
 impl MaintenanceOperationKind {
     fn as_str(self) -> &'static str {
         match self {
@@ -166,6 +161,19 @@ impl MaintenanceOperationKind {
             Self::Rollback => AuditAction::MaintenanceRollbackUncertain,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MaintenanceRecoveryMetadata {
+    pub operation_id: Uuid,
+    pub operation: MaintenanceOperationKind,
+    pub state: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MaintenanceRecoveryTarget {
+    pub id: Uuid,
+    pub operation: MaintenanceOperationKind,
 }
 
 pub struct MaintenanceJournal {
@@ -231,9 +239,89 @@ impl MaintenanceJournal {
         Ok(())
     }
 
-    pub(crate) fn has_unresolved(&self) -> Result<bool> {
+    pub(crate) fn mark_uncertain(
+        &self,
+        id: Uuid,
+        operation: MaintenanceOperationKind,
+        actor: &str,
+    ) -> Result<()> {
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = transaction.execute(
+            "UPDATE maintenance_operations SET state = 'recovery_required', completed_at = ?2 \
+             WHERE id = ?1 AND state = 'pending'",
+            params![id.to_string(), format_timestamp(Utc::now())],
+        )?;
+        if affected != 1 {
+            return Err(Error::MaintenanceRecoveryRequired);
+        }
+        insert_event(
+            &transaction,
+            actor,
+            operation.uncertain_action(),
+            Some(id),
+            AuditMetadata::None,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn reconcile(
+        &self,
+        id: Uuid,
+        operation: MaintenanceOperationKind,
+        succeeded: bool,
+        actor: &str,
+    ) -> Result<()> {
+        let state = if succeeded { "completed" } else { "failed" };
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = transaction.execute(
+            "UPDATE maintenance_operations SET state = ?2, completed_at = ?3 \
+             WHERE id = ?1 AND state IN ('pending', 'recovery_required')",
+            params![id.to_string(), state, format_timestamp(Utc::now())],
+        )?;
+        if affected != 1 {
+            return Err(Error::MaintenanceRecoveryRequired);
+        }
+        insert_event(
+            &transaction,
+            actor,
+            operation.outcome_action(succeeded),
+            Some(id),
+            AuditMetadata::None,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn unresolved(&self) -> Result<Vec<MaintenanceRecoveryMetadata>> {
         let connection = self.db.lock_connection()?;
-        unresolved_maintenance(&connection)
+        unresolved_rows(&connection)
+    }
+
+    pub(crate) fn reconciliation_target(
+        &self,
+        requested: Option<Uuid>,
+    ) -> Result<MaintenanceRecoveryTarget> {
+        let connection = self.db.lock_connection()?;
+        let rows = unresolved_rows(&connection)?;
+        let row = match requested {
+            Some(id) => rows
+                .into_iter()
+                .find(|row| row.operation_id == id)
+                .ok_or(Error::MaintenanceOperationUnknown)?,
+            None if rows.len() == 1 => rows
+                .into_iter()
+                .next()
+                .ok_or(Error::MaintenanceOperationUnknown)?,
+            None if rows.is_empty() => return Err(Error::MaintenanceOperationUnknown),
+            None => return Err(Error::MaintenanceOperationAmbiguous),
+        };
+        Ok(MaintenanceRecoveryTarget {
+            id: row.operation_id,
+            operation: row.operation,
+        })
     }
 
     pub fn recover_interrupted(&self) -> Result<usize> {
@@ -275,6 +363,38 @@ impl MaintenanceJournal {
         transaction.commit()?;
         Ok(interrupted.len())
     }
+}
+
+fn unresolved_rows(connection: &Connection) -> Result<Vec<MaintenanceRecoveryMetadata>> {
+    let rows = connection
+        .prepare(
+            "SELECT id, operation, state FROM maintenance_operations \
+             WHERE state IN ('pending', 'recovery_required') ORDER BY created_at, id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(id, operation, state)| {
+            let operation_id =
+                Uuid::parse_str(&id).map_err(|_| Error::MaintenanceRecoveryRequired)?;
+            let operation = match operation.as_str() {
+                "apply_update" => MaintenanceOperationKind::ApplyUpdate,
+                "rollback" => MaintenanceOperationKind::Rollback,
+                _ => return Err(Error::MaintenanceRecoveryRequired),
+            };
+            Ok(MaintenanceRecoveryMetadata {
+                operation_id,
+                operation,
+                state,
+            })
+        })
+        .collect()
 }
 
 fn unresolved_maintenance(connection: &Connection) -> Result<bool> {

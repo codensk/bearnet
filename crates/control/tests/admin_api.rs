@@ -315,6 +315,11 @@ fn mutation_cases() -> Vec<(Method, String, Option<Value>)> {
             "/api/v1/maintenance/rollback".to_owned(),
             Some(json!({})),
         ),
+        (
+            Method::POST,
+            "/api/v1/maintenance/reconcile".to_owned(),
+            Some(json!({})),
+        ),
     ]
 }
 
@@ -1105,10 +1110,15 @@ async fn administrative_audit_maintenance_persists_intent_before_helper_and_comp
             )
             .unwrap();
         assert_eq!(pending, 1, "helper ran without a durable pending intent");
-        stream
-            .write_all(b"{\"state\":\"healthy\",\"current_version\":\"1.0.0\",\"available_version\":null}\n")
-            .await
-            .unwrap();
+        let response = format!(
+            "{}\n",
+            helper_status(
+                &serde_json::from_str(&request).unwrap(),
+                "healthy",
+                Some(("apply_update", "completed")),
+            )
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
     });
     let mut services = fixture.services.clone();
     services.maintenance = Arc::new(MaintenanceService::new(&socket_path));
@@ -1175,10 +1185,15 @@ async fn administrative_audit_maintenance_outcome_failure_is_explicit_and_recove
         let mut stream = BufReader::new(stream);
         let mut request = String::new();
         stream.read_line(&mut request).await.unwrap();
-        stream
-            .write_all(b"{\"state\":\"healthy\",\"current_version\":\"1.0.0\",\"available_version\":null}\n")
-            .await
-            .unwrap();
+        let response = format!(
+            "{}\n",
+            helper_status(
+                &serde_json::from_str(&request).unwrap(),
+                "healthy",
+                Some(("apply_update", "completed")),
+            )
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
     });
     let mut services = fixture.services.clone();
     services.maintenance = Arc::new(MaintenanceService::new(&socket_path));
@@ -1364,4 +1379,519 @@ async fn openapi_contract_matches_live_create_no_content_and_unavailable_respons
             .get("content")
             .is_none()
     );
+}
+
+#[cfg(target_os = "linux")]
+fn maintenance_test_listener(path: &std::path::Path) -> tokio::net::UnixListener {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    listener
+}
+
+#[cfg(target_os = "linux")]
+fn maintenance_test_app(
+    fixture: &Fixture,
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> axum::Router {
+    let mut services = fixture.services.clone();
+    services.maintenance = Arc::new(MaintenanceService::with_timeout(path, timeout));
+    admin_router_with_mode(services, AdminHttpMode::LoopbackTest)
+}
+
+#[cfg(target_os = "linux")]
+async fn accept_helper_request(
+    listener: &tokio::net::UnixListener,
+) -> (tokio::io::BufReader<tokio::net::UnixStream>, Value) {
+    use tokio::io::AsyncBufReadExt;
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = tokio::io::BufReader::new(stream);
+    let mut request = String::new();
+    stream.read_line(&mut request).await.unwrap();
+    let request = serde_json::from_str(&request).unwrap();
+    (stream, request)
+}
+
+#[cfg(target_os = "linux")]
+async fn send_helper_response(
+    stream: &mut tokio::io::BufReader<tokio::net::UnixStream>,
+    response: Value,
+) {
+    use tokio::io::AsyncWriteExt;
+    stream
+        .write_all(response.to_string().as_bytes())
+        .await
+        .unwrap();
+    stream.write_all(b"\n").await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn helper_status(request: &Value, state: &str, receipt: Option<(&str, &str)>) -> Value {
+    let mut response = json!({
+        "state": state,
+        "current_version": "1.0.0",
+        "available_version": null
+    });
+    if let (Some((operation, outcome)), Some(id)) =
+        (receipt, request.get("operation_id").and_then(Value::as_str))
+    {
+        response["receipt"] = json!({
+            "operation_id": id,
+            "operation": operation,
+            "outcome": outcome
+        });
+    }
+    response
+}
+
+fn insert_maintenance_operation(fixture: &Fixture, id: Uuid, state: &str) {
+    let completed_at = (state != "pending").then_some("2026-01-01T00:01:00Z");
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO maintenance_operations \
+             (id, actor, operation, state, created_at, completed_at) \
+             VALUES (?1, 'admin', 'apply_update', ?2, '2026-01-01T00:00:00Z', ?3)",
+            rusqlite::params![id.to_string(), state, completed_at],
+        )
+        .unwrap();
+}
+
+fn maintenance_operation_state(database_path: &std::path::Path, id: Uuid) -> String {
+    let connection = Connection::open(database_path).unwrap();
+    connection
+        .query_row(
+            "SELECT state FROM maintenance_operations WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_recovery_timeout_after_actual_apply_reconciles_exact_receipt_and_unblocks() {
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = maintenance_test_listener(&socket_path);
+    let fixture = Fixture::new();
+    let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_millis(50));
+    let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peer_applied = applied.clone();
+    let peer = tokio::spawn(async move {
+        let (stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "apply_update");
+        peer_applied.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first_id = request["operation_id"].as_str().unwrap().to_owned();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(stream);
+
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "status");
+        assert!(request.get("operation_id").is_none());
+        send_helper_response(&mut stream, helper_status(&request, "healthy", None)).await;
+
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "check_update");
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "update_available", None),
+        )
+        .await;
+
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "status");
+        assert_eq!(request["operation_id"], first_id);
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "healthy", Some(("apply_update", "completed"))),
+        )
+        .await;
+
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "apply_update");
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "healthy", Some(("apply_update", "completed"))),
+        )
+        .await;
+    });
+
+    let response = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert!(applied.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.json()["code"], "maintenance_recovery_required");
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let (id, state): (String, String) = connection
+        .query_row("SELECT id, state FROM maintenance_operations", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    let id: Uuid = id.parse().unwrap();
+    assert_eq!(state, "recovery_required");
+
+    let status = send(
+        &app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/maintenance/status", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.json()["recovery"]["required"], true);
+    assert_eq!(
+        status.json()["recovery"]["operations"][0]["operation_id"],
+        id.to_string()
+    );
+    let check = send(
+        &app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/maintenance/check-update", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(check.status, StatusCode::OK);
+    assert_eq!(check.json()["recovery"]["required"], true);
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "recovery_required"
+    );
+
+    let blocked = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(blocked.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(blocked.json()["code"], "maintenance_recovery_required");
+
+    let reconciled = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(reconciled.status, StatusCode::OK);
+    assert_eq!(reconciled.json()["recovery"]["required"], false);
+    assert_eq!(reconciled.json()["receipt"]["operation_id"], id.to_string());
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "completed"
+    );
+
+    let allowed = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(allowed.status, StatusCode::OK);
+    peer.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_recovery_acknowledged_and_pre_dispatch_failures_are_terminal() {
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = maintenance_test_listener(&socket_path);
+    let fixture = Fixture::new();
+    let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_secs(1));
+    let peer = tokio::spawn(async move {
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "failed", Some(("apply_update", "failed"))),
+        )
+        .await;
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "healthy", Some(("apply_update", "completed"))),
+        )
+        .await;
+    });
+    let failed = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.json()["code"], "maintenance_unavailable");
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let (_id, state): (String, String) = connection
+        .query_row("SELECT id, state FROM maintenance_operations", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(state, "failed");
+    let allowed = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(allowed.status, StatusCode::OK);
+    peer.await.unwrap();
+
+    let pre_dispatch = Fixture::new();
+    let response = send(
+        &pre_dispatch.app,
+        pre_dispatch.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.json()["code"], "maintenance_unavailable");
+    let connection = Connection::open(&pre_dispatch.database_path).unwrap();
+    let state: String = connection
+        .query_row("SELECT state FROM maintenance_operations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, "failed");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_recovery_restart_pending_reconciles_by_id_and_rejects_unknown_id() {
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = maintenance_test_listener(&socket_path);
+    let fixture = Fixture::new();
+    let id = Uuid::new_v4();
+    insert_maintenance_operation(&fixture, id, "pending");
+    bearnet_control::MaintenanceJournal::new(fixture.db.clone())
+        .recover_interrupted()
+        .unwrap();
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "recovery_required"
+    );
+    let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_secs(1));
+    let peer = tokio::spawn(async move {
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "status");
+        assert_eq!(request["operation_id"], id.to_string());
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "failed", Some(("apply_update", "failed"))),
+        )
+        .await;
+    });
+
+    let unknown = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({"operation_id": Uuid::new_v4()})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.json()["code"], "maintenance_operation_unknown");
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "recovery_required"
+    );
+
+    let reconciled = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({"operation_id": id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(reconciled.status, StatusCode::OK);
+    assert_eq!(reconciled.json()["recovery"]["required"], false);
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "failed"
+    );
+    peer.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_recovery_accepted_receipt_keeps_reconciliation_pending() {
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = maintenance_test_listener(&socket_path);
+    let fixture = Fixture::new();
+    let id = Uuid::new_v4();
+    insert_maintenance_operation(&fixture, id, "recovery_required");
+    let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_secs(1));
+    let peer = tokio::spawn(async move {
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "applying", Some(("apply_update", "accepted"))),
+        )
+        .await;
+    });
+    let response = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({"operation_id": id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.json()["code"], "maintenance_recovery_required");
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "recovery_required"
+    );
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_recovery_openapi_documents_typed_receipts_and_reconcile() {
+    let fixture = Fixture::new();
+    let document = send(
+        &fixture.app,
+        fixture.auth(request(Method::GET, "/api/v1/openapi.json", None), false),
+    )
+    .await
+    .json();
+    let reconcile = &document["paths"]["/api/v1/maintenance/reconcile"]["post"];
+    assert_eq!(
+        reconcile["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/MaintenanceReconcileRequest"
+    );
+    assert!(reconcile["responses"].get("200").is_some());
+    assert!(reconcile["responses"].get("404").is_some());
+    assert!(reconcile["responses"].get("503").is_some());
+    let receipt = &document["components"]["schemas"]["MaintenanceOperationReceipt"];
+    for field in ["operation_id", "operation", "outcome"] {
+        assert!(receipt["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(field)));
+    }
+    assert_eq!(
+        receipt["properties"]["outcome"]["enum"],
+        json!(["accepted", "completed", "failed"])
+    );
+    assert!(document["components"]["schemas"]["MaintenanceRecovery"].is_object());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_recovery_unresolved_reads_remain_available_without_finalizing() {
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = maintenance_test_listener(&socket_path);
+    let fixture = Fixture::new();
+    let id = Uuid::new_v4();
+    insert_maintenance_operation(&fixture, id, "recovery_required");
+    let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_secs(1));
+    let peer = tokio::spawn(async move {
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "status");
+        send_helper_response(&mut stream, helper_status(&request, "healthy", None)).await;
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "check_update");
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "update_available", None),
+        )
+        .await;
+    });
+
+    let status = send(
+        &app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/maintenance/status", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.json()["recovery"]["required"], true);
+    assert_eq!(
+        status.json()["recovery"]["operations"][0]["operation_id"],
+        id.to_string()
+    );
+    let check = send(
+        &app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/maintenance/check-update", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(check.status, StatusCode::OK);
+    assert_eq!(check.json()["recovery"]["required"], true);
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "recovery_required"
+    );
+    peer.await.unwrap();
 }

@@ -313,13 +313,24 @@ pub(crate) fn control_error(error: Error) -> Response {
             "maintenance_unsupported_platform",
             "Операции обслуживания поддерживаются только на Linux",
         ),
+        Error::MaintenanceOperationUnknown => (
+            StatusCode::NOT_FOUND,
+            "maintenance_operation_unknown",
+            "Неизвестная или уже разрешённая операция обслуживания",
+        ),
+        Error::MaintenanceOperationAmbiguous => (
+            StatusCode::CONFLICT,
+            "maintenance_operation_ambiguous",
+            "Укажите UUID операции обслуживания для восстановления",
+        ),
         Error::MaintenanceUnavailable
         | Error::MaintenancePermission
         | Error::MaintenanceProtocol
+        | Error::MaintenanceUncertain
         | Error::MaintenanceTimeout => (
             StatusCode::SERVICE_UNAVAILABLE,
             "maintenance_unavailable",
-            "Служба обслуживания недоступна; изменения не применены",
+            "Операция обслуживания не выполнена или служба недоступна",
         ),
         Error::BackupUnavailable => (
             StatusCode::NOT_IMPLEMENTED,

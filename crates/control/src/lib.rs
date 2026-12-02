@@ -21,7 +21,9 @@ pub use http::production_router;
 pub mod http;
 pub mod internal_api;
 
-pub use audit::{AuditEvent, AuditPage, AuditService, MaintenanceJournal};
+pub use audit::{
+    AuditEvent, AuditPage, AuditService, MaintenanceJournal, MaintenanceRecoveryMetadata,
+};
 pub use auth::{
     AdminAuthService, AdminSession, BootstrapBegin, BootstrapBeginRequest, BootstrapConfirmRequest,
     LoginRequest, SessionInfo,
@@ -34,7 +36,10 @@ pub use bearnet_control_client::{
 pub use db::{ControlDb, UserPage};
 pub use error::{Error, Result};
 pub use ipam::IpamConfig;
-pub use maintenance::{MaintenanceService, MaintenanceState, MaintenanceStatus};
+pub use maintenance::{
+    MaintenanceOperationKind, MaintenanceOperationReceipt, MaintenanceReceiptOutcome,
+    MaintenanceService, MaintenanceState, MaintenanceStatus,
+};
 pub use metrics::{
     EventCounters, HostMetrics, HostMetricsSource, MetricRange, MetricsBucket, MetricsService,
     MetricsSummary, MetricsTimeseries, SessionHistory, SessionRecord, SystemHostMetrics,
