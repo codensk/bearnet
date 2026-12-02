@@ -184,11 +184,13 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "bearnet-control-client",
  "bearnet-gateway",
  "bearnet-protocol",
  "bearnet-server",
  "chrono",
  "data-encoding",
+ "futures-util",
  "getrandom 0.3.4",
  "hex",
  "hmac",
@@ -203,11 +205,25 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "bearnet-control-client"
+version = "0.1.0"
+dependencies = [
+ "bearnet-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
  "uuid",
  "zeroize",
 ]
@@ -271,6 +287,7 @@ name = "bearnet-server"
 version = "0.1.0"
 dependencies = [
  "bearnet-client-core",
+ "bearnet-control-client",
  "bearnet-protocol",
  "chrono",
  "hex",

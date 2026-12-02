@@ -1,13 +1,7 @@
+pub use bearnet_control_client::UserId;
 use bearnet_protocol::{ProfileId, PublicKey};
 use chrono::{DateTime, Utc};
 use std::net::IpAddr;
-use uuid::Uuid;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct UserId(pub Uuid);
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ControlSessionId(pub Uuid);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewUser {

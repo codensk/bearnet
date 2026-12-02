@@ -1,3 +1,4 @@
+use bearnet_control_client::ControlClient;
 use bearnet_protocol::{
     CookiePolicy, IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey, SessionLimits,
 };
@@ -93,6 +94,7 @@ pub struct ServerConfig {
     pub shard_count: NonZeroUsize,
     pub cookie_policy: CookiePolicy,
     pub session_limits: SessionLimits,
+    pub control: Option<ControlClient>,
     pub(crate) identity: Arc<IdentityKeyPair>,
     pub(crate) public: Arc<PublicConfig>,
 }
@@ -154,6 +156,12 @@ impl ServerConfig {
         if let Some(policy) = raw.cookie_policy {
             config.cookie_policy = policy.into();
         }
+        if let Some(control) = raw.control {
+            config.control = Some(
+                ControlClient::new(control.endpoint, control.service_token)
+                    .map_err(|_| ConfigError::InvalidControl)?,
+            );
+        }
         Ok(config)
     }
 
@@ -174,6 +182,7 @@ impl ServerConfig {
                 .expect("default shard count is nonzero"),
             cookie_policy: CookiePolicy::RequireCookie,
             session_limits: SessionLimits::default(),
+            control: None,
             identity: Arc::new(identity),
             public: Arc::new(PublicConfig::new(profiles)?),
         })
@@ -209,6 +218,7 @@ impl fmt::Debug for ServerConfig {
             .field("queue_capacity", &self.queue_capacity)
             .field("shard_count", &self.shard_count)
             .field("cookie_policy", &self.cookie_policy)
+            .field("control", &self.control.as_ref().map(|_| "loopback"))
             .field("profile_count", &self.profile_count())
             .finish_non_exhaustive()
     }
@@ -242,6 +252,7 @@ pub enum ConfigError {
     InvalidKey(&'static str),
     InvalidTunName,
     InvalidRuntimeOption(&'static str),
+    InvalidControl,
     DuplicateProfileId,
     DuplicateProfileKey,
     DuplicateTunnelAddress,
@@ -275,6 +286,7 @@ impl fmt::Display for ConfigError {
             Self::InvalidRuntimeOption(option) => {
                 write!(formatter, "{option} has an invalid value")
             }
+            Self::InvalidControl => formatter.write_str("control configuration is invalid"),
             Self::DuplicateProfileId => formatter.write_str("duplicate profile identifier"),
             Self::DuplicateProfileKey => formatter.write_str("duplicate profile public key"),
             Self::DuplicateTunnelAddress => formatter.write_str("duplicate tunnel IP address"),
@@ -310,6 +322,7 @@ struct RawConfig {
     shard_count: Option<usize>,
     cookie_policy: Option<RawCookiePolicy>,
     server: RawServer,
+    control: Option<RawControl>,
     #[serde(default)]
     profiles: Vec<RawProfile>,
 }
@@ -318,6 +331,13 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawServer {
     identity_private_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawControl {
+    endpoint: String,
+    service_token: String,
 }
 
 #[derive(Deserialize)]

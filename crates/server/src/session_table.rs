@@ -1,3 +1,6 @@
+use bearnet_control_client::{
+    AuthorizationDecision, ControlClient, ControlSessionId, DenyReason, Heartbeat, OpenSession,
+};
 use bearnet_protocol::{
     HandshakeOutput, ProfileId, Session, SessionError, SessionId, SessionLimits,
 };
@@ -6,10 +9,17 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, RwLock,
+    },
     time::Instant,
 };
-use tokio::sync::{Mutex, RwLock as AsyncRwLock};
+use tokio::{
+    sync::{Mutex, RwLock as AsyncRwLock},
+    task::JoinSet,
+};
+use uuid::Uuid;
 
 const PENDING_FIRST_HANDSHAKE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -21,7 +31,8 @@ pub struct SessionTable {
 struct Inner {
     shards: Vec<Shard>,
     profiles: RwLock<HashMap<ProfileId, Arc<SessionEntry>>>,
-    control: Mutex<()>,
+    lifecycle: Mutex<()>,
+    client: Option<ControlClient>,
 }
 
 struct Shard {
@@ -33,6 +44,54 @@ struct Shard {
 pub struct SessionEntry {
     pub(crate) home_shard: usize,
     pub(crate) state: Mutex<SessionState>,
+    control: Option<Arc<ControlSession>>,
+}
+
+struct ControlSession {
+    id: ControlSessionId,
+    client: ControlClient,
+    ip_bytes_in: AtomicU64,
+    ip_bytes_out: AtomicU64,
+    blocked: AtomicBool,
+    sync: Mutex<ControlSync>,
+}
+
+#[derive(Default)]
+struct ControlSync {
+    confirmed_in: u64,
+    confirmed_out: u64,
+    pending: Option<Heartbeat>,
+    finished: bool,
+}
+
+impl SessionEntry {
+    pub(crate) fn control_blocked(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| control.blocked.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn record_ip_in(&self, bytes: u64) {
+        if let Some(control) = &self.control {
+            let _ =
+                control
+                    .ip_bytes_in
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        Some(current.saturating_add(bytes))
+                    });
+        }
+    }
+
+    pub(crate) fn record_ip_out(&self, bytes: u64) {
+        if let Some(control) = &self.control {
+            let _ =
+                control
+                    .ip_bytes_out
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        Some(current.saturating_add(bytes))
+                    });
+        }
+    }
 }
 
 pub(crate) struct SessionState {
@@ -55,7 +114,12 @@ pub(crate) struct Alias {
 pub enum SessionTableError {
     ProfilePending,
     SessionCollision,
+    Disabled,
+    Expired,
+    QuotaExceeded,
+    SessionLimit,
     Revoked,
+    ControlUnavailable,
     Session(SessionError),
 }
 
@@ -64,7 +128,14 @@ impl fmt::Display for SessionTableError {
         match self {
             Self::ProfilePending => formatter.write_str("profile already has a pending handshake"),
             Self::SessionCollision => formatter.write_str("session identifier is already in use"),
+            Self::Disabled => formatter.write_str("user is disabled"),
+            Self::Expired => formatter.write_str("user has expired"),
+            Self::QuotaExceeded => formatter.write_str("user quota is exhausted"),
+            Self::SessionLimit => formatter.write_str("user session limit is reached"),
             Self::Revoked => formatter.write_str("profile session is revoked"),
+            Self::ControlUnavailable => {
+                formatter.write_str("control plane is temporarily unavailable")
+            }
             Self::Session(error) => write!(formatter, "cannot install session: {error}"),
         }
     }
@@ -78,8 +149,28 @@ impl From<SessionError> for SessionTableError {
     }
 }
 
+impl From<DenyReason> for SessionTableError {
+    fn from(reason: DenyReason) -> Self {
+        match reason {
+            DenyReason::Disabled => Self::Disabled,
+            DenyReason::Expired => Self::Expired,
+            DenyReason::QuotaExceeded => Self::QuotaExceeded,
+            DenyReason::SessionLimit => Self::SessionLimit,
+            DenyReason::Revoked => Self::Revoked,
+        }
+    }
+}
+
 impl SessionTable {
     pub fn new(shard_count: std::num::NonZeroUsize) -> Self {
+        Self::new_inner(shard_count, None)
+    }
+
+    pub fn with_control(shard_count: std::num::NonZeroUsize, client: ControlClient) -> Self {
+        Self::new_inner(shard_count, Some(client))
+    }
+
+    fn new_inner(shard_count: std::num::NonZeroUsize, client: Option<ControlClient>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 shards: (0..shard_count.get())
@@ -90,7 +181,8 @@ impl SessionTable {
                     })
                     .collect(),
                 profiles: RwLock::new(HashMap::new()),
-                control: Mutex::new(()),
+                lifecycle: Mutex::new(()),
+                client,
             }),
         }
     }
@@ -128,7 +220,7 @@ impl SessionTable {
         limits: SessionLimits,
         now: Instant,
     ) -> Result<SessionId, SessionTableError> {
-        let _control = self.inner.control.lock().await;
+        let _control = self.inner.lifecycle.lock().await;
         let session_id = output.session_id;
         let profile_id = output.profile_id;
         if self.lookup(session_id).await.is_some() {
@@ -167,6 +259,33 @@ impl SessionTable {
         }
 
         let session = Session::with_limits(output, limits, now)?;
+        let control = match &self.inner.client {
+            Some(client) => {
+                let decision = client
+                    .open(OpenSession {
+                        profile_id,
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await
+                    .map_err(|_| SessionTableError::ControlUnavailable)?;
+                match decision {
+                    AuthorizationDecision::Allowed {
+                        control_session_id, ..
+                    } => Some(Arc::new(ControlSession {
+                        id: control_session_id,
+                        client: client.clone(),
+                        ip_bytes_in: AtomicU64::new(0),
+                        ip_bytes_out: AtomicU64::new(0),
+                        blocked: AtomicBool::new(false),
+                        sync: Mutex::new(ControlSync::default()),
+                    })),
+                    AuthorizationDecision::Denied { reason } => {
+                        return Err(SessionTableError::from(reason));
+                    }
+                }
+            }
+            None => None,
+        };
         let entry = Arc::new(SessionEntry {
             home_shard: self.shard_index(session_id),
             state: Mutex::new(SessionState {
@@ -184,6 +303,7 @@ impl SessionTable {
                 active: false,
                 revoked: false,
             }),
+            control,
         });
         self.shard(session_id)
             .pending
@@ -356,8 +476,129 @@ impl SessionTable {
         count
     }
 
+    pub async fn sync_control(&self) {
+        let mut tasks = JoinSet::new();
+        for entry in self.entries() {
+            if entry.control.is_some() {
+                tasks.spawn(Self::sync_entry(self.clone(), entry));
+            }
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+
+    async fn sync_entry(table: SessionTable, entry: Arc<SessionEntry>) {
+        let Some(control) = entry.control.clone() else {
+            return;
+        };
+        let mut sync = control.sync.lock().await;
+        if sync.finished {
+            return;
+        }
+        let request = sync.pending.clone().unwrap_or_else(|| Heartbeat {
+            control_session_id: control.id,
+            request_id: Uuid::new_v4(),
+            ip_bytes_in_delta: control
+                .ip_bytes_in
+                .load(Ordering::Relaxed)
+                .saturating_sub(sync.confirmed_in),
+            ip_bytes_out_delta: control
+                .ip_bytes_out
+                .load(Ordering::Relaxed)
+                .saturating_sub(sync.confirmed_out),
+        });
+        sync.pending = Some(request.clone());
+        match control.client.heartbeat(request.clone()).await {
+            Ok(AuthorizationDecision::Allowed { .. }) => {
+                sync.confirmed_in = sync.confirmed_in.saturating_add(request.ip_bytes_in_delta);
+                sync.confirmed_out = sync
+                    .confirmed_out
+                    .saturating_add(request.ip_bytes_out_delta);
+                sync.pending = None;
+                control.blocked.store(false, Ordering::Release);
+            }
+            Ok(AuthorizationDecision::Denied { .. }) => {
+                sync.finished = true;
+                sync.pending = None;
+                control.blocked.store(true, Ordering::Release);
+                drop(sync);
+                table.remove_denied(entry).await;
+            }
+            Err(_) => {
+                control.blocked.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    async fn close_control(entry: &Arc<SessionEntry>) {
+        let Some(control) = &entry.control else {
+            return;
+        };
+        let mut sync = control.sync.lock().await;
+        if sync.finished {
+            return;
+        }
+        if let Some(pending) = sync.pending.clone() {
+            match control.client.heartbeat(pending.clone()).await {
+                Ok(AuthorizationDecision::Allowed { .. }) => {
+                    sync.confirmed_in = sync.confirmed_in.saturating_add(pending.ip_bytes_in_delta);
+                    sync.confirmed_out = sync
+                        .confirmed_out
+                        .saturating_add(pending.ip_bytes_out_delta);
+                    sync.pending = None;
+                }
+                Ok(AuthorizationDecision::Denied { .. }) => {
+                    sync.finished = true;
+                    sync.pending = None;
+                    control.blocked.store(true, Ordering::Release);
+                    return;
+                }
+                Err(_) => {
+                    control.blocked.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        let request = Heartbeat {
+            control_session_id: control.id,
+            request_id: Uuid::new_v4(),
+            ip_bytes_in_delta: control
+                .ip_bytes_in
+                .load(Ordering::Relaxed)
+                .saturating_sub(sync.confirmed_in),
+            ip_bytes_out_delta: control
+                .ip_bytes_out
+                .load(Ordering::Relaxed)
+                .saturating_sub(sync.confirmed_out),
+        };
+        if control.client.close(request).await.is_ok() {
+            sync.finished = true;
+        } else {
+            control.blocked.store(true, Ordering::Release);
+        }
+    }
+
+    async fn remove_denied(&self, entry: Arc<SessionEntry>) {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        let profile_id = entry.state.lock().await.session.profile_id();
+        let registered = self
+            .inner
+            .profiles
+            .read()
+            .expect("profile registry lock poisoned")
+            .get(&profile_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &entry));
+        if registered {
+            self.inner
+                .profiles
+                .write()
+                .expect("profile registry lock poisoned")
+                .remove(&profile_id);
+            self.remove_entry(entry).await;
+        }
+    }
+
     pub async fn remove_profile(&self, profile_id: ProfileId) -> bool {
-        let _control = self.inner.control.lock().await;
+        let _control = self.inner.lifecycle.lock().await;
         let entry = self
             .inner
             .profiles
@@ -367,12 +608,13 @@ impl SessionTable {
         let Some(entry) = entry else {
             return false;
         };
+        Self::close_control(&entry).await;
         self.remove_entry(entry).await;
         true
     }
 
     pub(crate) async fn remove_if_closed(&self, entry: &Arc<SessionEntry>) -> bool {
-        let _control = self.inner.control.lock().await;
+        let _control = self.inner.lifecycle.lock().await;
         let profile_id = {
             let state = entry.state.lock().await;
             if !state.session.is_closed() {
@@ -395,6 +637,7 @@ impl SessionTable {
             .write()
             .expect("profile registry lock poisoned")
             .remove(&profile_id);
+        Self::close_control(entry).await;
         self.remove_entry(Arc::clone(entry)).await;
         true
     }

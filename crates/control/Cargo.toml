@@ -9,6 +9,7 @@ argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 bearnet-protocol = { path = "../protocol" }
+bearnet-control-client = { path = "../control-client" }
 chrono = { version = "0.4", features = ["serde"] }
 data-encoding = "2"
 getrandom = "0.3"
@@ -31,10 +32,12 @@ base64 = "0.22"
 bearnet-gateway = { path = "../gateway" }
 bearnet-protocol = { path = "../protocol" }
 bearnet-server = { path = "../server" }
+futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
 http-body-util = "0.1"
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.26"
 tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

@@ -18,6 +18,14 @@ pub enum Error {
     UnsupportedSchemaVersion(i64),
     #[error("database connection lock is poisoned")]
     ConnectionPoisoned,
+    #[error("control request is invalid")]
+    InvalidControlRequest,
+    #[error("control request conflicts with its idempotency key")]
+    ControlRequestConflict,
+    #[error("control session not found")]
+    ControlSessionNotFound,
+    #[error("control session is already closed")]
+    ControlSessionClosed,
     #[error("administrator username must use 1 to 64 ASCII letters, digits, '.', '_' or '-'")]
     InvalidUsername,
     #[error("admin bootstrap is not available")]

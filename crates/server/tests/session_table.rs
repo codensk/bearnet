@@ -2,7 +2,9 @@ use bearnet_protocol::{
     DataFrame, HandshakeActivation, HandshakeOutput, IdentityKeyPair, ProfileId, PublicKey,
     Session, SessionId, SessionLimits,
 };
-use bearnet_server::{Forwarder, PublicConfig, ServerConfig, SessionTable, StaticProfile};
+use bearnet_server::{
+    ConfigError, Forwarder, PublicConfig, ServerConfig, SessionTable, StaticProfile,
+};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
@@ -235,6 +237,46 @@ async fn old_handshake_cannot_displace_an_active_session_before_transport_proof(
     );
     assert_eq!(forwarder.table().active_count().await, 1);
     assert_eq!(forwarder.table().pending_count().await, 0);
+}
+
+#[test]
+fn control_toml_is_loopback_only_and_never_renders_the_service_token() {
+    let token = "server-config-test-token-with-at-least-32-bytes";
+    let valid = temp_config(&format!(
+        r#"
+version = 1
+listen_addr = "127.0.0.1:51820"
+tun_name = "bearnet0"
+[server]
+identity_private_key = "{}"
+[control]
+endpoint = "http://127.0.0.1:9000"
+service_token = "{token}"
+"#,
+        hex::encode([0x11; 32]),
+    ));
+    let loaded = ServerConfig::load(&valid).unwrap();
+    std::fs::remove_file(valid).unwrap();
+    assert!(loaded.control.is_some());
+    assert!(!format!("{loaded:?}").contains(token));
+
+    let invalid = temp_config(&format!(
+        r#"
+version = 1
+listen_addr = "127.0.0.1:51820"
+tun_name = "bearnet0"
+[server]
+identity_private_key = "{}"
+[control]
+endpoint = "http://192.0.2.1:9000"
+service_token = "{token}"
+"#,
+        hex::encode([0x11; 32]),
+    ));
+    let error = ServerConfig::load(&invalid).unwrap_err();
+    std::fs::remove_file(invalid).unwrap();
+    assert!(matches!(error, ConfigError::InvalidControl));
+    assert!(!format!("{error} {error:?}").contains(token));
 }
 
 #[test]

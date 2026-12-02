@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 bearnet-protocol = { path = "../protocol" }
+bearnet-control-client = { path = "../control-client" }
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 libc = "0.2"
@@ -15,7 +16,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["fs", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.9"
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 bearnet-client-core = { path = "../client-core" }

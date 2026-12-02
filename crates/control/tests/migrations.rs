@@ -31,7 +31,7 @@ fn fresh_migration_creates_versioned_schema_in_wal_mode() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let journal_mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
@@ -45,7 +45,14 @@ fn fresh_migration_creates_versioned_schema_in_wal_mode() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    for expected in ["users", "profiles", "profile_usage", "runtime_outbox"] {
+    for expected in [
+        "users",
+        "profiles",
+        "profile_usage",
+        "runtime_outbox",
+        "control_sessions",
+        "session_accounting",
+    ] {
         assert!(
             tables.iter().any(|table| table == expected),
             "missing {expected}"
@@ -82,7 +89,7 @@ fn v1_profiles_gain_public_material_columns_without_secret_backfill() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     assert_eq!(stored, ("legacy-profile".to_owned(), None, None));
 }
 

@@ -48,7 +48,10 @@ impl Forwarder {
         config.validate()?;
         let (tun_sink, tun_rx) = mpsc::channel(config.queue_capacity.get());
         let (udp_sink, udp_rx) = mpsc::channel(config.queue_capacity.get());
-        let table = SessionTable::new(config.shard_count);
+        let table = match &config.control {
+            Some(control) => SessionTable::with_control(config.shard_count, control.clone()),
+            None => SessionTable::new(config.shard_count),
+        };
         let forwarder = Self {
             metrics: Arc::new(Metrics::new(config.shard_count.get())),
             public: Arc::new(RwLock::new(Arc::clone(&config.public))),
@@ -235,6 +238,9 @@ impl Forwarder {
                 return;
             }
         };
+        if matches!(&event, SessionEvent::IpPacket(_)) && entry.control_blocked() {
+            return;
+        }
         state.peer = source;
         if !self
             .table
@@ -268,6 +274,7 @@ impl Forwarder {
                 let packet_len = packet.len() as u64;
                 match self.tun_sink.try_send(packet) {
                     Ok(()) => {
+                        entry.record_ip_in(packet_len);
                         counters
                             .tun_packets_out
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -330,9 +337,10 @@ impl Forwarder {
             return;
         };
         let mut state = entry.state.lock().await;
-        if state.revoked || !state.active {
+        if state.revoked || !state.active || entry.control_blocked() {
             return;
         }
+        let packet_len = packet.len() as u64;
         let frame = match state.session.seal_ip(packet, now) {
             Ok(frame) => frame,
             Err(_) => {
@@ -358,6 +366,7 @@ impl Forwarder {
         };
         match self.udp_sink.try_send(outbound) {
             Ok(()) => {
+                entry.record_ip_out(packet_len);
                 state.session.congestion_mut().on_sent(encoded_len, now);
                 counters
                     .udp_packets_out
@@ -470,7 +479,11 @@ impl Forwarder {
         }
     }
 
-    pub(crate) async fn close(&self) {
+    pub async fn sync_control(&self) {
+        self.table.sync_control().await;
+    }
+
+    pub async fn close(&self) {
         self.table.close_all().await;
     }
 }

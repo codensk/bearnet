@@ -24,6 +24,7 @@ const MAX_IP_PACKET_LEN: usize = 65_535;
 const COOKIE_LIFETIME: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(50);
 const METRICS_INTERVAL: Duration = Duration::from_secs(1);
+const CONTROL_INTERVAL: Duration = Duration::from_secs(5);
 
 pub trait DatagramSender: Send + Sync + 'static {
     fn send_to<'a>(
@@ -219,6 +220,10 @@ pub async fn run_with_socket_and_sender<D: IpDevice, S: DatagramSender>(
         worker_shutdown.clone(),
     ));
     workers.spawn(run_metrics_worker(
+        forwarder.clone(),
+        worker_shutdown.clone(),
+    ));
+    workers.spawn(run_control_worker(
         forwarder.clone(),
         worker_shutdown.clone(),
     ));
@@ -567,6 +572,17 @@ async fn run_metrics_worker(forwarder: Forwarder, shutdown: CancellationToken) -
         tokio::select! {
             _ = shutdown.cancelled() => break Ok(()),
             _ = interval.tick() => forwarder.aggregate_metrics(),
+        }
+    }
+}
+
+async fn run_control_worker(forwarder: Forwarder, shutdown: CancellationToken) -> Result<()> {
+    let mut interval = tokio::time::interval(CONTROL_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            _ = interval.tick() => forwarder.sync_control().await,
         }
     }
 }
