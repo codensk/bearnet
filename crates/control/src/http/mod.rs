@@ -313,6 +313,11 @@ pub(crate) fn control_error(error: Error) -> Response {
             "maintenance_unsupported_platform",
             "Операции обслуживания поддерживаются только на Linux",
         ),
+        Error::MaintenanceNotReceived => (
+            StatusCode::CONFLICT,
+            "maintenance_not_received",
+            "Операция не была получена помощником; поздний запрос заблокирован",
+        ),
         Error::MaintenanceOperationUnknown => (
             StatusCode::NOT_FOUND,
             "maintenance_operation_unknown",

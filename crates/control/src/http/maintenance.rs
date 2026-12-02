@@ -48,6 +48,7 @@ struct MaintenanceApiResponse {
 enum ReceiptDecision {
     Completed,
     Failed,
+    NotReceived,
     Unknown,
 }
 
@@ -112,11 +113,24 @@ async fn reconcile(
         Ok(target) => target,
         Err(error) => return control_error(error),
     };
-    let status = match services.maintenance.status_for(target.id).await {
+    let status = match services
+        .maintenance
+        .status_for(target.id, target.operation)
+        .await
+    {
         Ok(status) => status,
         Err(_) => return control_error(Error::MaintenanceRecoveryRequired),
     };
     match receipt_decision(&status, target.id, target.operation) {
+        ReceiptDecision::NotReceived => {
+            if journal
+                .not_received(target.id, target.operation, &actor)
+                .is_err()
+            {
+                return control_error(Error::MaintenanceRecoveryRequired);
+            }
+            maintenance_api_response(status, &services.db)
+        }
         ReceiptDecision::Completed | ReceiptDecision::Failed => {
             let succeeded = receipt_decision(&status, target.id, target.operation)
                 == ReceiptDecision::Completed;
@@ -153,6 +167,12 @@ async fn run_operation(
                     return control_error(Error::MaintenanceRecoveryRequired);
                 }
                 maintenance_api_response(status, &services.db)
+            }
+            ReceiptDecision::NotReceived => {
+                if journal.not_received(id, operation, &actor).is_err() {
+                    return control_error(Error::MaintenanceRecoveryRequired);
+                }
+                control_error(Error::MaintenanceNotReceived)
             }
             ReceiptDecision::Failed => {
                 if journal.finish(id, operation, false, &actor).is_err() {
@@ -199,6 +219,7 @@ fn receipt_decision(
         }
         (_, MaintenanceReceiptOutcome::Completed) => ReceiptDecision::Completed,
         (_, MaintenanceReceiptOutcome::Failed) => ReceiptDecision::Failed,
+        (_, MaintenanceReceiptOutcome::NotReceived) => ReceiptDecision::NotReceived,
         (_, MaintenanceReceiptOutcome::Accepted) => ReceiptDecision::Unknown,
     }
 }

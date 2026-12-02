@@ -1837,7 +1837,7 @@ async fn maintenance_recovery_openapi_documents_typed_receipts_and_reconcile() {
     }
     assert_eq!(
         receipt["properties"]["outcome"]["enum"],
-        json!(["accepted", "completed", "failed"])
+        json!(["accepted", "completed", "failed", "not_received"])
     );
     assert!(document["components"]["schemas"]["MaintenanceRecovery"].is_object());
 }
@@ -1894,4 +1894,235 @@ async fn maintenance_recovery_unresolved_reads_remain_available_without_finalizi
         "recovery_required"
     );
     peer.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_fence_never_received_reconcile_is_idempotent_and_blocks_late_delivery() {
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = maintenance_test_listener(&socket_path);
+    let fixture = Fixture::new();
+    let id = Uuid::new_v4();
+    insert_maintenance_operation(&fixture, id, "recovery_required");
+    let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_secs(1));
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peer_executions = executions.clone();
+    let peer = tokio::spawn(async move {
+        let mut fences = std::collections::HashMap::<(String, String), String>::new();
+        for _ in 0..4 {
+            let (mut stream, request) = accept_helper_request(&listener).await;
+            let operation = request["operation"].as_str().unwrap();
+            if operation == "status" {
+                let id = request["operation_id"].as_str().unwrap().to_owned();
+                let kind = request
+                    .get("operation_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("apply_update")
+                    .to_owned();
+                assert_eq!(kind, "apply_update");
+                fences
+                    .entry((id, kind))
+                    .or_insert_with(|| "not_received".to_owned());
+                send_helper_response(
+                    &mut stream,
+                    helper_status(&request, "healthy", Some(("apply_update", "not_received"))),
+                )
+                .await;
+                continue;
+            }
+            assert_eq!(operation, "apply_update");
+            let id = request["operation_id"].as_str().unwrap().to_owned();
+            if fences.contains_key(&(id, "apply_update".to_owned())) {
+                send_helper_response(
+                    &mut stream,
+                    helper_status(&request, "healthy", Some(("apply_update", "not_received"))),
+                )
+                .await;
+            } else {
+                peer_executions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                send_helper_response(
+                    &mut stream,
+                    helper_status(&request, "healthy", Some(("apply_update", "completed"))),
+                )
+                .await;
+            }
+        }
+    });
+
+    let first = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({"operation_id": id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.json()["receipt"]["outcome"], "not_received");
+    assert_eq!(first.json()["recovery"]["required"], false);
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "not_received"
+    );
+
+    let second = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({"operation_id": id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK);
+    assert_eq!(second.json()["receipt"]["outcome"], "not_received");
+    assert_eq!(
+        stored_audit_count(
+            &fixture.database_path,
+            "maintenance.apply_update_not_received"
+        ),
+        1
+    );
+
+    let client = MaintenanceService::new(&socket_path);
+    let late = client.apply_update(id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(late.receipt.unwrap()).unwrap()["outcome"],
+        "not_received"
+    );
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let fresh = client.apply_update(Uuid::new_v4()).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(fresh.receipt.unwrap()).unwrap()["outcome"],
+        "completed"
+    );
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+    peer.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_fence_restart_pending_and_wrong_kind_remain_safe() {
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = maintenance_test_listener(&socket_path);
+    let fixture = Fixture::new();
+    let id = Uuid::new_v4();
+    insert_maintenance_operation(&fixture, id, "pending");
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "UPDATE maintenance_operations SET operation = 'rollback' WHERE id = ?1",
+            [id.to_string()],
+        )
+        .unwrap();
+    bearnet_control::MaintenanceJournal::new(fixture.db.clone())
+        .recover_interrupted()
+        .unwrap();
+    let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_secs(1));
+    let peer = tokio::spawn(async move {
+        let (mut stream, request) = accept_helper_request(&listener).await;
+        assert_eq!(request["operation"], "status");
+        if request.get("operation_kind").is_some() {
+            assert_eq!(request["operation_kind"], "rollback");
+        }
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "healthy", Some(("rollback", "not_received"))),
+        )
+        .await;
+    });
+    let reconciled = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({"operation_id": id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(reconciled.status, StatusCode::OK);
+    assert_eq!(reconciled.json()["receipt"]["outcome"], "not_received");
+    assert_eq!(
+        maintenance_operation_state(&fixture.database_path, id),
+        "not_received"
+    );
+    assert_eq!(
+        stored_audit_count(&fixture.database_path, "maintenance.rollback_not_received"),
+        1
+    );
+    peer.await.unwrap();
+
+    let wrong_directory = tempdir().unwrap();
+    let wrong_path = wrong_directory.path().join("helper.sock");
+    let wrong_listener = maintenance_test_listener(&wrong_path);
+    let wrong_fixture = Fixture::new();
+    let wrong_id = Uuid::new_v4();
+    insert_maintenance_operation(&wrong_fixture, wrong_id, "recovery_required");
+    let wrong_app = maintenance_test_app(
+        &wrong_fixture,
+        &wrong_path,
+        std::time::Duration::from_secs(1),
+    );
+    let wrong_peer = tokio::spawn(async move {
+        let (mut stream, request) = accept_helper_request(&wrong_listener).await;
+        send_helper_response(
+            &mut stream,
+            helper_status(&request, "healthy", Some(("rollback", "not_received"))),
+        )
+        .await;
+    });
+    let response = send(
+        &wrong_app,
+        wrong_fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/reconcile",
+                Some(json!({"operation_id": wrong_id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.json()["code"], "maintenance_recovery_required");
+    assert_eq!(
+        maintenance_operation_state(&wrong_fixture.database_path, wrong_id),
+        "recovery_required"
+    );
+    wrong_peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_fence_openapi_documents_not_received_outcome() {
+    let fixture = Fixture::new();
+    let document = send(
+        &fixture.app,
+        fixture.auth(request(Method::GET, "/api/v1/openapi.json", None), false),
+    )
+    .await
+    .json();
+    assert_eq!(
+        document["components"]["schemas"]["MaintenanceOperationReceipt"]["properties"]["outcome"]
+            ["enum"],
+        json!(["accepted", "completed", "failed", "not_received"])
+    );
+    assert!(
+        document["components"]["schemas"]["MaintenanceOperationReceipt"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("late")
+    );
 }

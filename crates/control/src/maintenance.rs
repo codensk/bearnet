@@ -32,6 +32,7 @@ pub enum MaintenanceReceiptOutcome {
     Accepted,
     Completed,
     Failed,
+    NotReceived,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -66,6 +67,8 @@ struct MaintenanceRequest {
     operation: MaintenanceOperation,
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_kind: Option<MaintenanceOperationKind>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,25 +90,34 @@ impl MaintenanceService {
     }
 
     pub async fn status(&self) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::Status, None).await
+        self.call(MaintenanceOperation::Status, None, None).await
     }
 
-    pub async fn status_for(&self, operation_id: Uuid) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::Status, Some(operation_id))
-            .await
+    pub async fn status_for(
+        &self,
+        operation_id: Uuid,
+        operation_kind: MaintenanceOperationKind,
+    ) -> Result<MaintenanceStatus> {
+        self.call(
+            MaintenanceOperation::Status,
+            Some(operation_id),
+            Some(operation_kind),
+        )
+        .await
     }
 
     pub async fn check_update(&self) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::CheckUpdate, None).await
+        self.call(MaintenanceOperation::CheckUpdate, None, None)
+            .await
     }
 
     pub async fn apply_update(&self, operation_id: Uuid) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::ApplyUpdate, Some(operation_id))
+        self.call(MaintenanceOperation::ApplyUpdate, Some(operation_id), None)
             .await
     }
 
     pub async fn rollback(&self, operation_id: Uuid) -> Result<MaintenanceStatus> {
-        self.call(MaintenanceOperation::Rollback, Some(operation_id))
+        self.call(MaintenanceOperation::Rollback, Some(operation_id), None)
             .await
     }
 
@@ -114,6 +126,7 @@ impl MaintenanceService {
         &self,
         operation: MaintenanceOperation,
         operation_id: Option<Uuid>,
+        operation_kind: Option<MaintenanceOperationKind>,
     ) -> Result<MaintenanceStatus> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixStream;
@@ -121,6 +134,7 @@ impl MaintenanceService {
         let request = serde_json::to_vec(&MaintenanceRequest {
             operation,
             operation_id,
+            operation_kind,
         })
         .map_err(|_| Error::MaintenanceProtocol)?;
         if request.len() > MAX_REQUEST_BYTES {
@@ -180,6 +194,7 @@ impl MaintenanceService {
         &self,
         _operation: MaintenanceOperation,
         _operation_id: Option<Uuid>,
+        _operation_kind: Option<MaintenanceOperationKind>,
     ) -> Result<MaintenanceStatus> {
         ensure_maintenance_platform(std::env::consts::OS)?;
         Err(Error::MaintenanceUnsupportedPlatform)

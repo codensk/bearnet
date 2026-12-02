@@ -2,7 +2,7 @@ use crate::db::{format_timestamp, parse_timestamp};
 use crate::maintenance::MaintenanceOperationKind;
 use crate::{ControlDb, Error, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ pub(crate) enum AuditAction {
     MaintenanceRollbackFailed,
     MaintenanceApplyUpdateUncertain,
     MaintenanceRollbackUncertain,
+    MaintenanceApplyUpdateNotReceived,
+    MaintenanceRollbackNotReceived,
 }
 
 impl AuditAction {
@@ -57,6 +59,8 @@ impl AuditAction {
             Self::MaintenanceRollbackFailed => "maintenance.rollback_failed",
             Self::MaintenanceApplyUpdateUncertain => "maintenance.apply_update_uncertain",
             Self::MaintenanceRollbackUncertain => "maintenance.rollback_uncertain",
+            Self::MaintenanceApplyUpdateNotReceived => "maintenance.apply_update_not_received",
+            Self::MaintenanceRollbackNotReceived => "maintenance.rollback_not_received",
         }
     }
 }
@@ -159,6 +163,13 @@ impl MaintenanceOperationKind {
         match self {
             Self::ApplyUpdate => AuditAction::MaintenanceApplyUpdateUncertain,
             Self::Rollback => AuditAction::MaintenanceRollbackUncertain,
+        }
+    }
+
+    fn not_received_action(self) -> AuditAction {
+        match self {
+            Self::ApplyUpdate => AuditAction::MaintenanceApplyUpdateNotReceived,
+            Self::Rollback => AuditAction::MaintenanceRollbackNotReceived,
         }
     }
 }
@@ -295,6 +306,50 @@ impl MaintenanceJournal {
         Ok(())
     }
 
+    pub(crate) fn not_received(
+        &self,
+        id: Uuid,
+        operation: MaintenanceOperationKind,
+        actor: &str,
+    ) -> Result<()> {
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = transaction.execute(
+            "UPDATE maintenance_operations SET state = 'not_received', completed_at = ?2 \
+             WHERE id = ?1 AND state IN ('pending', 'recovery_required')",
+            params![id.to_string(), format_timestamp(Utc::now())],
+        )?;
+        if affected == 0 {
+            let existing = transaction.query_row(
+                "SELECT operation FROM maintenance_operations \
+                 WHERE id = ?1 AND state = 'not_received'",
+                [id.to_string()],
+                |row| row.get::<_, String>(0),
+            );
+            let valid = existing.is_ok_and(|existing| {
+                matches!(
+                    (existing.as_str(), operation),
+                    ("apply_update", MaintenanceOperationKind::ApplyUpdate)
+                        | ("rollback", MaintenanceOperationKind::Rollback)
+                )
+            });
+            if valid {
+                transaction.commit()?;
+                return Ok(());
+            }
+            return Err(Error::MaintenanceRecoveryRequired);
+        }
+        insert_event(
+            &transaction,
+            actor,
+            operation.not_received_action(),
+            Some(id),
+            AuditMetadata::None,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn unresolved(&self) -> Result<Vec<MaintenanceRecoveryMetadata>> {
         let connection = self.db.lock_connection()?;
         unresolved_rows(&connection)
@@ -307,10 +362,30 @@ impl MaintenanceJournal {
         let connection = self.db.lock_connection()?;
         let rows = unresolved_rows(&connection)?;
         let row = match requested {
-            Some(id) => rows
-                .into_iter()
-                .find(|row| row.operation_id == id)
-                .ok_or(Error::MaintenanceOperationUnknown)?,
+            Some(id) => match rows.iter().find(|row| row.operation_id == id).cloned() {
+                Some(row) => row,
+                None => {
+                    let operation = connection
+                        .query_row(
+                            "SELECT operation FROM maintenance_operations \
+                             WHERE id = ?1 AND state = 'not_received'",
+                            [id.to_string()],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .ok_or(Error::MaintenanceOperationUnknown)?;
+                    let operation = match operation.as_str() {
+                        "apply_update" => MaintenanceOperationKind::ApplyUpdate,
+                        "rollback" => MaintenanceOperationKind::Rollback,
+                        _ => return Err(Error::MaintenanceOperationUnknown),
+                    };
+                    MaintenanceRecoveryMetadata {
+                        operation_id: id,
+                        operation,
+                        state: "not_received".to_owned(),
+                    }
+                }
+            },
             None if rows.len() == 1 => rows
                 .into_iter()
                 .next()

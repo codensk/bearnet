@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const PROFILES_MIGRATION: &str = include_str!("../migrations/0002_profiles.sql");
 const RUNTIME_OUTBOX_MIGRATION: &str = include_str!("../migrations/0003_runtime_outbox.sql");
@@ -21,6 +21,8 @@ const METRICS_MIGRATION: &str = include_str!("../migrations/0006_metrics.sql");
 const ADMIN_API_MIGRATION: &str = include_str!("../migrations/0007_admin_api.sql");
 const ADMINISTRATIVE_RECOVERY_MIGRATION: &str =
     include_str!("../migrations/0008_administrative_recovery.sql");
+const MAINTENANCE_FENCES_MIGRATION: &str =
+    include_str!("../migrations/0009_maintenance_fences.sql");
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECT_USER: &str = "SELECT id, name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at FROM users";
 
@@ -69,7 +71,8 @@ impl ControlDb {
                 transaction.execute_batch(METRICS_MIGRATION)?;
                 transaction.execute_batch(ADMIN_API_MIGRATION)?;
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             1 => {
                 transaction.execute_batch(PROFILES_MIGRATION)?;
@@ -79,7 +82,8 @@ impl ControlDb {
                 transaction.execute_batch(METRICS_MIGRATION)?;
                 transaction.execute_batch(ADMIN_API_MIGRATION)?;
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             2 => {
                 transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
@@ -88,7 +92,8 @@ impl ControlDb {
                 transaction.execute_batch(METRICS_MIGRATION)?;
                 transaction.execute_batch(ADMIN_API_MIGRATION)?;
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             3 => {
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
@@ -96,29 +101,38 @@ impl ControlDb {
                 transaction.execute_batch(METRICS_MIGRATION)?;
                 transaction.execute_batch(ADMIN_API_MIGRATION)?;
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             4 => {
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
                 transaction.execute_batch(METRICS_MIGRATION)?;
                 transaction.execute_batch(ADMIN_API_MIGRATION)?;
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             5 => {
                 transaction.execute_batch(METRICS_MIGRATION)?;
                 transaction.execute_batch(ADMIN_API_MIGRATION)?;
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             6 => {
                 transaction.execute_batch(ADMIN_API_MIGRATION)?;
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             7 => {
                 transaction.execute_batch(ADMINISTRATIVE_RECOVERY_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 8;")?;
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
+            }
+            8 => {
+                transaction.execute_batch(MAINTENANCE_FENCES_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 9;")?;
             }
             SCHEMA_VERSION => {}
             version => return Err(Error::UnsupportedSchemaVersion(version)),

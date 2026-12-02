@@ -78,6 +78,8 @@ pub enum Error {
     MaintenanceUncertain,
     #[error("maintenance operation is unknown")]
     MaintenanceOperationUnknown,
+    #[error("maintenance operation was fenced as not received")]
+    MaintenanceNotReceived,
     #[error("maintenance reconciliation target is ambiguous")]
     MaintenanceOperationAmbiguous,
     #[error("maintenance is supported only on Linux")]
