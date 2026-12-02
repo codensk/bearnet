@@ -1,5 +1,5 @@
 use axum::body::Body;
-use bearnet_control::http::router;
+use bearnet_control::http::{router, router_with_mode, AdminHttpMode};
 use bearnet_control::{
     AdminAuthService, BootstrapBegin, BootstrapConfirmRequest, ControlDb, LoginRequest,
 };
@@ -12,7 +12,6 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
-use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha1::Sha1;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -48,7 +47,11 @@ fn wrong_totp(secret: &str) -> String {
         .unwrap()
 }
 
-fn service() -> (TempDir, PathBuf, Arc<AdminAuthService>) {
+fn fresh_totp(secret: &str) -> String {
+    totp_code(secret, Utc::now() + chrono::Duration::seconds(30))
+}
+
+fn test_service() -> (TempDir, PathBuf, Arc<AdminAuthService>) {
     let directory = tempdir().unwrap();
     let path = directory.path().join("control.db");
     let db = Arc::new(ControlDb::open(&path).unwrap());
@@ -58,7 +61,7 @@ fn service() -> (TempDir, PathBuf, Arc<AdminAuthService>) {
 }
 
 fn active_service() -> (TempDir, PathBuf, Arc<AdminAuthService>, BootstrapBegin) {
-    let (directory, path, service) = service();
+    let (directory, path, service) = test_service();
     let bootstrap = service.bootstrap_begin("admin").unwrap();
     service
         .bootstrap_confirm(BootstrapConfirmRequest {
@@ -67,10 +70,6 @@ fn active_service() -> (TempDir, PathBuf, Arc<AdminAuthService>, BootstrapBegin)
             new_password: NEW_PASSWORD.to_owned(),
             totp: totp_code(&bootstrap.totp_secret, Utc::now()),
         })
-        .unwrap();
-    Connection::open(&path)
-        .unwrap()
-        .execute("UPDATE admins SET last_totp_step = NULL WHERE id = 1", [])
         .unwrap();
     (directory, path, service, bootstrap)
 }
@@ -88,6 +87,17 @@ fn request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
             Ipv4Addr::LOCALHOST,
             12345,
         ))));
+    request
+}
+
+fn proxy_request(method: Method, uri: &str, body: Option<Value>) -> Request<Body> {
+    let mut request = request(method, uri, body);
+    request
+        .headers_mut()
+        .insert("x-forwarded-proto", "https".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-bearnet-client-ip", "192.0.2.1".parse().unwrap());
     request
 }
 
@@ -152,8 +162,8 @@ fn session_cookie(headers: &HeaderMap) -> String {
 
 #[tokio::test]
 async fn complete_http_bootstrap_login_session_csrf_and_logout_flow() {
-    let (_directory, path, service) = service();
-    let app = router(service);
+    let (_directory, _path, service) = test_service();
+    let app = router_with_mode(service, AdminHttpMode::LoopbackTest);
 
     let begin = send(
         &app,
@@ -194,12 +204,8 @@ async fn complete_http_bootstrap_login_session_csrf_and_logout_flow() {
     assert_eq!(confirm.status, StatusCode::NO_CONTENT);
     assert_security_headers(&confirm.headers);
     assert!(confirm.body.is_empty());
-    Connection::open(&path)
-        .unwrap()
-        .execute("UPDATE admins SET last_totp_step = NULL WHERE id = 1", [])
-        .unwrap();
 
-    let code = totp_code(totp_secret, Utc::now());
+    let code = fresh_totp(totp_secret);
     let login = send(
         &app,
         request(
@@ -282,7 +288,7 @@ async fn complete_http_bootstrap_login_session_csrf_and_logout_flow() {
 #[tokio::test]
 async fn login_http_errors_are_generic_and_never_set_a_session_cookie() {
     let (_directory, _path, service, bootstrap) = active_service();
-    let app = router(service);
+    let app = router_with_mode(service, AdminHttpMode::LoopbackTest);
     let code = totp_code(&bootstrap.totp_secret, Utc::now());
     let attempts = [
         json!({"username": "missing", "password": NEW_PASSWORD, "totp": code}),
@@ -308,8 +314,9 @@ async fn login_http_errors_are_generic_and_never_set_a_session_cookie() {
 
 #[tokio::test]
 async fn security_headers_cover_transport_rejections_cors_and_oversized_bodies() {
-    let (_directory, _path, service) = service();
-    let app = router(service);
+    let (_directory, _path, service) = test_service();
+    let app = router_with_mode(Arc::clone(&service), AdminHttpMode::LoopbackTest);
+    let proxy_app = router(service);
 
     let mut public = request(
         Method::POST,
@@ -325,7 +332,7 @@ async fn security_headers_cover_transport_rejections_cors_and_oversized_bodies()
     public
         .headers_mut()
         .insert("x-forwarded-proto", "https".parse().unwrap());
-    let rejected = send(&app, public).await;
+    let rejected = send(&proxy_app, public).await;
     assert_eq!(rejected.status, StatusCode::FORBIDDEN);
     assert_security_headers(&rejected.headers);
     assert!(!String::from_utf8(rejected.body.to_vec())
@@ -342,7 +349,7 @@ async fn security_headers_cover_transport_rejections_cors_and_oversized_bodies()
     proxied_http
         .headers_mut()
         .insert("x-forwarded-proto", "http".parse().unwrap());
-    let rejected = send(&app, proxied_http).await;
+    let rejected = send(&proxy_app, proxied_http).await;
     assert_eq!(rejected.status, StatusCode::FORBIDDEN);
     assert_security_headers(&rejected.headers);
 
@@ -387,12 +394,12 @@ async fn duplicate_session_cookies_are_rejected() {
             LoginRequest {
                 username: "admin".to_owned(),
                 password: NEW_PASSWORD.to_owned(),
-                totp: totp_code(&bootstrap.totp_secret, Utc::now()),
+                totp: fresh_totp(&bootstrap.totp_secret),
             },
             IpAddr::from(Ipv4Addr::LOCALHOST),
         )
         .unwrap();
-    let app = router(service);
+    let app = router_with_mode(service, AdminHttpMode::LoopbackTest);
     let mut request = request(Method::GET, "/api/v1/auth/session", None);
     request.headers_mut().insert(
         COOKIE,
@@ -408,4 +415,150 @@ async fn duplicate_session_cookies_are_rejected() {
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
     assert_security_headers(&response.headers);
     assert!(!response.headers.contains_key(SET_COOKIE));
+}
+
+#[tokio::test]
+async fn production_proxy_requires_explicit_https_and_one_valid_client_ip() {
+    let (_directory, _path, service) = test_service();
+    let app = router(service);
+
+    let missing = send(&app, request(Method::GET, "/api/v1/auth/session", None)).await;
+    assert_eq!(missing.status, StatusCode::FORBIDDEN);
+    assert_security_headers(&missing.headers);
+
+    let mut https_only = request(Method::GET, "/api/v1/auth/session", None);
+    https_only
+        .headers_mut()
+        .insert("x-forwarded-proto", "https".parse().unwrap());
+    let missing_ip = send(&app, https_only).await;
+    assert_eq!(missing_ip.status, StatusCode::FORBIDDEN);
+
+    let mut ip_only = request(Method::GET, "/api/v1/auth/session", None);
+    ip_only
+        .headers_mut()
+        .insert("x-bearnet-client-ip", "192.0.2.1".parse().unwrap());
+    let missing_https = send(&app, ip_only).await;
+    assert_eq!(missing_https.status, StatusCode::FORBIDDEN);
+
+    let mut duplicate_ip = proxy_request(Method::GET, "/api/v1/auth/session", None);
+    duplicate_ip
+        .headers_mut()
+        .append("x-bearnet-client-ip", "192.0.2.2".parse().unwrap());
+    let duplicate_ip = send(&app, duplicate_ip).await;
+    assert_eq!(duplicate_ip.status, StatusCode::FORBIDDEN);
+
+    let mut invalid_ip = proxy_request(Method::GET, "/api/v1/auth/session", None);
+    invalid_ip
+        .headers_mut()
+        .insert("x-bearnet-client-ip", "not-an-ip".parse().unwrap());
+    let invalid_ip = send(&app, invalid_ip).await;
+    assert_eq!(invalid_ip.status, StatusCode::FORBIDDEN);
+
+    let valid = send(
+        &app,
+        proxy_request(Method::GET, "/api/v1/auth/session", None),
+    )
+    .await;
+    assert_eq!(valid.status, StatusCode::UNAUTHORIZED);
+}
+
+fn invalid_login() -> Option<Value> {
+    Some(json!({"username": "missing", "password": "not a valid password", "totp": "000000"}))
+}
+
+#[tokio::test]
+async fn dedicated_client_ip_not_xff_controls_per_ip_limiting() {
+    let (_directory, _path, service) = test_service();
+    let app = router(service);
+    for index in 0..6_u8 {
+        let mut request = proxy_request(Method::POST, "/api/v1/auth/login", invalid_login());
+        request
+            .headers_mut()
+            .insert("x-bearnet-client-ip", "192.0.2.44".parse().unwrap());
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            format!("203.0.113.{}", index + 1).parse().unwrap(),
+        );
+        let response = send(&app, request).await;
+        if index < 5 {
+            assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    let (_directory, _path, service) = test_service();
+    let app = router(service);
+    for index in 0..6_u8 {
+        let mut request = proxy_request(Method::POST, "/api/v1/auth/login", invalid_login());
+        request.headers_mut().insert(
+            "x-bearnet-client-ip",
+            format!("198.51.100.{}", index + 1).parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", "203.0.113.99".parse().unwrap());
+        let response = send(&app, request).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[test]
+fn caddy_admin_proxy_sanitizes_dedicated_client_ip_and_asserts_https() {
+    let snippet = include_str!("../../../deploy/caddy/admin.snippet");
+    assert!(snippet.contains("header_up X-Forwarded-Proto https"));
+    let strip = snippet
+        .find("header_up -X-BearNet-Client-IP")
+        .expect("client-supplied dedicated IP must be stripped");
+    let overwrite = snippet
+        .find("header_up X-BearNet-Client-IP {remote_host}")
+        .expect("dedicated IP must be overwritten with the actual remote host");
+    assert!(strip < overwrite);
+}
+
+#[tokio::test]
+async fn loopback_test_is_explicit_and_ignores_spoofed_forwarding_headers() {
+    let (_directory, _path, service) = test_service();
+    let explicit_proxy = router_with_mode(Arc::clone(&service), AdminHttpMode::ProxyHttps);
+    let missing = send(
+        &explicit_proxy,
+        request(Method::GET, "/api/v1/auth/session", None),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::FORBIDDEN);
+
+    let app = router_with_mode(service, AdminHttpMode::LoopbackTest);
+    let direct = send(&app, request(Method::GET, "/api/v1/auth/session", None)).await;
+    assert_eq!(direct.status, StatusCode::UNAUTHORIZED);
+
+    for index in 0..6_u8 {
+        let mut request = request(Method::POST, "/api/v1/auth/login", invalid_login());
+        request
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            format!("203.0.113.{}", index + 10).parse().unwrap(),
+        );
+        request.headers_mut().insert(
+            "x-bearnet-client-ip",
+            format!("198.51.100.{}", index + 10).parse().unwrap(),
+        );
+        let response = send(&app, request).await;
+        if index < 5 {
+            assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    let mut non_loopback = request(Method::GET, "/api/v1/auth/session", None);
+    non_loopback
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(SocketAddr::from((
+            Ipv4Addr::new(203, 0, 113, 20),
+            12345,
+        ))));
+    let rejected = send(&app, non_loopback).await;
+    assert_eq!(rejected.status, StatusCode::FORBIDDEN);
 }

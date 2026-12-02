@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 
@@ -18,6 +19,7 @@ const LOCK_DURATION: Duration = Duration::minutes(15);
 const MAX_ATTEMPTS: i64 = 5;
 const MAX_GLOBAL_ATTEMPTS: i64 = 64;
 const MAX_SOURCE_WINDOWS: usize = 256;
+const MAX_IN_FLIGHT_LOGINS: usize = 16;
 
 #[derive(Serialize)]
 pub struct BootstrapBegin {
@@ -68,6 +70,7 @@ pub struct AdminAuthService {
     db: Arc<ControlDb>,
     dummy_password_hash: String,
     limiter: Mutex<AttemptLimiter>,
+    in_flight: AtomicUsize,
 }
 
 impl AdminAuthService {
@@ -76,6 +79,7 @@ impl AdminAuthService {
             db,
             dummy_password_hash: password::hash("unused administrator credential")?,
             limiter: Mutex::new(AttemptLimiter::new(Utc::now())),
+            in_flight: AtomicUsize::new(0),
         })
     }
 
@@ -156,6 +160,7 @@ impl AdminAuthService {
     }
 
     pub fn login(&self, request: LoginRequest, source_ip: IpAddr) -> Result<AdminSession> {
+        let _permit = self.try_acquire_login()?;
         let now = Utc::now();
         self.check_source(source_ip, now)?;
         let normalized_username = normalize_username(&request.username)
@@ -168,6 +173,13 @@ impl AdminAuthService {
             }
             None => None,
         };
+        if admin
+            .as_ref()
+            .is_some_and(|admin| account_locked_at(admin, now))
+        {
+            self.record_failure(normalized_username.as_deref(), source_ip, now)?;
+            return Err(Error::RateLimited);
+        }
         let password_hash = admin
             .as_ref()
             .map_or(&self.dummy_password_hash, |admin| &admin.password_hash);
@@ -175,10 +187,6 @@ impl AdminAuthService {
         let totp_step = admin.as_ref().and_then(|admin| {
             totp::verify(&admin.totp_secret, &request.totp, now, admin.last_totp_step)
         });
-
-        if admin.as_ref().is_some_and(account_locked) {
-            return Err(Error::RateLimited);
-        }
         let valid = password_valid
             && totp_step.is_some()
             && admin.as_ref().is_some_and(|admin| !admin.totp_pending);
@@ -213,7 +221,10 @@ impl AdminAuthService {
         if current.totp_pending || current.password_hash != attempted.password_hash {
             return Err(Error::InvalidCredentials);
         }
-        if account_locked(&current) {
+        if account_locked_at(&current, now) {
+            drop(transaction);
+            drop(connection);
+            self.record_failure(Some(&attempted.normalized_username), source_ip, now)?;
             return Err(Error::RateLimited);
         }
         if current.last_totp_step.is_some_and(|last| totp_step <= last) {
@@ -302,6 +313,17 @@ impl AdminAuthService {
         self.record_source(source_ip, now)
     }
 
+    fn try_acquire_login(&self) -> Result<LoginPermit<'_>> {
+        self.in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_IN_FLIGHT_LOGINS).then_some(current + 1)
+            })
+            .map_err(|_| Error::RateLimited)?;
+        Ok(LoginPermit {
+            in_flight: &self.in_flight,
+        })
+    }
+
     fn check_source(&self, source_ip: IpAddr, now: DateTime<Utc>) -> Result<()> {
         let mut limiter = self
             .limiter
@@ -331,6 +353,16 @@ impl AdminAuthService {
     }
 }
 
+struct LoginPermit<'a> {
+    in_flight: &'a AtomicUsize,
+}
+
+impl Drop for LoginPermit<'_> {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn prepare_username(username: &str) -> Result<(String, String)> {
     normalize_username(username).map_err(|_| Error::InvalidUsername)
 }
@@ -349,7 +381,11 @@ fn normalize_username(username: &str) -> std::result::Result<(String, String), (
 }
 
 fn account_locked(admin: &repository::AdminRecord) -> bool {
-    admin.locked_until.is_some_and(|locked| locked > Utc::now())
+    account_locked_at(admin, Utc::now())
+}
+
+fn account_locked_at(admin: &repository::AdminRecord, now: DateTime<Utc>) -> bool {
+    admin.locked_until.is_some_and(|locked| locked > now)
 }
 
 fn random_bytes() -> Result<[u8; 32]> {
@@ -698,5 +734,185 @@ mod repository {
             window_started_at: parse_timestamp(&window_started_at, 10)?,
             locked_until,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::password::{VerificationGate, PASSWORD_VERIFICATIONS, VERIFICATION_GATE};
+    use data_encoding::BASE32;
+    use hmac::{Hmac, Mac};
+    use rusqlite::Connection;
+    use sha1::Sha1;
+    use std::net::Ipv4Addr;
+    use std::sync::{Barrier, Mutex};
+    use std::thread;
+    use std::time::{Duration as StdDuration, Instant};
+    use tempfile::tempdir;
+
+    const NEW_PASSWORD: &str = "new correct horse battery staple";
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    fn code(secret: &str, timestamp: DateTime<Utc>) -> String {
+        let secret = BASE32.decode(secret.as_bytes()).unwrap();
+        let step = u64::try_from(timestamp.timestamp()).unwrap() / 30;
+        let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&secret).unwrap();
+        mac.update(&step.to_be_bytes());
+        let digest = mac.finalize().into_bytes();
+        let offset = usize::from(digest[19] & 0x0f);
+        let binary = (u32::from(digest[offset] & 0x7f) << 24)
+            | (u32::from(digest[offset + 1]) << 16)
+            | (u32::from(digest[offset + 2]) << 8)
+            | u32::from(digest[offset + 3]);
+        format!("{:06}", binary % 1_000_000)
+    }
+
+    fn active_service() -> (tempfile::TempDir, Arc<AdminAuthService>, String) {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("control.db");
+        let db = Arc::new(ControlDb::open(&path).unwrap());
+        db.migrate().unwrap();
+        let service = Arc::new(AdminAuthService::new(db).unwrap());
+        let bootstrap = service.bootstrap_begin("admin").unwrap();
+        let secret = bootstrap.totp_secret.clone();
+        service
+            .bootstrap_confirm(BootstrapConfirmRequest {
+                bootstrap_token: bootstrap.bootstrap_token,
+                password: bootstrap.password,
+                new_password: NEW_PASSWORD.to_owned(),
+                totp: code(&secret, Utc::now()),
+            })
+            .unwrap();
+        (directory, service, secret)
+    }
+
+    fn request(code: &str) -> LoginRequest {
+        LoginRequest {
+            username: "admin".to_owned(),
+            password: NEW_PASSWORD.to_owned(),
+            totp: code.to_owned(),
+        }
+    }
+
+    #[test]
+    fn locked_account_rejects_before_argon2_and_still_records_source_failures() {
+        let _serial = TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (directory, service, secret) = active_service();
+        Connection::open(directory.path().join("control.db"))
+            .unwrap()
+            .execute(
+                "UPDATE admins SET failed_attempts = 5, \
+                 locked_until = '2999-01-01T00:00:00.000000Z' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        PASSWORD_VERIFICATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let source = IpAddr::from(Ipv4Addr::new(192, 0, 2, 40));
+
+        for _ in 0..3 {
+            assert!(matches!(
+                service.login(request(&code(&secret, Utc::now())), source),
+                Err(Error::RateLimited)
+            ));
+        }
+
+        assert_eq!(
+            PASSWORD_VERIFICATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let limiter = service.limiter.lock().unwrap();
+        assert_eq!(limiter.global.failures, 3);
+        assert_eq!(limiter.sources[&source].failures, 3);
+    }
+
+    #[test]
+    fn concurrent_login_burst_admits_16_password_verifications_and_rejects_excess() {
+        let _serial = TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_directory, service, secret) = active_service();
+        let gate = Arc::new(VerificationGate::new());
+        *VERIFICATION_GATE.lock().unwrap() = Some(Arc::clone(&gate));
+        PASSWORD_VERIFICATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let barrier = Arc::new(Barrier::new(16));
+        let login_code = code(&secret, Utc::now() + Duration::seconds(30));
+        let mut workers = Vec::new();
+
+        for index in 0..16_u8 {
+            let service = Arc::clone(&service);
+            let barrier = Arc::clone(&barrier);
+            let login_code = login_code.clone();
+            workers.push(thread::spawn(move || {
+                barrier.wait();
+                let _ = service.login(
+                    request(&login_code),
+                    IpAddr::from(Ipv4Addr::new(10, 1, 0, index + 1)),
+                );
+            }));
+        }
+
+        let started = Instant::now();
+        while gate.entered() < 16 && started.elapsed() < StdDuration::from_secs(5) {
+            thread::sleep(StdDuration::from_millis(5));
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let excess_service = Arc::clone(&service);
+        let excess_code = login_code.clone();
+        let excess = thread::spawn(move || {
+            let result = excess_service.login(
+                request(&excess_code),
+                IpAddr::from(Ipv4Addr::new(10, 1, 0, 100)),
+            );
+            sender
+                .send(matches!(result, Err(Error::RateLimited)))
+                .unwrap();
+        });
+        let rejected = receiver
+            .recv_timeout(StdDuration::from_millis(500))
+            .unwrap_or(false);
+        let entered = gate.entered();
+        gate.release();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        excess.join().unwrap();
+        *VERIFICATION_GATE.lock().unwrap() = None;
+
+        assert!(
+            rejected,
+            "the seventeenth authentication did not fail closed"
+        );
+        assert_eq!(entered, 16);
+        assert_eq!(
+            PASSWORD_VERIFICATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            16
+        );
+    }
+
+    #[test]
+    fn source_window_churn_evicts_the_oldest_entry_at_256_entries() {
+        let now = Utc::now();
+        let mut limiter = AttemptLimiter::new(now);
+        let original = IpAddr::from(Ipv4Addr::new(198, 18, 0, 1));
+
+        for index in 0..=MAX_SOURCE_WINDOWS {
+            let source = IpAddr::from(Ipv4Addr::new(
+                198,
+                18,
+                u8::try_from(index / 250).unwrap(),
+                u8::try_from(index % 250 + 1).unwrap(),
+            ));
+            limiter.record(source, now + Duration::milliseconds(index as i64));
+            limiter.global = AttemptWindow::new(now);
+        }
+
+        assert_eq!(limiter.sources.len(), MAX_SOURCE_WINDOWS);
+        assert!(!limiter.sources.contains_key(&original));
+        assert!(limiter
+            .sources
+            .contains_key(&IpAddr::from(Ipv4Addr::new(198, 18, 1, 7))));
     }
 }

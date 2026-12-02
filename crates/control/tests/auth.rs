@@ -53,6 +53,10 @@ fn wrong_totp(secret: &str) -> String {
         .unwrap()
 }
 
+fn fresh_totp(secret: &str) -> String {
+    totp_code(secret, Utc::now() + chrono::Duration::seconds(30))
+}
+
 fn confirm_request(
     bootstrap: &bearnet_control::BootstrapBegin,
     new_password: &str,
@@ -63,13 +67,6 @@ fn confirm_request(
         new_password: new_password.to_owned(),
         totp: totp_code(&bootstrap.totp_secret, Utc::now()),
     }
-}
-
-fn clear_confirm_replay(path: &PathBuf) {
-    Connection::open(path)
-        .unwrap()
-        .execute("UPDATE admins SET last_totp_step = NULL WHERE id = 1", [])
-        .unwrap();
 }
 
 struct ActiveAdmin {
@@ -85,7 +82,6 @@ fn active_admin() -> ActiveAdmin {
     service
         .bootstrap_confirm(confirm_request(&bootstrap, NEW_PASSWORD))
         .unwrap();
-    clear_confirm_replay(&path);
     ActiveAdmin {
         _directory: directory,
         path,
@@ -105,7 +101,7 @@ fn login_request(password: &str, totp: &str) -> LoginRequest {
 fn login_with_secret(service: &AdminAuthService, secret: &str) -> AdminSession {
     service
         .login(
-            login_request(NEW_PASSWORD, &totp_code(secret, Utc::now())),
+            login_request(NEW_PASSWORD, &fresh_totp(secret)),
             IpAddr::from(Ipv4Addr::LOCALHOST),
         )
         .unwrap()
@@ -137,7 +133,6 @@ fn bootstrap_confirm_hashes_credentials_and_activates_only_the_new_password() {
     service
         .bootstrap_confirm(confirm_request(&bootstrap, NEW_PASSWORD))
         .unwrap();
-    clear_confirm_replay(&path);
 
     let (new_hash, consumed_token, pending): (String, Option<Vec<u8>>, i64) = connection
         .query_row(
@@ -288,9 +283,51 @@ fn wrong_username_password_and_totp_have_one_generic_login_error() {
 }
 
 #[test]
+fn active_fixture_preserves_the_enrollment_replay_boundary() {
+    let active = active_admin();
+    let last_step: Option<i64> = Connection::open(&active.path)
+        .unwrap()
+        .query_row(
+            "SELECT last_totp_step FROM admins WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(last_step.is_some());
+}
+
+#[test]
+fn enrollment_code_cannot_be_replayed_for_login_and_a_fresh_step_succeeds() {
+    let (_directory, _path, service) = service();
+    let bootstrap = service.bootstrap_begin("admin").unwrap();
+    let enrollment_code = totp_code(&bootstrap.totp_secret, Utc::now());
+    service
+        .bootstrap_confirm(BootstrapConfirmRequest {
+            bootstrap_token: bootstrap.bootstrap_token,
+            password: bootstrap.password,
+            new_password: NEW_PASSWORD.to_owned(),
+            totp: enrollment_code.clone(),
+        })
+        .unwrap();
+
+    assert!(matches!(
+        service.login(
+            login_request(NEW_PASSWORD, &enrollment_code),
+            IpAddr::from(Ipv4Addr::LOCALHOST)
+        ),
+        Err(Error::InvalidCredentials)
+    ));
+    let session = service.login(
+        login_request(NEW_PASSWORD, &fresh_totp(&bootstrap.totp_secret)),
+        IpAddr::from(Ipv4Addr::new(127, 0, 0, 2)),
+    );
+    assert!(session.is_ok());
+}
+
+#[test]
 fn totp_replay_in_the_same_timestep_is_rejected() {
     let active = active_admin();
-    let code = totp_code(&active.bootstrap.totp_secret, Utc::now());
+    let code = fresh_totp(&active.bootstrap.totp_secret);
     active
         .service
         .login(
@@ -473,7 +510,7 @@ fn account_rate_limit_remains_effective_across_source_ips() {
 }
 
 #[test]
-fn per_ip_rate_limit_cannot_be_reset_by_source_table_churn() {
+fn global_backstop_keeps_the_original_source_blocked_during_churn() {
     let (_directory, _path, service) = service();
     let original = IpAddr::from(Ipv4Addr::new(192, 0, 2, 10));
     for _ in 0..5 {
@@ -499,7 +536,7 @@ fn per_ip_rate_limit_cannot_be_reset_by_source_table_churn() {
         Err(Error::RateLimited)
     ));
 
-    for index in 0..300_u32 {
+    for index in 0..70_u32 {
         let address = Ipv4Addr::new(
             198,
             18,

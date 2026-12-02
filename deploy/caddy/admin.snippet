@@ -6,6 +6,9 @@
 		reverse_proxy http://127.0.0.1:{$BEARNET_ADMIN_PORT:8443} {
 			lb_retries 0
 			header_up -Proxy-Authorization
+			header_up X-Forwarded-Proto https
+			header_up -X-BearNet-Client-IP
+			header_up X-BearNet-Client-IP {remote_host}
 			header_down Cache-Control no-store
 			header_down Pragma no-cache
 			header_down -Expires

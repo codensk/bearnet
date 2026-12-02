@@ -1,3 +1,3 @@
 pub mod auth;
 
-pub use auth::router;
+pub use auth::{router, router_with_mode, AdminHttpMode};

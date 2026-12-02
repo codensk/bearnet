@@ -16,7 +16,7 @@ use http::{
         CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, REFERRER_POLICY, SET_COOKIE,
         X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
     },
-    HeaderMap, HeaderName, HeaderValue, Request,
+    HeaderMap, HeaderValue, Request,
 };
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
@@ -27,9 +27,19 @@ const CSRF_HEADER: &str = "x-csrf-token";
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
+pub enum AdminHttpMode {
+    ProxyHttps,
+    LoopbackTest,
+}
+
+#[derive(Clone, Copy)]
 struct AuthSource(IpAddr);
 
 pub fn router(service: Arc<AdminAuthService>) -> Router {
+    router_with_mode(service, AdminHttpMode::ProxyHttps)
+}
+
+pub fn router_with_mode(service: Arc<AdminAuthService>, mode: AdminHttpMode) -> Router {
     Router::new()
         .route("/api/v1/auth/bootstrap/begin", post(bootstrap_begin))
         .route("/api/v1/auth/bootstrap/confirm", post(bootstrap_confirm))
@@ -39,7 +49,10 @@ pub fn router(service: Arc<AdminAuthService>) -> Router {
         .fallback(not_found)
         .with_state(service)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn(require_secure_transport))
+        .layer(middleware::from_fn_with_state(
+            mode,
+            require_secure_transport,
+        ))
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -237,7 +250,11 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
     session
 }
 
-async fn require_secure_transport(mut request: Request<Body>, next: Next) -> Response {
+async fn require_secure_transport(
+    State(mode): State<AdminHttpMode>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
     let Some(peer) = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -248,32 +265,31 @@ async fn require_secure_transport(mut request: Request<Body>, next: Next) -> Res
     if !peer.ip().is_loopback() {
         return error_response(StatusCode::FORBIDDEN, "HTTPS required");
     }
-    let forwarded_proto = request
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok());
-    if forwarded_proto.is_some_and(|protocol| protocol != "https") {
-        return error_response(StatusCode::FORBIDDEN, "HTTPS required");
-    }
-    let source_ip = if forwarded_proto == Some("https") {
-        forwarded_source(request.headers()).unwrap_or_else(|| peer.ip())
-    } else {
-        peer.ip()
+    let source_ip = match mode {
+        AdminHttpMode::LoopbackTest => peer.ip(),
+        AdminHttpMode::ProxyHttps => {
+            if single_header(request.headers(), "x-forwarded-proto") != Some("https") {
+                return error_response(StatusCode::FORBIDDEN, "HTTPS required");
+            }
+            let Some(source_ip) = single_header(request.headers(), "x-bearnet-client-ip")
+                .and_then(|value| value.parse().ok())
+            else {
+                return error_response(StatusCode::FORBIDDEN, "HTTPS required");
+            };
+            source_ip
+        }
     };
     request.extensions_mut().insert(AuthSource(source_ip));
     next.run(request).await
 }
 
-fn forwarded_source(headers: &HeaderMap) -> Option<IpAddr> {
-    headers
-        .get(HeaderName::from_static("x-forwarded-for"))?
-        .to_str()
-        .ok()?
-        .split(',')
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(value)
 }
 
 async fn security_headers(request: Request<Body>, next: Next) -> Response {
