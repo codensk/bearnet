@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 argon2 = "0.5"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 bearnet-protocol = { path = "../protocol" }
 bearnet-control-client = { path = "../control-client" }

@@ -3,6 +3,7 @@ use crate::{
     metrics::{Metrics, ServerMetrics},
     session_table::{SessionTable, SessionTableError},
 };
+use bearnet_control_client::{DataPlaneEventCounters, SessionTransport};
 use bearnet_protocol::{
     CookiePolicy, DataFrame, HandshakeOutput, IdentityKeyPair, ProfileId, SessionEvent, SessionId,
     SessionLimits,
@@ -28,6 +29,8 @@ pub struct Forwarder {
     tun_sink: mpsc::Sender<Vec<u8>>,
     udp_sink: mpsc::Sender<OutboundDatagram>,
     control: Arc<Mutex<()>>,
+    transport: SessionTransport,
+    metrics_source_id: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,11 +48,22 @@ pub type ForwarderParts = (
 
 impl Forwarder {
     pub fn new(config: ServerConfig) -> Result<ForwarderParts, ConfigError> {
+        Self::new_with_transport(config, SessionTransport::Udp)
+    }
+
+    pub(crate) fn new_with_transport(
+        config: ServerConfig,
+        transport: SessionTransport,
+    ) -> Result<ForwarderParts, ConfigError> {
         config.validate()?;
         let (tun_sink, tun_rx) = mpsc::channel(config.queue_capacity.get());
         let (udp_sink, udp_rx) = mpsc::channel(config.queue_capacity.get());
         let table = match &config.control {
-            Some(control) => SessionTable::with_control(config.shard_count, control.clone()),
+            Some(control) => SessionTable::with_control_and_transport(
+                config.shard_count,
+                control.clone(),
+                transport,
+            ),
             None => SessionTable::new(config.shard_count),
         };
         let forwarder = Self {
@@ -62,6 +76,8 @@ impl Forwarder {
             tun_sink,
             udp_sink,
             control: Arc::new(Mutex::new(())),
+            transport,
+            metrics_source_id: uuid::Uuid::new_v4(),
         };
         Ok((forwarder, tun_rx, udp_rx))
     }
@@ -127,6 +143,28 @@ impl Forwarder {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub(crate) fn record_handshake_error(&self) {
+        self.metrics
+            .shard(0)
+            .handshake_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) async fn report_event_metrics(&self) {
+        let Some(client) = self.table.control_client() else {
+            return;
+        };
+        let metrics = self.metrics.refresh();
+        let _ = client
+            .report_events(DataPlaneEventCounters {
+                source_id: self.metrics_source_id,
+                transport: self.transport,
+                reconnects: metrics.reconnects,
+                handshake_errors: metrics.handshake_errors,
+            })
+            .await;
+    }
+
     pub(crate) fn queue_response(&self, shard: usize, peer: SocketAddr, bytes: Vec<u8>) {
         let response = OutboundDatagram {
             peer,
@@ -155,9 +193,28 @@ impl Forwarder {
             .filter(|profile| profile.public_key == output.client_public_key)
             .cloned()
             .ok_or(SessionTableError::Revoked)?;
-        self.table
+        let reconnect = self.table.active_session_id(profile_id).await.is_some();
+        let result = self
+            .table
             .accept(output, peer, profile.tunnel_ips, self.session_limits, now)
-            .await
+            .await;
+        let counters = self.metrics.shard(0);
+        match result {
+            Ok(session_id) => {
+                if reconnect {
+                    counters
+                        .reconnects
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(session_id)
+            }
+            Err(error) => {
+                counters
+                    .handshake_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(error)
+            }
+        }
     }
 
     pub async fn apply_public_config(&self, public: PublicConfig) -> Result<(), ConfigError> {

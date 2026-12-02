@@ -13,6 +13,6 @@ pub use runtime::{RuntimeReloadError, ServerRuntimeReloader};
 pub use session_table::{SessionTable, SessionTableError};
 pub use tun::{IpDevice, TunDevice};
 pub use udp::{
-    run, run_with_device, run_with_socket, run_with_socket_and_sender, DatagramSender, Result,
-    ServerError,
+    run, run_relay_with_socket, run_with_device, run_with_socket, run_with_socket_and_sender,
+    DatagramSender, Result, ServerError,
 };

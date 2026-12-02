@@ -11,12 +11,13 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const PROFILES_MIGRATION: &str = include_str!("../migrations/0002_profiles.sql");
 const RUNTIME_OUTBOX_MIGRATION: &str = include_str!("../migrations/0003_runtime_outbox.sql");
 const AUTHORIZATION_MIGRATION: &str = include_str!("../migrations/0004_authorization.sql");
 const SESSION_LEASES_MIGRATION: &str = include_str!("../migrations/0005_session_leases.sql");
+const METRICS_MIGRATION: &str = include_str!("../migrations/0006_metrics.sql");
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECT_USER: &str = "SELECT id, name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at FROM users";
 
@@ -56,29 +57,38 @@ impl ControlDb {
                 transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 5;")?;
+                transaction.execute_batch(METRICS_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 6;")?;
             }
             1 => {
                 transaction.execute_batch(PROFILES_MIGRATION)?;
                 transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 5;")?;
+                transaction.execute_batch(METRICS_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 6;")?;
             }
             2 => {
                 transaction.execute_batch(RUNTIME_OUTBOX_MIGRATION)?;
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 5;")?;
+                transaction.execute_batch(METRICS_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 6;")?;
             }
             3 => {
                 transaction.execute_batch(AUTHORIZATION_MIGRATION)?;
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 5;")?;
+                transaction.execute_batch(METRICS_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 6;")?;
             }
             4 => {
                 transaction.execute_batch(SESSION_LEASES_MIGRATION)?;
-                transaction.execute_batch("PRAGMA user_version = 5;")?;
+                transaction.execute_batch(METRICS_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 6;")?;
+            }
+            5 => {
+                transaction.execute_batch(METRICS_MIGRATION)?;
+                transaction.execute_batch("PRAGMA user_version = 6;")?;
             }
             SCHEMA_VERSION => {}
             version => return Err(Error::UnsupportedSchemaVersion(version)),

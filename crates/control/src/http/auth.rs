@@ -191,11 +191,11 @@ fn auth_error(error: Error) -> Response {
     }
 }
 
-fn error_response(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     json_response(status, &serde_json::json!({ "error": message }))
 }
 
-fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
+pub(crate) fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
     match serde_json::to_vec(value) {
         Ok(body) => {
             let mut response = Response::new(Body::from(body));
@@ -233,7 +233,7 @@ fn session_cookie(
     .map_err(|_| Error::AuthenticationCryptography)
 }
 
-fn cookie_value(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn cookie_value(headers: &HeaderMap) -> Option<String> {
     let mut session = None;
     for header in headers.get_all(COOKIE) {
         let header = header.to_str().ok()?;
@@ -250,7 +250,7 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
     session
 }
 
-async fn require_secure_transport(
+pub(crate) async fn require_secure_transport(
     State(mode): State<AdminHttpMode>,
     mut request: Request<Body>,
     next: Next,
@@ -292,7 +292,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     Some(value)
 }
 
-async fn security_headers(request: Request<Body>, next: Next) -> Response {
+pub(crate) async fn security_headers(request: Request<Body>, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

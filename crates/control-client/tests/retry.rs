@@ -91,6 +91,7 @@ fn open() -> OpenSession {
     OpenSession {
         profile_id: ProfileId(Uuid::new_v4()),
         request_id: Uuid::new_v4(),
+        transport: bearnet_control_client::SessionTransport::Udp,
     }
 }
 

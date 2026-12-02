@@ -16,6 +16,8 @@ pub struct ServerMetrics {
     pub keepalives_in: u64,
     pub keepalives_out: u64,
     pub revoked_sessions: u64,
+    pub reconnects: u64,
+    pub handshake_errors: u64,
 }
 
 #[derive(Default)]
@@ -34,6 +36,8 @@ pub(crate) struct Counters {
     pub keepalives_in: AtomicU64,
     pub keepalives_out: AtomicU64,
     pub revoked_sessions: AtomicU64,
+    pub reconnects: AtomicU64,
+    pub handshake_errors: AtomicU64,
 }
 
 pub(crate) struct ShardMetrics {
@@ -82,6 +86,8 @@ impl Metrics {
                 total.keepalives_in += counters.keepalives_in.load(Ordering::Relaxed);
                 total.keepalives_out += counters.keepalives_out.load(Ordering::Relaxed);
                 total.revoked_sessions += counters.revoked_sessions.load(Ordering::Relaxed);
+                total.reconnects += counters.reconnects.load(Ordering::Relaxed);
+                total.handshake_errors += counters.handshake_errors.load(Ordering::Relaxed);
                 total
             });
         self.aggregated
@@ -126,6 +132,12 @@ impl Metrics {
         self.aggregated
             .revoked_sessions
             .store(snapshot.revoked_sessions, Ordering::Relaxed);
+        self.aggregated
+            .reconnects
+            .store(snapshot.reconnects, Ordering::Relaxed);
+        self.aggregated
+            .handshake_errors
+            .store(snapshot.handshake_errors, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> ServerMetrics {
@@ -147,6 +159,8 @@ impl Metrics {
             keepalives_in: self.aggregated.keepalives_in.load(Ordering::Relaxed),
             keepalives_out: self.aggregated.keepalives_out.load(Ordering::Relaxed),
             revoked_sessions: self.aggregated.revoked_sessions.load(Ordering::Relaxed),
+            reconnects: self.aggregated.reconnects.load(Ordering::Relaxed),
+            handshake_errors: self.aggregated.handshake_errors.load(Ordering::Relaxed),
         }
     }
 

@@ -1,5 +1,6 @@
 use crate::{
-    AuthorizationDecision, AuthorizationService, ControlSessionId, Error, Heartbeat, OpenSession,
+    AuthorizationDecision, AuthorizationService, ControlSessionId, DataPlaneEventCounters, Error,
+    Heartbeat, OpenSession, SessionTransport,
 };
 use axum::{
     body::Body,
@@ -33,6 +34,7 @@ pub fn router(service: Arc<AuthorizationService>, service_token: String) -> Rout
         .route("/internal/v1/sessions/open", post(open))
         .route("/internal/v1/sessions/{id}/heartbeat", post(heartbeat))
         .route("/internal/v1/sessions/{id}/close", post(close))
+        .route("/internal/v1/metrics/events", post(events))
         .fallback(not_found)
         .with_state(service)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -78,6 +80,7 @@ fn valid_token(headers: &HeaderMap, expected: &ServiceToken) -> bool {
 struct OpenBody {
     profile_id: Uuid,
     request_id: Uuid,
+    transport: SessionTransport,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +102,7 @@ async fn open(
     match service.open(OpenSession {
         profile_id: ProfileId(body.profile_id),
         request_id: body.request_id,
+        transport: body.transport,
     }) {
         Ok(decision) => decision_response(decision),
         Err(error) => control_error(error),
@@ -151,6 +155,20 @@ fn heartbeat_request(id: &str, body: HeartbeatBody) -> crate::Result<Heartbeat> 
         ip_bytes_in_delta: body.ip_bytes_in_delta,
         ip_bytes_out_delta: body.ip_bytes_out_delta,
     })
+}
+
+async fn events(
+    State(service): State<Arc<AuthorizationService>>,
+    payload: Result<Json<DataPlaneEventCounters>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(body) = match payload {
+        Ok(body) => body,
+        Err(rejection) => return json_rejection(rejection),
+    };
+    match service.record_events(body) {
+        Ok(()) => empty_response(StatusCode::NO_CONTENT),
+        Err(error) => control_error(error),
+    }
 }
 
 async fn not_found() -> Response {

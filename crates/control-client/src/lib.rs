@@ -19,10 +19,44 @@ pub struct UserId(pub Uuid);
 #[serde(transparent)]
 pub struct ControlSessionId(pub Uuid);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionTransport {
+    Udp,
+    Https,
+}
+
+impl SessionTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Https => "https",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "udp" => Some(Self::Udp),
+            "https" => Some(Self::Https),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenSession {
     pub profile_id: ProfileId,
     pub request_id: Uuid,
+    pub transport: SessionTransport,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataPlaneEventCounters {
+    pub source_id: Uuid,
+    pub transport: SessionTransport,
+    pub reconnects: u64,
+    pub handshake_errors: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,13 +203,27 @@ impl ControlClient {
         struct WireOpen {
             profile_id: Uuid,
             request_id: Uuid,
+            transport: SessionTransport,
         }
         let body = WireOpen {
             profile_id: request.profile_id.0,
             request_id: request.request_id,
+            transport: request.transport,
         };
         let response = self.post("internal/v1/sessions/open", &body).await?;
         decode_decision(response).await
+    }
+
+    pub async fn report_events(
+        &self,
+        counters: DataPlaneEventCounters,
+    ) -> Result<(), ControlClientError> {
+        let response = self.post("internal/v1/metrics/events", &counters).await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(ControlClientError::InvalidResponse)
+        }
     }
 
     pub async fn heartbeat(

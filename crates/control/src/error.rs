@@ -26,6 +26,12 @@ pub enum Error {
     ControlSessionNotFound,
     #[error("control session is already closed")]
     ControlSessionClosed,
+    #[error("metric range is invalid")]
+    InvalidMetricRange,
+    #[error("pagination must use page >= 1 and page_size from 1 to 100")]
+    InvalidPagination,
+    #[error("retention days must be nonzero and representable")]
+    InvalidRetention,
     #[error("administrator username must use 1 to 64 ASCII letters, digits, '.', '_' or '-'")]
     InvalidUsername,
     #[error("admin bootstrap is not available")]

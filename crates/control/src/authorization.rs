@@ -1,6 +1,7 @@
 use crate::{
     db::{format_timestamp, parse_timestamp, query_user},
-    ControlDb, ControlSessionId, Error, Result, User, UserId,
+    ControlDb, ControlSessionId, DataPlaneEventCounters, Error, EventCounters, MetricsService,
+    Result, User, UserId,
 };
 use bearnet_control_client::{AuthorizationDecision, DenyReason, Heartbeat, OpenSession};
 use bearnet_protocol::ProfileId;
@@ -14,6 +15,7 @@ const CONTROL_SESSION_LEASE_SECONDS: i64 = 20;
 #[derive(Clone)]
 pub struct AuthorizationService {
     db: Arc<ControlDb>,
+    metrics: MetricsService,
 }
 
 struct StoredSession {
@@ -33,7 +35,18 @@ struct AccountingReceipt {
 
 impl AuthorizationService {
     pub fn new(db: Arc<ControlDb>) -> Self {
-        Self { db }
+        let metrics = MetricsService::new(Arc::clone(&db));
+        Self { db, metrics }
+    }
+
+    pub fn record_events(&self, counters: DataPlaneEventCounters) -> Result<()> {
+        self.metrics.record_events(EventCounters {
+            source_id: counters.source_id,
+            transport: counters.transport,
+            observed_at: Utc::now(),
+            reconnects: counters.reconnects,
+            handshake_errors: counters.handshake_errors,
+        })
     }
 
     pub fn open(&self, request: OpenSession) -> Result<AuthorizationDecision> {
@@ -41,24 +54,28 @@ impl AuthorizationService {
         let now = Utc::now();
         let mut connection = self.db.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some((profile_id, user_id, control_session_id, closed_at, termination)) = transaction
-            .query_row(
-                "SELECT profile_id, user_id, id, closed_at, termination \
+        if let Some((profile_id, user_id, control_session_id, closed_at, termination, transport)) =
+            transaction
+                .query_row(
+                    "SELECT profile_id, user_id, id, closed_at, termination, transport \
                  FROM control_sessions WHERE open_request_id = ?1",
-                [request.request_id.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
-            .optional()?
+                    [request.request_id.to_string()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .optional()?
         {
-            if profile_id != request.profile_id.0.to_string() {
+            if profile_id != request.profile_id.0.to_string()
+                || transport != request.transport.as_str()
+            {
                 return Err(Error::ControlRequestConflict);
             }
             if closed_at.is_some() {
@@ -104,8 +121,8 @@ impl AuthorizationService {
         let control_session_id = ControlSessionId(Uuid::new_v4());
         transaction.execute(
             "INSERT INTO control_sessions (\
-                id, open_request_id, profile_id, user_id, started_at, last_heartbeat_at, ip_bytes_in, ip_bytes_out\
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
+                id, open_request_id, profile_id, user_id, started_at, last_heartbeat_at, ip_bytes_in, ip_bytes_out, transport\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7)",
             params![
                 control_session_id.0.to_string(),
                 request.request_id.to_string(),
@@ -113,6 +130,7 @@ impl AuthorizationService {
                 user_id.0.to_string(),
                 format_timestamp(now),
                 format_timestamp(now),
+                request.transport.as_str(),
             ],
         )?;
         transaction.commit()?;

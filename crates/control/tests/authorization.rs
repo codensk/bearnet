@@ -69,6 +69,7 @@ fn open(profile_id: ProfileId) -> OpenSession {
     OpenSession {
         profile_id,
         request_id: Uuid::new_v4(),
+        transport: bearnet_control::SessionTransport::Udp,
     }
 }
 
@@ -480,7 +481,8 @@ async fn internal_api_requires_a_loopback_peer_and_the_service_token() {
     let profile = fixture.profiles.create(fixture.user_id).unwrap().profile;
     let authorization = Arc::new(AuthorizationService::new(Arc::clone(&fixture.db)));
     let app = internal_api::router(authorization, TOKEN.to_owned());
-    let body = json!({"profile_id": profile.id.0, "request_id": Uuid::new_v4()});
+    let body =
+        json!({"profile_id": profile.id.0, "request_id": Uuid::new_v4(), "transport": "udp"});
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
     let public = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 12345));
 

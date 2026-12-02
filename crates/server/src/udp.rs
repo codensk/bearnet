@@ -3,6 +3,7 @@ use crate::{
     forwarder::{Forwarder, OutboundDatagram},
     tun::{IpDevice, TunDevice},
 };
+use bearnet_control_client::SessionTransport;
 use bearnet_protocol::{
     ClientHello, CookieIssuer, DataFrame, HandshakeOutput, HandshakeStep, IdentityKeyPair,
     ServerHandshake, ServerHello, COOKIE_ROTATION_INTERVAL,
@@ -164,9 +165,36 @@ pub async fn run_with_socket<D: IpDevice>(
     device: D,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    run_with_socket_transport(config, socket, device, shutdown, SessionTransport::Udp).await
+}
+
+pub async fn run_relay_with_socket<D: IpDevice>(
+    config: ServerConfig,
+    socket: UdpSocket,
+    device: D,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    run_with_socket_transport(config, socket, device, shutdown, SessionTransport::Https).await
+}
+
+async fn run_with_socket_transport<D: IpDevice>(
+    config: ServerConfig,
+    socket: UdpSocket,
+    device: D,
+    shutdown: CancellationToken,
+    transport: SessionTransport,
+) -> Result<()> {
     config.validate()?;
     let socket = Arc::new(socket);
-    run_with_socket_and_sender(config, Arc::clone(&socket), device, socket, shutdown).await
+    run_with_socket_and_sender_transport(
+        config,
+        Arc::clone(&socket),
+        device,
+        socket,
+        shutdown,
+        transport,
+    )
+    .await
 }
 
 pub async fn run_with_socket_and_sender<D: IpDevice, S: DatagramSender>(
@@ -176,10 +204,29 @@ pub async fn run_with_socket_and_sender<D: IpDevice, S: DatagramSender>(
     sender: Arc<S>,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    run_with_socket_and_sender_transport(
+        config,
+        socket,
+        device,
+        sender,
+        shutdown,
+        SessionTransport::Udp,
+    )
+    .await
+}
+
+async fn run_with_socket_and_sender_transport<D: IpDevice, S: DatagramSender>(
+    config: ServerConfig,
+    socket: Arc<UdpSocket>,
+    device: D,
+    sender: Arc<S>,
+    shutdown: CancellationToken,
+    transport: SessionTransport,
+) -> Result<()> {
     config.validate()?;
     let queue_capacity = config.queue_capacity.get();
     let shard_count = config.shard_count.get();
-    let (forwarder, tun_packets, udp_packets) = Forwarder::new(config)?;
+    let (forwarder, tun_packets, udp_packets) = Forwarder::new_with_transport(config, transport)?;
     let device = Arc::new(device);
     let worker_shutdown = shutdown.child_token();
     let (shard_senders, shard_receivers): (Vec<_>, Vec<_>) = (0..shard_count)
@@ -398,6 +445,7 @@ fn handle_handshake(
                 cookie,
                 std::time::SystemTime::now(),
             ) else {
+                context.forwarder.record_handshake_error();
                 return;
             };
             Some(cookie)
@@ -411,7 +459,10 @@ fn handle_handshake(
     };
     let step = match handshake.accept_from(source, message, &registry, verified) {
         Ok(step) => step,
-        Err(_) => return,
+        Err(_) => {
+            context.forwarder.record_handshake_error();
+            return;
+        }
     };
     match step {
         HandshakeStep::CookieRequired {
@@ -582,7 +633,10 @@ async fn run_control_worker(forwarder: Forwarder, shutdown: CancellationToken) -
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break Ok(()),
-            _ = interval.tick() => forwarder.sync_control().await,
+            _ = interval.tick() => {
+                forwarder.sync_control().await;
+                forwarder.report_event_metrics().await;
+            }
         }
     }
 }

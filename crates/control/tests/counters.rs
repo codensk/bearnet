@@ -85,6 +85,7 @@ fn open(profile_id: ProfileId) -> OpenSession {
     OpenSession {
         profile_id,
         request_id: Uuid::new_v4(),
+        transport: bearnet_control::SessionTransport::Udp,
     }
 }
 
@@ -768,6 +769,7 @@ fn json_open(body: &Value) -> OpenSession {
     OpenSession {
         profile_id: ProfileId(Uuid::parse_str(body["profile_id"].as_str().unwrap()).unwrap()),
         request_id: Uuid::parse_str(body["request_id"].as_str().unwrap()).unwrap(),
+        transport: serde_json::from_value(body["transport"].clone()).unwrap(),
     }
 }
 

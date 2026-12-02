@@ -1,5 +1,6 @@
 use bearnet_control_client::{
     AuthorizationDecision, ControlClient, ControlSessionId, DenyReason, Heartbeat, OpenSession,
+    SessionTransport,
 };
 use bearnet_protocol::{
     HandshakeOutput, ProfileId, Session, SessionError, SessionId, SessionLimits,
@@ -33,6 +34,7 @@ struct Inner {
     profiles: RwLock<HashMap<ProfileId, Arc<SessionEntry>>>,
     lifecycle: Mutex<()>,
     client: Option<ControlClient>,
+    transport: SessionTransport,
 }
 
 struct Shard {
@@ -163,14 +165,26 @@ impl From<DenyReason> for SessionTableError {
 
 impl SessionTable {
     pub fn new(shard_count: std::num::NonZeroUsize) -> Self {
-        Self::new_inner(shard_count, None)
+        Self::new_inner(shard_count, None, SessionTransport::Udp)
     }
 
     pub fn with_control(shard_count: std::num::NonZeroUsize, client: ControlClient) -> Self {
-        Self::new_inner(shard_count, Some(client))
+        Self::new_inner(shard_count, Some(client), SessionTransport::Udp)
     }
 
-    fn new_inner(shard_count: std::num::NonZeroUsize, client: Option<ControlClient>) -> Self {
+    pub(crate) fn with_control_and_transport(
+        shard_count: std::num::NonZeroUsize,
+        client: ControlClient,
+        transport: SessionTransport,
+    ) -> Self {
+        Self::new_inner(shard_count, Some(client), transport)
+    }
+
+    fn new_inner(
+        shard_count: std::num::NonZeroUsize,
+        client: Option<ControlClient>,
+        transport: SessionTransport,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 shards: (0..shard_count.get())
@@ -183,12 +197,17 @@ impl SessionTable {
                 profiles: RwLock::new(HashMap::new()),
                 lifecycle: Mutex::new(()),
                 client,
+                transport,
             }),
         }
     }
 
     pub fn shard_count(&self) -> usize {
         self.inner.shards.len()
+    }
+
+    pub(crate) fn control_client(&self) -> Option<ControlClient> {
+        self.inner.client.clone()
     }
 
     pub fn shard_index(&self, session_id: SessionId) -> usize {
@@ -265,6 +284,7 @@ impl SessionTable {
                     .open(OpenSession {
                         profile_id,
                         request_id: Uuid::new_v4(),
+                        transport: self.inner.transport,
                     })
                     .await
                     .map_err(|_| SessionTableError::ControlUnavailable)?;
