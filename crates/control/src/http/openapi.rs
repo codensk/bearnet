@@ -1,6 +1,6 @@
 use super::{json_ok, AdminServices};
 use axum::{http::StatusCode, response::Response, routing::get, Router};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub(super) fn router() -> Router<AdminServices> {
     Router::new().route("/api/v1/openapi.json", get(document))
@@ -10,117 +10,544 @@ async fn document() -> Response {
     json_ok(StatusCode::OK, &openapi())
 }
 
+#[derive(Clone, Copy)]
+enum Access {
+    Admin,
+    LegacyAdmin,
+    Mutation,
+    Service,
+}
+
+struct OperationSpec {
+    path: &'static str,
+    method: &'static str,
+    success: Option<&'static str>,
+    response_schema: Option<&'static str>,
+    request_schema: Option<&'static str>,
+    access: Access,
+    errors: &'static [&'static str],
+}
+
 fn openapi() -> Value {
-    let cookie = json!([{"cookieAuth": []}]);
-    let mutation = json!([{"cookieAuth": [], "csrfToken": []}]);
-    let mut paths = serde_json::Map::new();
-    for (path, methods) in [
-        ("/api/v1/users", &[("get", false), ("post", true)][..]),
-        (
-            "/api/v1/users/{id}",
-            &[("get", false), ("put", true), ("delete", true)][..],
-        ),
-        ("/api/v1/users/{id}/disable", &[("post", true)][..]),
-        ("/api/v1/users/{id}/reset-quota", &[("post", true)][..]),
-        ("/api/v1/profiles", &[("get", false), ("post", true)][..]),
-        (
-            "/api/v1/profiles/{id}",
-            &[("get", false), ("delete", true)][..],
-        ),
-        ("/api/v1/profiles/{id}/reissue", &[("post", true)][..]),
-        ("/api/v1/profiles/{id}/download", &[("get", false)][..]),
-        ("/api/v1/settings", &[("get", false), ("put", true)][..]),
-        ("/api/v1/audit", &[("get", false)][..]),
-        ("/api/v1/backup", &[("post", true)][..]),
-        ("/api/v1/backup/restore", &[("post", true)][..]),
-        ("/api/v1/maintenance/status", &[("get", false)][..]),
-        ("/api/v1/maintenance/check-update", &[("get", false)][..]),
-        ("/api/v1/maintenance/apply-update", &[("post", true)][..]),
-        ("/api/v1/maintenance/rollback", &[("post", true)][..]),
-        ("/api/v1/metrics/summary", &[("get", false)][..]),
-        ("/api/v1/metrics/timeseries", &[("get", false)][..]),
-        ("/api/v1/sessions", &[("get", false)][..]),
-        ("/api/v1/auth/session", &[("get", false)][..]),
-        ("/api/v1/auth/logout", &[("post", true)][..]),
-    ] {
-        let mut operations = serde_json::Map::new();
-        for (method, is_mutation) in methods {
-            let mut operation = json!({
-                "responses": {
-                    "200": {"description": "Успешный ответ"},
-                    "401": {"description": "Требуется административная сессия", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}},
-                    "403": {"description": "CSRF или HTTPS не прошёл проверку"}
-                },
-                "security": if *is_mutation { mutation.clone() } else { cookie.clone() },
-            });
-            if path.contains("{id}") {
-                operation["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]);
-            }
-            if *is_mutation {
-                operation["requestBody"] = json!({"required": path != "/api/v1/auth/logout" && !(*method == "delete"), "content": {"application/json": {}}});
-            }
-            match (path, *method) {
-                ("/api/v1/auth/session", _) | ("/api/v1/auth/logout", _) => {
-                    operation["responses"]["401"]["content"]["application/json"]["schema"]
-                        ["$ref"] = Value::String("#/components/schemas/LegacyAuthError".to_owned());
-                }
-                ("/api/v1/profiles/{id}/download", _) => {
-                    operation["responses"]["410"] = json!({"description":"Секрет был доступен только в исходном create/reissue ответе","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ApiError"},"example":{"code":"profile_secret_unavailable","message":"Секрет профиля выдаётся только один раз при создании или перевыпуске"}}}});
-                }
-                ("/api/v1/backup", _) | ("/api/v1/backup/restore", _) => {
-                    operation["responses"]["501"] = json!({"description":"Age backup/restore ещё не реализован","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ApiError"},"example":{"code":"backup_unavailable","message":"Резервное копирование недоступно"}}}});
-                }
-                (path, _) if path.starts_with("/api/v1/maintenance/") => {
-                    operation["responses"]["503"] = json!({"description":"Root-only helper недоступен; операция не выполнена","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ApiError"}}}});
-                }
-                ("/api/v1/settings", "put") => {
-                    operation["requestBody"]["content"]["application/json"]["example"] = json!({"expected_revision":1,"settings":{"admin_port":9443,"mtu":1420,"retention_days":30}});
-                    operation["responses"]["409"] =
-                        json!({"description":"Занятый порт или устаревший expected_revision"});
-                    operation["responses"]["503"] = json!({"description":"Typed helper недоступен; активная revision сохранена"});
-                }
-                _ => {}
-            }
-            operations.insert((*method).to_owned(), operation);
-        }
-        paths.insert(path.to_owned(), Value::Object(operations));
+    let mut paths = Map::new();
+    for spec in operation_specs() {
+        let operation = operation(&spec);
+        paths
+            .entry(spec.path.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .expect("path map is an object")
+            .insert(spec.method.to_owned(), operation);
     }
     paths.insert(
         "/api/v1/auth/login".to_owned(),
-        json!({"post": {"security": [], "requestBody": {"required": true, "content": {"application/json": {"example": {"username":"admin","password":"<password>","totp":"123456"}}}}, "responses": {"200": {"description":"Сессия создана; Secure HttpOnly cookie установлен"}, "401": {"description":"Общая ошибка аутентификации", "content":{"application/json":{"schema":{"$ref":"#/components/schemas/LegacyAuthError"}}}}}}}),
+        legacy_operation(
+            "200",
+            Some("SessionInfo"),
+            Some("LegacyLoginRequest"),
+            &["401"],
+        ),
     );
     paths.insert(
         "/api/v1/auth/bootstrap/begin".to_owned(),
-        json!({"post": {"security": [], "responses": {"201":{"description":"Одноразовые bootstrap-данные выданы"},"409":{"description":"Bootstrap недоступен"}}}}),
+        legacy_operation(
+            "201",
+            Some("BootstrapBegin"),
+            Some("BootstrapBeginRequest"),
+            &["409"],
+        ),
     );
     paths.insert(
         "/api/v1/auth/bootstrap/confirm".to_owned(),
-        json!({"post": {"security": [], "responses": {"204":{"description":"Пароль изменён и TOTP подтверждён"},"401":{"description":"Подтверждение не выполнено"}}}}),
+        legacy_operation("204", None, Some("BootstrapConfirmRequest"), &["401"]),
     );
-    for path in [
-        "/internal/v1/sessions/open",
-        "/internal/v1/sessions/{id}/heartbeat",
-        "/internal/v1/sessions/{id}/close",
-        "/internal/v1/metrics/events",
-    ] {
-        paths.insert(path.to_owned(), json!({"post": {"x-loopback-only": true, "security": [{"serviceToken": []}], "responses": {"401":{"description":"Требуется loopback peer и отдельный service bearer token"}}}}));
-    }
+    paths.insert(
+        "/api/v1/auth/session".to_owned(),
+        json!({"get": authenticated_legacy_operation("get", "200", Some("SessionInfo"), None, &["401"])}),
+    );
+    paths.insert(
+        "/api/v1/auth/logout".to_owned(),
+        json!({"post": authenticated_legacy_operation("post", "204", None, None, &["401", "403"])}),
+    );
     json!({
         "openapi": "3.0.3",
         "info": {"title": "BearNet Control Plane", "version": "1"},
         "paths": paths,
-        "components": {
-            "securitySchemes": {
-                "cookieAuth": {"type":"apiKey","in":"cookie","name":"bearnet_admin_session"},
-                "csrfToken": {"type":"apiKey","in":"header","name":"X-CSRF-Token"},
-                "serviceToken": {"type":"http","scheme":"bearer"}
-            },
-            "schemas": {
-                "ApiError": {"type":"object","required":["code","message"],"properties":{"code":{"type":"string"},"message":{"type":"string"}},"example":{"code":"invalid_csrf","message":"Проверка CSRF не пройдена"}},
-                "LegacyAuthError": {"type":"object","required":["error"],"properties":{"error":{"type":"string"}},"example":{"error":"authentication failed"}},
-                "OneTimeProfileDownload": {"type":"object","required":["filename","contents"],"properties":{"filename":{"type":"string","example":"00000000-0000-0000-0000-000000000000.bearnet"},"contents":{"type":"string","description":"Flat .bearnet v1 JSON; returned only by create/reissue, never persisted or available to later GETs"}}},
-                "AuditEvent": {"type":"object","properties":{"actor":{"type":"string"},"action":{"type":"string"},"entity_id":{"type":"string","nullable":true,"format":"uuid"},"metadata":{"type":"object","description":"Allowlisted revision or changed-field names only; no bodies, secrets, cookies or source IP"}}}
-            }
+        "components": components(),
+    })
+}
+
+fn operation_specs() -> Vec<OperationSpec> {
+    use Access::{Admin, LegacyAdmin, Mutation, Service};
+    vec![
+        OperationSpec {
+            path: "/api/v1/users",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("UserListResponse"),
+            request_schema: None,
+            access: Admin,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/api/v1/users",
+            method: "post",
+            success: Some("201"),
+            response_schema: Some("UserResponse"),
+            request_schema: Some("UserInput"),
+            access: Mutation,
+            errors: &["409"],
+        },
+        OperationSpec {
+            path: "/api/v1/users/{id}",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("UserResponse"),
+            request_schema: None,
+            access: Admin,
+            errors: &["404"],
+        },
+        OperationSpec {
+            path: "/api/v1/users/{id}",
+            method: "put",
+            success: Some("200"),
+            response_schema: Some("UserResponse"),
+            request_schema: Some("UserInput"),
+            access: Mutation,
+            errors: &["404", "409"],
+        },
+        OperationSpec {
+            path: "/api/v1/users/{id}",
+            method: "delete",
+            success: Some("204"),
+            response_schema: None,
+            request_schema: None,
+            access: Mutation,
+            errors: &["404"],
+        },
+        OperationSpec {
+            path: "/api/v1/users/{id}/disable",
+            method: "post",
+            success: Some("204"),
+            response_schema: None,
+            request_schema: Some("EmptyObject"),
+            access: Mutation,
+            errors: &["404"],
+        },
+        OperationSpec {
+            path: "/api/v1/users/{id}/reset-quota",
+            method: "post",
+            success: Some("204"),
+            response_schema: None,
+            request_schema: Some("EmptyObject"),
+            access: Mutation,
+            errors: &["404"],
+        },
+        OperationSpec {
+            path: "/api/v1/profiles",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("ProfileListResponse"),
+            request_schema: None,
+            access: Admin,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/api/v1/profiles",
+            method: "post",
+            success: Some("201"),
+            response_schema: Some("IssuedProfileResponse"),
+            request_schema: Some("ProfileCreateRequest"),
+            access: Mutation,
+            errors: &["404", "409"],
+        },
+        OperationSpec {
+            path: "/api/v1/profiles/{id}",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("ProfileResponse"),
+            request_schema: None,
+            access: Admin,
+            errors: &["404"],
+        },
+        OperationSpec {
+            path: "/api/v1/profiles/{id}",
+            method: "delete",
+            success: Some("204"),
+            response_schema: None,
+            request_schema: None,
+            access: Mutation,
+            errors: &["404", "409"],
+        },
+        OperationSpec {
+            path: "/api/v1/profiles/{id}/reissue",
+            method: "post",
+            success: Some("200"),
+            response_schema: Some("IssuedProfileResponse"),
+            request_schema: Some("EmptyObject"),
+            access: Mutation,
+            errors: &["404", "409"],
+        },
+        OperationSpec {
+            path: "/api/v1/profiles/{id}/download",
+            method: "get",
+            success: None,
+            response_schema: None,
+            request_schema: None,
+            access: Admin,
+            errors: &["410"],
+        },
+        OperationSpec {
+            path: "/api/v1/settings",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("SettingsView"),
+            request_schema: None,
+            access: Admin,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/api/v1/settings",
+            method: "put",
+            success: Some("200"),
+            response_schema: Some("SettingsView"),
+            request_schema: Some("SettingsApplyRequest"),
+            access: Mutation,
+            errors: &["409", "503"],
+        },
+        OperationSpec {
+            path: "/api/v1/audit",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("AuditPage"),
+            request_schema: None,
+            access: Admin,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/api/v1/backup",
+            method: "post",
+            success: None,
+            response_schema: None,
+            request_schema: Some("EmptyObject"),
+            access: Mutation,
+            errors: &["501"],
+        },
+        OperationSpec {
+            path: "/api/v1/backup/restore",
+            method: "post",
+            success: None,
+            response_schema: None,
+            request_schema: Some("EmptyObject"),
+            access: Mutation,
+            errors: &["501"],
+        },
+        OperationSpec {
+            path: "/api/v1/maintenance/status",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("MaintenanceStatus"),
+            request_schema: None,
+            access: Admin,
+            errors: &["503"],
+        },
+        OperationSpec {
+            path: "/api/v1/maintenance/check-update",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("MaintenanceStatus"),
+            request_schema: None,
+            access: Admin,
+            errors: &["503"],
+        },
+        OperationSpec {
+            path: "/api/v1/maintenance/apply-update",
+            method: "post",
+            success: Some("200"),
+            response_schema: Some("MaintenanceStatus"),
+            request_schema: Some("EmptyObject"),
+            access: Mutation,
+            errors: &["503"],
+        },
+        OperationSpec {
+            path: "/api/v1/maintenance/rollback",
+            method: "post",
+            success: Some("200"),
+            response_schema: Some("MaintenanceStatus"),
+            request_schema: Some("EmptyObject"),
+            access: Mutation,
+            errors: &["503"],
+        },
+        OperationSpec {
+            path: "/api/v1/metrics/summary",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("MetricsSummary"),
+            request_schema: None,
+            access: LegacyAdmin,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/api/v1/metrics/timeseries",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("MetricsTimeseries"),
+            request_schema: None,
+            access: LegacyAdmin,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/api/v1/sessions",
+            method: "get",
+            success: Some("200"),
+            response_schema: Some("SessionHistory"),
+            request_schema: None,
+            access: LegacyAdmin,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/internal/v1/sessions/open",
+            method: "post",
+            success: Some("200"),
+            response_schema: Some("AuthorizationDecision"),
+            request_schema: Some("InternalOpenRequest"),
+            access: Service,
+            errors: &[],
+        },
+        OperationSpec {
+            path: "/internal/v1/sessions/{id}/heartbeat",
+            method: "post",
+            success: Some("200"),
+            response_schema: Some("AuthorizationDecision"),
+            request_schema: Some("InternalHeartbeatRequest"),
+            access: Service,
+            errors: &["404", "409"],
+        },
+        OperationSpec {
+            path: "/internal/v1/sessions/{id}/close",
+            method: "post",
+            success: Some("204"),
+            response_schema: None,
+            request_schema: Some("InternalHeartbeatRequest"),
+            access: Service,
+            errors: &["404", "409"],
+        },
+        OperationSpec {
+            path: "/internal/v1/metrics/events",
+            method: "post",
+            success: Some("204"),
+            response_schema: None,
+            request_schema: Some("InternalEventCounters"),
+            access: Service,
+            errors: &[],
+        },
+    ]
+}
+
+fn operation(spec: &OperationSpec) -> Value {
+    let mut responses = Map::new();
+    if let Some(status) = spec.success {
+        responses.insert(
+            status.to_owned(),
+            response(
+                "Observed successful response",
+                spec.response_schema,
+                "ApiError",
+            ),
+        );
+    }
+    let error_schema = if matches!(spec.access, Access::Service | Access::LegacyAdmin) {
+        "LegacyAuthError"
+    } else {
+        "ApiError"
+    };
+    responses.insert(
+        "401".to_owned(),
+        response("Authentication failed", Some(error_schema), error_schema),
+    );
+    if matches!(spec.access, Access::Mutation) {
+        responses.insert(
+            "403".to_owned(),
+            response(
+                "CSRF or HTTPS validation failed",
+                Some("ApiError"),
+                "ApiError",
+            ),
+        );
+    }
+    for status in spec.errors {
+        responses.insert(
+            (*status).to_owned(),
+            response("Documented route outcome", Some(error_schema), error_schema),
+        );
+    }
+    let security = match spec.access {
+        Access::Admin | Access::LegacyAdmin => json!([{"cookieAuth": []}]),
+        Access::Mutation => json!([{"cookieAuth": [], "csrfToken": []}]),
+        Access::Service => json!([{"serviceToken": []}]),
+    };
+    let mut operation = json!({"responses": responses, "security": security});
+    if spec.path.contains("{id}") {
+        operation["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}]);
+    }
+    if matches!(spec.access, Access::Service) {
+        operation["x-loopback-only"] = Value::Bool(true);
+    }
+    if let Some(schema) = spec.request_schema {
+        let mut content = json!({"schema": {"$ref": format!("#/components/schemas/{schema}")}});
+        if let Some(example) = request_example(schema) {
+            content["example"] = example;
         }
+        operation["requestBody"] =
+            json!({"required": true, "content": {"application/json": content}});
+    }
+    operation
+}
+
+fn response(description: &str, schema: Option<&str>, _error_schema: &str) -> Value {
+    let mut response = json!({"description": description});
+    if let Some(schema) = schema {
+        response["content"] = json!({"application/json": {"schema": {"$ref": format!("#/components/schemas/{schema}")}}});
+    }
+    response
+}
+
+fn legacy_operation(
+    success: &str,
+    response_schema: Option<&str>,
+    request_schema: Option<&str>,
+    errors: &[&str],
+) -> Value {
+    let mut operation =
+        authenticated_legacy_operation("post", success, response_schema, request_schema, errors);
+    operation["security"] = json!([]);
+    json!({"post": operation})
+}
+
+fn authenticated_legacy_operation(
+    method: &str,
+    success: &str,
+    response_schema: Option<&str>,
+    request_schema: Option<&str>,
+    errors: &[&str],
+) -> Value {
+    let mut responses = Map::new();
+    responses.insert(
+        success.to_owned(),
+        response("Observed auth response", response_schema, "LegacyAuthError"),
+    );
+    for status in errors {
+        responses.insert(
+            (*status).to_owned(),
+            response(
+                "Legacy auth error",
+                Some("LegacyAuthError"),
+                "LegacyAuthError",
+            ),
+        );
+    }
+    let security = if method == "get" {
+        json!([{"cookieAuth": []}])
+    } else {
+        json!([{"cookieAuth": [], "csrfToken": []}])
+    };
+    let mut operation = json!({
+        "responses": responses,
+        "security": security,
+    });
+    if let Some(schema) = request_schema {
+        let mut content = json!({"schema": {"$ref": format!("#/components/schemas/{schema}")}});
+        if let Some(example) = request_example(schema) {
+            content["example"] = example;
+        }
+        operation["requestBody"] =
+            json!({"required": true, "content": {"application/json": content}});
+    }
+    operation
+}
+
+fn request_example(schema: &str) -> Option<Value> {
+    match schema {
+        "EmptyObject" => Some(json!({})),
+        "UserInput" => Some(
+            json!({"name":"Alice","expires_at":"2030-01-02T03:04:05Z","quota_bytes":1000,"max_sessions":2}),
+        ),
+        "ProfileCreateRequest" => Some(json!({"user_id":"123e4567-e89b-42d3-a456-426614174000"})),
+        "SettingsApplyRequest" => {
+            Some(json!({"expected_revision":1,"settings":complete_settings_example()}))
+        }
+        "LegacyLoginRequest" => {
+            Some(json!({"username":"admin","password":"<password>","totp":"123456"}))
+        }
+        _ => None,
+    }
+}
+
+fn complete_settings_example() -> Value {
+    json!({
+        "admin_port":9443,
+        "domain":"vpn.example",
+        "panel_url":"https://vpn.example:9443",
+        "vpn_url":"https://vpn.example",
+        "decoy_url":"https://decoy.example/news",
+        "public_udp_endpoint":"192.0.2.20:51820",
+        "direct_udp_listen":"0.0.0.0:51820",
+        "relay_listen":"127.0.0.1:51821",
+        "gateway_listen":"127.0.0.1:8443",
+        "gateway_upstream":"127.0.0.1:51821",
+        "dns_servers":["1.1.1.1","2606:4700:4700::1111"],
+        "mtu":1420,
+        "retention_days":30,
+        "websocket_path":"/private-relay"
+    })
+}
+
+fn components() -> Value {
+    let mut schemas = json!({
+            "ApiError": {"type":"object","additionalProperties":false,"required":["code","message"],"properties":{"code":{"type":"string"},"message":{"type":"string"}},"example":{"code":"invalid_csrf","message":"Проверка CSRF не пройдена"}},
+            "LegacyAuthError": {"type":"object","additionalProperties":false,"required":["error"],"properties":{"error":{"type":"string"}},"example":{"error":"authentication failed"}},
+            "EmptyObject": {"type":"object","additionalProperties":false},
+            "UserInput": {"type":"object","additionalProperties":false,"required":["name","expires_at","quota_bytes","max_sessions"],"properties":{"name":{"type":"string"},"expires_at":{"type":"string","format":"date-time","nullable":true},"quota_bytes":{"type":"integer","minimum":0,"nullable":true},"max_sessions":{"type":"integer","minimum":1}}},
+            "UserResponse": {"type":"object","required":["id","name","enabled","expires_at","quota_bytes","used_bytes","max_sessions","created_at"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string"},"enabled":{"type":"boolean"},"expires_at":{"type":"string","format":"date-time","nullable":true},"quota_bytes":{"type":"integer","nullable":true},"used_bytes":{"type":"integer"},"max_sessions":{"type":"integer"},"created_at":{"type":"string","format":"date-time"}}},
+            "UserListResponse": {"type":"object","required":["users","total","page","page_size"],"properties":{"users":{"type":"array","items":{"$ref":"#/components/schemas/UserResponse"}},"total":{"type":"integer"},"page":{"type":"integer"},"page_size":{"type":"integer","maximum":100}}},
+            "ProfileCreateRequest": {"type":"object","additionalProperties":false,"required":["user_id"],"properties":{"user_id":{"type":"string","format":"uuid"}}},
+            "ProfileResponse": {"type":"object","required":["id","user_id","public_key","tunnel_ips","created_at","revoked_at"],"properties":{"id":{"type":"string","format":"uuid"},"user_id":{"type":"string","format":"uuid"},"public_key":{"type":"string"},"tunnel_ips":{"type":"array","items":{"type":"string"}},"created_at":{"type":"string","format":"date-time"},"revoked_at":{"type":"string","format":"date-time","nullable":true}}},
+            "ProfileListResponse": {"type":"object","required":["profiles","total","page","page_size"],"properties":{"profiles":{"type":"array","items":{"$ref":"#/components/schemas/ProfileResponse"}},"total":{"type":"integer"},"page":{"type":"integer"},"page_size":{"type":"integer","maximum":100}}},
+            "OneTimeProfileDownload": {"type":"object","additionalProperties":false,"required":["filename","contents"],"properties":{"filename":{"type":"string"},"contents":{"type":"string","description":"Flat .bearnet v1 JSON returned only by create/reissue"}}},
+            "IssuedProfileResponse": {"type":"object","required":["profile","download"],"properties":{"profile":{"$ref":"#/components/schemas/ProfileResponse"},"download":{"$ref":"#/components/schemas/OneTimeProfileDownload"}}},
+            "SettingsInput": {"type":"object","additionalProperties":false,"required":["admin_port","domain","panel_url","vpn_url","decoy_url","public_udp_endpoint","direct_udp_listen","relay_listen","gateway_listen","gateway_upstream","dns_servers","mtu","retention_days","websocket_path"],"properties":{"admin_port":{"type":"integer","minimum":1024,"maximum":65535},"domain":{"type":"string"},"panel_url":{"type":"string","format":"uri"},"vpn_url":{"type":"string","format":"uri"},"decoy_url":{"type":"string","format":"uri"},"public_udp_endpoint":{"type":"string"},"direct_udp_listen":{"type":"string"},"relay_listen":{"type":"string"},"gateway_listen":{"type":"string"},"gateway_upstream":{"type":"string"},"dns_servers":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"}},"mtu":{"type":"integer","minimum":1280,"maximum":65517},"retention_days":{"type":"integer","minimum":1,"maximum":3650},"websocket_path":{"type":"string"}}},
+            "SettingsApplyRequest": {"type":"object","additionalProperties":false,"required":["expected_revision","settings"],"properties":{"expected_revision":{"type":"integer","minimum":1},"settings":{"$ref":"#/components/schemas/SettingsInput"}}},
+            "SettingsView": {"type":"object","required":["revision","settings"],"properties":{"revision":{"type":"integer"},"settings":{"$ref":"#/components/schemas/SettingsInput"}}},
+            "AuditPage": {"type":"object","required":["events","total","page","page_size"],"properties":{"events":{"type":"array","items":{"$ref":"#/components/schemas/AuditEvent"}},"total":{"type":"integer"},"page":{"type":"integer"},"page_size":{"type":"integer","maximum":100}}},
+            "AuditEvent": {"type":"object","required":["id","created_at","actor","action","entity_id","metadata"],"properties":{"id":{"type":"integer"},"created_at":{"type":"string","format":"date-time"},"actor":{"type":"string"},"action":{"type":"string"},"entity_id":{"type":"string","format":"uuid","nullable":true},"metadata":{"type":"object","description":"Allowlisted revision or changed-field names only"}}},
+            "MaintenanceStatus": {"type":"object","required":["state","current_version","available_version"],"properties":{"state":{"type":"string","enum":["healthy","update_available","applying","failed"]},"current_version":{"type":"string","nullable":true},"available_version":{"type":"string","nullable":true}}}
+    });
+    let transport = json!({
+            "SessionInfo": {"type":"object","required":["username","csrf_token","expires_at"],"properties":{"username":{"type":"string"},"csrf_token":{"type":"string"},"expires_at":{"type":"string","format":"date-time"}}},
+            "LegacyLoginRequest": {"type":"object","additionalProperties":false,"required":["username","password","totp"],"properties":{"username":{"type":"string"},"password":{"type":"string","format":"password"},"totp":{"type":"string"}}},
+            "BootstrapBeginRequest": {"type":"object","additionalProperties":false,"required":["username"],"properties":{"username":{"type":"string"}}},
+            "BootstrapBegin": {"type":"object","description":"One-time bootstrap secret response; never log or persist in browser storage"},
+            "BootstrapConfirmRequest": {"type":"object","additionalProperties":false,"required":["bootstrap_token","password","new_password","totp"],"properties":{"bootstrap_token":{"type":"string"},"password":{"type":"string","format":"password"},"new_password":{"type":"string","format":"password"},"totp":{"type":"string"}}},
+            "MetricsSummary": {"type":"object"},"MetricsTimeseries": {"type":"object"},"SessionHistory": {"type":"object"},"AuthorizationDecision": {"type":"object"},
+            "InternalOpenRequest": {"type":"object","additionalProperties":false,"required":["profile_id","request_id","transport"],"properties":{"profile_id":{"type":"string","format":"uuid"},"request_id":{"type":"string","format":"uuid"},"transport":{"type":"string","enum":["udp","https"]}}},
+            "InternalHeartbeatRequest": {"type":"object","additionalProperties":false,"required":["request_id","ip_bytes_in_delta","ip_bytes_out_delta"],"properties":{"request_id":{"type":"string","format":"uuid"},"ip_bytes_in_delta":{"type":"integer","minimum":0},"ip_bytes_out_delta":{"type":"integer","minimum":0}}},
+            "InternalEventCounters": {"type":"object","additionalProperties":false,"required":["source_id","transport","reconnects","handshake_errors"],"properties":{"source_id":{"type":"string","format":"uuid"},"transport":{"type":"string","enum":["udp","https"]},"reconnects":{"type":"integer","minimum":0},"handshake_errors":{"type":"integer","minimum":0}}}
+    });
+    schemas
+        .as_object_mut()
+        .expect("schema map is an object")
+        .extend(
+            transport
+                .as_object()
+                .expect("transport schemas are an object")
+                .clone(),
+        );
+    json!({
+        "securitySchemes": {
+            "cookieAuth": {"type":"apiKey","in":"cookie","name":"bearnet_admin_session"},
+            "csrfToken": {"type":"apiKey","in":"header","name":"X-CSRF-Token"},
+            "serviceToken": {"type":"http","scheme":"bearer"}
+        },
+        "schemas": schemas
     })
 }

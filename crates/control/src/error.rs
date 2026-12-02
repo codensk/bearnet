@@ -70,6 +70,12 @@ pub enum Error {
     InvalidRuntimeSnapshot,
     #[error("runtime snapshot I/O failed")]
     RuntimeIo(#[source] std::io::Error),
+    #[error("settings recovery is required before further changes")]
+    SettingsRecoveryRequired,
+    #[error("maintenance outcome is uncertain and requires recovery")]
+    MaintenanceRecoveryRequired,
+    #[error("maintenance is supported only on Linux")]
+    MaintenanceUnsupportedPlatform,
     #[error("settings field {0} is invalid")]
     InvalidSettingsField(&'static str),
     #[error("port for {0} is occupied")]

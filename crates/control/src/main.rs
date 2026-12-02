@@ -1,8 +1,8 @@
 use bearnet_control::{
     http::AdminServices, production_router, spawn_schedulers, AdminAuthService, AuditService,
-    AuthorizationService, ControlConfig, ControlDb, Error, HttpsProfileConfig, MaintenanceService,
-    MetricsService, ProfileService, ProfileServiceConfig, ProfileTransportMode, Result,
-    SettingsService, SystemPortChecker, UnavailableSettingsHelper,
+    AuthorizationService, ControlConfig, ControlDb, Error, HttpsProfileConfig, MaintenanceJournal,
+    MaintenanceService, MetricsService, ProfileService, ProfileServiceConfig, ProfileTransportMode,
+    Result, SettingsService, SystemPortChecker, UnavailableSettingsHelper,
 };
 use bearnet_protocol::IdentityKeyPair;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -47,6 +47,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
     prepare_parent(&config.runtime_path)?;
     let db = Arc::new(ControlDb::open(&config.database_path)?);
     db.migrate()?;
+    MaintenanceJournal::new(Arc::clone(&db)).recover_interrupted()?;
     let settings = Arc::new(SettingsService::new(
         Arc::clone(&db),
         config.settings,

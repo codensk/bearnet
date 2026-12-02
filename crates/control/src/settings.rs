@@ -292,8 +292,7 @@ impl SettingsService {
             helper,
         };
         if let Some((revision, _)) = service.pending()? {
-            service.helper.rollback(revision)?;
-            service.mark_failed(revision, "system")?;
+            service.recover_pending(revision, "system")?;
         }
         if service.current_optional()?.is_some() {
             return Ok(service);
@@ -357,18 +356,27 @@ impl SettingsService {
             .render_config(revision, &validated)
             .and_then(|()| self.helper.reload(revision));
         if let Err(error) = applied {
-            let _ = self.helper.rollback(revision);
-            let _ = self.mark_failed(revision, actor);
-            return Err(error);
+            let recovery = self.recover_pending(revision, actor);
+            return Err(match recovery {
+                Ok(()) => error,
+                Err(_) => Error::SettingsRecoveryRequired,
+            });
         }
         match self.commit_active(current.revision, revision, validated, actor) {
             Ok(view) => Ok(view),
-            Err(error) => {
-                let _ = self.helper.rollback(revision);
-                let _ = self.mark_failed(revision, actor);
-                Err(error)
-            }
+            Err(error) => match self.recover_pending(revision, actor) {
+                Ok(()) => Err(error),
+                Err(_) => Err(Error::SettingsRecoveryRequired),
+            },
         }
+    }
+
+    fn recover_pending(&self, revision: u64, actor: &str) -> Result<()> {
+        self.helper
+            .rollback(revision)
+            .map_err(|_| Error::SettingsRecoveryRequired)?;
+        self.mark_failed(revision, actor)
+            .map_err(|_| Error::SettingsRecoveryRequired)
     }
 
     fn begin_pending(&self, active_revision: u64, settings: &ValidatedSettings) -> Result<u64> {

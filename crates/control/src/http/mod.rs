@@ -230,22 +230,6 @@ pub(crate) fn empty_response(status: StatusCode) -> Response {
     response
 }
 
-pub(crate) fn record_audit(
-    services: &AdminServices,
-    action: crate::audit::AuditAction,
-    entity_id: Option<uuid::Uuid>,
-    metadata: crate::audit::AuditMetadata,
-    identity: &AdminIdentity,
-) {
-    if services
-        .audit
-        .record(&identity.username, action, entity_id, metadata)
-        .is_err()
-    {
-        tracing::warn!("audit event could not be stored");
-    }
-}
-
 pub(crate) fn control_error(error: Error) -> Response {
     let (status, code, message) = match error {
         Error::InvalidName => (
@@ -313,6 +297,21 @@ pub(crate) fn control_error(error: Error) -> Response {
             StatusCode::CONFLICT,
             "settings_conflict",
             "Настройки были изменены другим запросом; повторите операцию",
+        ),
+        Error::SettingsRecoveryRequired => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "settings_recovery_required",
+            "Откат настроек не завершён; требуется восстановление перед продолжением",
+        ),
+        Error::MaintenanceRecoveryRequired => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_recovery_required",
+            "Результат операции обслуживания не подтверждён; требуется восстановление",
+        ),
+        Error::MaintenanceUnsupportedPlatform => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_unsupported_platform",
+            "Операции обслуживания поддерживаются только на Linux",
         ),
         Error::MaintenanceUnavailable
         | Error::MaintenancePermission

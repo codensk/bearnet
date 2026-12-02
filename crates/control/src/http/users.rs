@@ -1,8 +1,7 @@
 use super::{
     control_error, empty_response, identity, json_ok, json_rejection, query_rejection,
-    record_audit, AdminIdentity, AdminServices, EmptyBody,
+    AdminIdentity, AdminServices, EmptyBody,
 };
-use crate::audit::{AuditAction, AuditMetadata};
 use crate::{Error, NewUser, User, UserId};
 use axum::{
     extract::{Path, Query, State},
@@ -90,18 +89,12 @@ async fn create(
         Ok(request) => request,
         Err(rejection) => return json_rejection(rejection),
     };
-    match services.profiles.create_user(request.into()) {
-        Ok(user) => {
-            let identity = self::identity(identity);
-            record_audit(
-                &services,
-                AuditAction::UserCreate,
-                Some(user.id.0),
-                AuditMetadata::None,
-                &identity,
-            );
-            json_ok(StatusCode::CREATED, &UserResponse::from(user))
-        }
+    let actor = self::identity(identity).username;
+    match services
+        .profiles
+        .create_user_audited(&actor, request.into())
+    {
+        Ok(user) => json_ok(StatusCode::CREATED, &UserResponse::from(user)),
         Err(error) => control_error(error),
     }
 }
@@ -158,22 +151,12 @@ async fn update(
         Ok(request) => request,
         Err(rejection) => return json_rejection(rejection),
     };
-    match services.profiles.update_user(id, request.into()) {
-        Ok(user) => {
-            record_audit(
-                &services,
-                AuditAction::UserUpdate,
-                Some(id.0),
-                AuditMetadata::ChangedFields(&[
-                    "name",
-                    "expires_at",
-                    "quota_bytes",
-                    "max_sessions",
-                ]),
-                &self::identity(identity),
-            );
-            json_ok(StatusCode::OK, &UserResponse::from(user))
-        }
+    let actor = self::identity(identity).username;
+    match services
+        .profiles
+        .update_user_audited(&actor, id, request.into())
+    {
+        Ok(user) => json_ok(StatusCode::OK, &UserResponse::from(user)),
         Err(error) => control_error(error),
     }
 }
@@ -191,17 +174,9 @@ async fn disable(
     if let Err(rejection) = payload {
         return json_rejection(rejection);
     }
-    match services.profiles.disable_user(id) {
-        Ok(()) => {
-            record_audit(
-                &services,
-                AuditAction::UserDisable,
-                Some(id.0),
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            empty_response(StatusCode::NO_CONTENT)
-        }
+    let actor = self::identity(identity).username;
+    match services.profiles.disable_user_audited(&actor, id) {
+        Ok(()) => empty_response(StatusCode::NO_CONTENT),
         Err(error) => control_error(error),
     }
 }
@@ -219,17 +194,9 @@ async fn reset_quota(
     if let Err(rejection) = payload {
         return json_rejection(rejection);
     }
-    match services.profiles.reset_user_quota(id) {
-        Ok(()) => {
-            record_audit(
-                &services,
-                AuditAction::UserResetQuota,
-                Some(id.0),
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            empty_response(StatusCode::NO_CONTENT)
-        }
+    let actor = self::identity(identity).username;
+    match services.profiles.reset_user_quota_audited(&actor, id) {
+        Ok(()) => empty_response(StatusCode::NO_CONTENT),
         Err(error) => control_error(error),
     }
 }
@@ -243,17 +210,9 @@ async fn remove(
         Ok(id) => id,
         Err(error) => return control_error(error),
     };
-    match services.profiles.delete_user(id) {
-        Ok(()) => {
-            record_audit(
-                &services,
-                AuditAction::UserDelete,
-                Some(id.0),
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            empty_response(StatusCode::NO_CONTENT)
-        }
+    let actor = self::identity(identity).username;
+    match services.profiles.delete_user_audited(&actor, id) {
+        Ok(()) => empty_response(StatusCode::NO_CONTENT),
         Err(error) => control_error(error),
     }
 }

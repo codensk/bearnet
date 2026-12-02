@@ -21,7 +21,7 @@ pub use http::production_router;
 pub mod http;
 pub mod internal_api;
 
-pub use audit::{AuditEvent, AuditPage, AuditService};
+pub use audit::{AuditEvent, AuditPage, AuditService, MaintenanceJournal};
 pub use auth::{
     AdminAuthService, AdminSession, BootstrapBegin, BootstrapBeginRequest, BootstrapConfirmRequest,
     LoginRequest, SessionInfo,

@@ -1,3 +1,4 @@
+use crate::audit::{insert_event, AuditAction, AuditMetadata};
 use crate::{
     db::{
         conversion_error, create_user_in, delete_user_in, disable_user_in, format_timestamp,
@@ -262,6 +263,14 @@ impl ProfileService {
     }
 
     pub fn create(&self, user_id: UserId) -> Result<IssuedProfile> {
+        self.create_inner(user_id, None)
+    }
+
+    pub fn create_audited(&self, actor: &str, user_id: UserId) -> Result<IssuedProfile> {
+        self.create_inner(user_id, Some(actor))
+    }
+
+    fn create_inner(&self, user_id: UserId, actor: Option<&str>) -> Result<IssuedProfile> {
         let material = IdentityMaterial::generate()?;
         let now = current_timestamp();
         let id = ProfileId(Uuid::new_v4());
@@ -306,6 +315,15 @@ impl ProfileService {
             &material,
         )?;
         record_outbox(&transaction)?;
+        if let Some(actor) = actor {
+            insert_event(
+                &transaction,
+                actor,
+                AuditAction::ProfileCreate,
+                Some(id.0),
+                AuditMetadata::None,
+            )?;
+        }
         self.commit(transaction)?;
         drop(connection);
         self.reconcile()?;
@@ -313,6 +331,14 @@ impl ProfileService {
     }
 
     pub fn reissue(&self, id: ProfileId) -> Result<IssuedProfile> {
+        self.reissue_inner(id, None)
+    }
+
+    pub fn reissue_audited(&self, actor: &str, id: ProfileId) -> Result<IssuedProfile> {
+        self.reissue_inner(id, Some(actor))
+    }
+
+    fn reissue_inner(&self, id: ProfileId, actor: Option<&str>) -> Result<IssuedProfile> {
         let material = IdentityMaterial::generate()?;
         let mut connection = self.db.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -339,6 +365,15 @@ impl ProfileService {
             &material,
         )?;
         record_outbox(&transaction)?;
+        if let Some(actor) = actor {
+            insert_event(
+                &transaction,
+                actor,
+                AuditAction::ProfileReissue,
+                Some(id.0),
+                AuditMetadata::None,
+            )?;
+        }
         self.commit(transaction)?;
         drop(connection);
         self.reconcile()?;
@@ -349,6 +384,14 @@ impl ProfileService {
     }
 
     pub fn revoke(&self, id: ProfileId) -> Result<Profile> {
+        self.revoke_inner(id, None)
+    }
+
+    pub fn revoke_audited(&self, actor: &str, id: ProfileId) -> Result<Profile> {
+        self.revoke_inner(id, Some(actor))
+    }
+
+    fn revoke_inner(&self, id: ProfileId, actor: Option<&str>) -> Result<Profile> {
         let now = current_timestamp();
         let mut connection = self.db.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -362,6 +405,15 @@ impl ProfileService {
         )?;
         stored.profile.revoked_at = Some(now);
         record_outbox(&transaction)?;
+        if let Some(actor) = actor {
+            insert_event(
+                &transaction,
+                actor,
+                AuditAction::ProfileRevoke,
+                Some(id.0),
+                AuditMetadata::None,
+            )?;
+        }
         self.commit(transaction)?;
         drop(connection);
         self.reconcile()?;
@@ -369,33 +421,125 @@ impl ProfileService {
     }
 
     pub fn create_user(&self, new_user: NewUser) -> Result<User> {
-        self.publish_user_change(|transaction| create_user_in(transaction, new_user))
+        self.create_user_inner(None, new_user)
+    }
+
+    pub fn create_user_audited(&self, actor: &str, new_user: NewUser) -> Result<User> {
+        self.create_user_inner(Some(actor), new_user)
+    }
+
+    fn create_user_inner(&self, actor: Option<&str>, new_user: NewUser) -> Result<User> {
+        self.publish_user_change(
+            actor,
+            AuditAction::UserCreate,
+            AuditMetadata::None,
+            |transaction| {
+                let user = create_user_in(transaction, new_user)?;
+                let id = user.id;
+                Ok((user, id))
+            },
+        )
     }
 
     pub fn update_user(&self, id: UserId, new_user: NewUser) -> Result<User> {
-        self.publish_user_change(|transaction| update_user_in(transaction, id, new_user))
+        self.update_user_inner(None, id, new_user)
+    }
+
+    pub fn update_user_audited(&self, actor: &str, id: UserId, new_user: NewUser) -> Result<User> {
+        self.update_user_inner(Some(actor), id, new_user)
+    }
+
+    fn update_user_inner(
+        &self,
+        actor: Option<&str>,
+        id: UserId,
+        new_user: NewUser,
+    ) -> Result<User> {
+        self.publish_user_change(
+            actor,
+            AuditAction::UserUpdate,
+            AuditMetadata::ChangedFields(&["name", "expires_at", "quota_bytes", "max_sessions"]),
+            |transaction| {
+                let user = update_user_in(transaction, id, new_user)?;
+                Ok((user, id))
+            },
+        )
     }
 
     pub fn disable_user(&self, id: UserId) -> Result<()> {
-        self.publish_user_change(|transaction| disable_user_in(transaction, id))
+        self.disable_user_inner(None, id)
+    }
+
+    pub fn disable_user_audited(&self, actor: &str, id: UserId) -> Result<()> {
+        self.disable_user_inner(Some(actor), id)
+    }
+
+    fn disable_user_inner(&self, actor: Option<&str>, id: UserId) -> Result<()> {
+        self.publish_user_change(
+            actor,
+            AuditAction::UserDisable,
+            AuditMetadata::None,
+            |transaction| {
+                disable_user_in(transaction, id)?;
+                Ok(((), id))
+            },
+        )
     }
 
     pub fn delete_user(&self, id: UserId) -> Result<()> {
-        self.publish_user_change(|transaction| delete_user_in(transaction, id))
+        self.delete_user_inner(None, id)
+    }
+
+    pub fn delete_user_audited(&self, actor: &str, id: UserId) -> Result<()> {
+        self.delete_user_inner(Some(actor), id)
+    }
+
+    fn delete_user_inner(&self, actor: Option<&str>, id: UserId) -> Result<()> {
+        self.publish_user_change(
+            actor,
+            AuditAction::UserDelete,
+            AuditMetadata::None,
+            |transaction| {
+                delete_user_in(transaction, id)?;
+                Ok(((), id))
+            },
+        )
     }
 
     pub fn reset_user_quota(&self, id: UserId) -> Result<()> {
-        self.publish_user_change(|transaction| reset_user_quota_in(transaction, id))
+        self.reset_user_quota_inner(None, id)
+    }
+
+    pub fn reset_user_quota_audited(&self, actor: &str, id: UserId) -> Result<()> {
+        self.reset_user_quota_inner(Some(actor), id)
+    }
+
+    fn reset_user_quota_inner(&self, actor: Option<&str>, id: UserId) -> Result<()> {
+        self.publish_user_change(
+            actor,
+            AuditAction::UserResetQuota,
+            AuditMetadata::None,
+            |transaction| {
+                reset_user_quota_in(transaction, id)?;
+                Ok(((), id))
+            },
+        )
     }
 
     fn publish_user_change<T>(
         &self,
-        change: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        actor: Option<&str>,
+        action: AuditAction,
+        metadata: AuditMetadata,
+        change: impl FnOnce(&Transaction<'_>) -> Result<(T, UserId)>,
     ) -> Result<T> {
         let mut connection = self.db.lock_connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = change(&transaction)?;
+        let (result, id) = change(&transaction)?;
         record_outbox(&transaction)?;
+        if let Some(actor) = actor {
+            insert_event(&transaction, actor, action, Some(id.0), metadata)?;
+        }
         self.commit(transaction)?;
         drop(connection);
         self.reconcile()?;

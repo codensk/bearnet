@@ -1,8 +1,8 @@
 use super::{
-    control_error, identity, json_ok, json_rejection, record_audit, AdminIdentity, AdminServices,
-    EmptyBody,
+    control_error, identity, json_ok, json_rejection, AdminIdentity, AdminServices, EmptyBody,
 };
-use crate::audit::{AuditAction, AuditMetadata};
+use crate::audit::{MaintenanceJournal, MaintenanceOperationKind};
+use crate::{Error, MaintenanceStatus};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -20,15 +20,25 @@ pub(super) fn router() -> Router<AdminServices> {
 }
 
 async fn status(State(services): State<AdminServices>) -> Response {
-    match services.maintenance.status().await {
-        Ok(status) => json_ok(StatusCode::OK, &status),
+    let journal = MaintenanceJournal::new(services.db.clone());
+    match journal.has_unresolved() {
+        Ok(true) => control_error(Error::MaintenanceRecoveryRequired),
+        Ok(false) => match services.maintenance.status().await {
+            Ok(status) => json_ok(StatusCode::OK, &status),
+            Err(error) => control_error(error),
+        },
         Err(error) => control_error(error),
     }
 }
 
 async fn check_update(State(services): State<AdminServices>) -> Response {
-    match services.maintenance.check_update().await {
-        Ok(status) => json_ok(StatusCode::OK, &status),
+    let journal = MaintenanceJournal::new(services.db.clone());
+    match journal.has_unresolved() {
+        Ok(true) => control_error(Error::MaintenanceRecoveryRequired),
+        Ok(false) => match services.maintenance.check_update().await {
+            Ok(status) => json_ok(StatusCode::OK, &status),
+            Err(error) => control_error(error),
+        },
         Err(error) => control_error(error),
     }
 }
@@ -41,19 +51,12 @@ async fn apply_update(
     if let Err(rejection) = payload {
         return json_rejection(rejection);
     }
-    match services.maintenance.apply_update().await {
-        Ok(status) => {
-            record_audit(
-                &services,
-                AuditAction::MaintenanceApplyUpdate,
-                None,
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            json_ok(StatusCode::OK, &status)
-        }
-        Err(error) => control_error(error),
-    }
+    run_operation(
+        services,
+        self::identity(identity).username,
+        MaintenanceOperationKind::ApplyUpdate,
+    )
+    .await
 }
 
 async fn rollback(
@@ -64,17 +67,40 @@ async fn rollback(
     if let Err(rejection) = payload {
         return json_rejection(rejection);
     }
-    match services.maintenance.rollback().await {
-        Ok(status) => {
-            record_audit(
-                &services,
-                AuditAction::MaintenanceRollback,
-                None,
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            json_ok(StatusCode::OK, &status)
-        }
+    run_operation(
+        services,
+        self::identity(identity).username,
+        MaintenanceOperationKind::Rollback,
+    )
+    .await
+}
+
+async fn run_operation(
+    services: AdminServices,
+    actor: String,
+    operation: MaintenanceOperationKind,
+) -> Response {
+    let journal = MaintenanceJournal::new(services.db.clone());
+    let id = match journal.begin(&actor, operation) {
+        Ok(id) => id,
+        Err(error) => return control_error(error),
+    };
+    let result = match operation {
+        MaintenanceOperationKind::ApplyUpdate => services.maintenance.apply_update().await,
+        MaintenanceOperationKind::Rollback => services.maintenance.rollback().await,
+    };
+    if journal
+        .finish(id, operation, result.is_ok(), &actor)
+        .is_err()
+    {
+        return control_error(Error::MaintenanceRecoveryRequired);
+    }
+    match result {
+        Ok(status) => maintenance_success(status),
         Err(error) => control_error(error),
     }
+}
+
+fn maintenance_success(status: MaintenanceStatus) -> Response {
+    json_ok(StatusCode::OK, &status)
 }

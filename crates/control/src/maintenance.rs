@@ -72,7 +72,7 @@ impl MaintenanceService {
         self.call(MaintenanceOperation::Rollback).await
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     async fn call(&self, operation: MaintenanceOperation) -> Result<MaintenanceStatus> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixStream;
@@ -131,30 +131,27 @@ impl MaintenanceService {
             .map_err(|_| Error::MaintenanceTimeout)?
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     async fn call(&self, _operation: MaintenanceOperation) -> Result<MaintenanceStatus> {
-        Err(Error::MaintenanceUnavailable)
+        ensure_maintenance_platform(std::env::consts::OS)?;
+        Err(Error::MaintenanceUnsupportedPlatform)
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn validate_socket(path: &Path) -> Result<()> {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::MaintenanceUnavailable)?;
     if !metadata.file_type().is_socket() {
         return Err(Error::MaintenanceUnavailable);
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != 0 || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(Error::MaintenancePermission);
-        }
+    if metadata.uid() != 0 || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(Error::MaintenancePermission);
     }
     Ok(())
 }
 
-#[cfg(all(unix, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn validate_peer(stream: &tokio::net::UnixStream) -> Result<()> {
     let credential = stream
         .peer_cred()
@@ -165,7 +162,25 @@ fn validate_peer(stream: &tokio::net::UnixStream) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn validate_peer(_stream: &tokio::net::UnixStream) -> Result<()> {
-    Ok(())
+#[cfg(any(not(target_os = "linux"), test))]
+fn ensure_maintenance_platform(platform: &str) -> Result<()> {
+    if platform == "linux" {
+        Ok(())
+    } else {
+        Err(Error::MaintenanceUnsupportedPlatform)
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn non_linux_unix_maintenance_is_rejected_as_unsupported() {
+        assert!(ensure_maintenance_platform("linux").is_ok());
+        for platform in ["macos", "freebsd", "ios"] {
+            let error = ensure_maintenance_platform(platform).unwrap_err();
+            assert_eq!(error.to_string(), "maintenance is supported only on Linux");
+        }
+    }
 }

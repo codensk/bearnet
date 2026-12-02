@@ -291,6 +291,7 @@ fn current_admin_listener_is_excluded_but_a_new_occupied_admin_port_is_rejected(
 struct RecordingHelper {
     calls: Mutex<Vec<String>>,
     fail_reload: AtomicBool,
+    fail_rollback: AtomicBool,
     observed_pending: AtomicBool,
     database_path: Mutex<Option<PathBuf>>,
 }
@@ -338,6 +339,9 @@ impl SettingsHelper for RecordingHelper {
             .lock()
             .unwrap()
             .push(format!("rollback:{revision}"));
+        if self.fail_rollback.load(Ordering::SeqCst) {
+            return Err(Error::MaintenanceUnavailable);
+        }
         Ok(())
     }
 }
@@ -763,4 +767,126 @@ async fn scheduler_retries_a_failed_retention_pass_on_the_next_hour() {
     settle().await;
     assert!(handles.metrics.is_finished());
     assert!(handles.retention.is_finished());
+}
+
+#[test]
+fn settings_recovery_failed_rollback_after_commit_failure_stays_pending_until_restart_recovers() {
+    let helper = Arc::new(RecordingHelper::default());
+    let fixture = service(helper.clone());
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_settings_active_commit \
+             BEFORE UPDATE OF state ON settings_revisions \
+             WHEN OLD.state = 'pending' AND NEW.state = 'active' BEGIN \
+             SELECT RAISE(ABORT, 'injected active commit failure'); \
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+    fixture.helper.fail_rollback.store(true, Ordering::SeqCst);
+    let mut changed = input();
+    changed.mtu = 1380;
+
+    let error = fixture.service.apply(changed).unwrap_err();
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let state: String = connection
+        .query_row(
+            "SELECT state FROM settings_revisions WHERE revision = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "pending", "failed rollback escaped startup recovery");
+    assert_eq!(
+        error.to_string(),
+        "settings recovery is required before further changes"
+    );
+    assert_eq!(fixture.service.current().unwrap().revision, 1);
+    assert_eq!(fixture.service.current().unwrap().settings.mtu, 1420);
+
+    fixture.helper.fail_rollback.store(false, Ordering::SeqCst);
+    let recovered = SettingsService::new(
+        fixture.service.db(),
+        input(),
+        Arc::new(AvailablePorts),
+        helper.clone(),
+    )
+    .unwrap();
+    assert_eq!(recovered.current().unwrap().revision, 1);
+    assert_eq!(recovered.current().unwrap().settings.mtu, 1420);
+    let rollback_calls = helper
+        .calls()
+        .into_iter()
+        .filter(|call| call == "rollback:2")
+        .count();
+    assert_eq!(
+        rollback_calls, 2,
+        "restart did not retry the interrupted rollback"
+    );
+    let state: String = connection
+        .query_row(
+            "SELECT state FROM settings_revisions WHERE revision = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "failed");
+}
+
+#[test]
+fn settings_recovery_interrupted_pending_restart_retries_until_rollback_succeeds() {
+    let helper = Arc::new(RecordingHelper::default());
+    let fixture = service(helper.clone());
+    let settings_json =
+        serde_json::to_string(&fixture.service.current().unwrap().settings).unwrap();
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO settings_revisions (revision, state, settings_json, created_at) \
+             VALUES (2, 'pending', ?1, '2026-01-01T00:00:00Z')",
+            [settings_json],
+        )
+        .unwrap();
+    fixture.helper.fail_rollback.store(true, Ordering::SeqCst);
+
+    let error = match SettingsService::new(
+        fixture.service.db(),
+        input(),
+        Arc::new(AvailablePorts),
+        helper.clone(),
+    ) {
+        Ok(_) => panic!("restart ignored a failed rollback"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.to_string(),
+        "settings recovery is required before further changes"
+    );
+    let state: String = connection
+        .query_row(
+            "SELECT state FROM settings_revisions WHERE revision = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "pending");
+
+    fixture.helper.fail_rollback.store(false, Ordering::SeqCst);
+    let recovered = SettingsService::new(
+        fixture.service.db(),
+        input(),
+        Arc::new(AvailablePorts),
+        helper,
+    )
+    .unwrap();
+    assert_eq!(recovered.current().unwrap().revision, 1);
+    let state: String = connection
+        .query_row(
+            "SELECT state FROM settings_revisions WHERE revision = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "failed");
 }

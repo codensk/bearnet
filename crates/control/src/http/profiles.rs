@@ -1,8 +1,7 @@
 use super::{
     api_error, control_error, empty_response, identity, json_ok, json_rejection, query_rejection,
-    record_audit, AdminIdentity, AdminServices, EmptyBody,
+    AdminIdentity, AdminServices, EmptyBody,
 };
-use crate::audit::{AuditAction, AuditMetadata};
 use crate::{Error, Profile, UserId};
 use axum::{
     extract::{Path, Query, State},
@@ -83,26 +82,21 @@ async fn create(
         Ok(request) => request,
         Err(rejection) => return json_rejection(rejection),
     };
-    match services.profiles.create(UserId(request.user_id)) {
-        Ok(issued) => {
-            record_audit(
-                &services,
-                AuditAction::ProfileCreate,
-                Some(issued.profile.id.0),
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            json_ok(
-                StatusCode::CREATED,
-                &IssuedResponse {
-                    profile: ProfileResponse::from(issued.profile.clone()),
-                    download: DownloadResponse {
-                        filename: &issued.download.filename,
-                        contents: issued.download.contents.as_str(),
-                    },
+    let actor = self::identity(identity).username;
+    match services
+        .profiles
+        .create_audited(&actor, UserId(request.user_id))
+    {
+        Ok(issued) => json_ok(
+            StatusCode::CREATED,
+            &IssuedResponse {
+                profile: ProfileResponse::from(issued.profile.clone()),
+                download: DownloadResponse {
+                    filename: &issued.download.filename,
+                    contents: issued.download.contents.as_str(),
                 },
-            )
-        }
+            },
+        ),
         Err(error) => control_error(error),
     }
 }
@@ -158,26 +152,18 @@ async fn reissue(
     if let Err(rejection) = payload {
         return json_rejection(rejection);
     }
-    match services.profiles.reissue(id) {
-        Ok(issued) => {
-            record_audit(
-                &services,
-                AuditAction::ProfileReissue,
-                Some(id.0),
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            json_ok(
-                StatusCode::OK,
-                &IssuedResponse {
-                    profile: ProfileResponse::from(issued.profile.clone()),
-                    download: DownloadResponse {
-                        filename: &issued.download.filename,
-                        contents: issued.download.contents.as_str(),
-                    },
+    let actor = self::identity(identity).username;
+    match services.profiles.reissue_audited(&actor, id) {
+        Ok(issued) => json_ok(
+            StatusCode::OK,
+            &IssuedResponse {
+                profile: ProfileResponse::from(issued.profile.clone()),
+                download: DownloadResponse {
+                    filename: &issued.download.filename,
+                    contents: issued.download.contents.as_str(),
                 },
-            )
-        }
+            },
+        ),
         Err(error) => control_error(error),
     }
 }
@@ -191,17 +177,9 @@ async fn revoke(
         Ok(id) => id,
         Err(error) => return control_error(error),
     };
-    match services.profiles.revoke(id) {
-        Ok(_) => {
-            record_audit(
-                &services,
-                AuditAction::ProfileRevoke,
-                Some(id.0),
-                AuditMetadata::None,
-                &self::identity(identity),
-            );
-            empty_response(StatusCode::NO_CONTENT)
-        }
+    let actor = self::identity(identity).username;
+    match services.profiles.revoke_audited(&actor, id) {
+        Ok(_) => empty_response(StatusCode::NO_CONTENT),
         Err(error) => control_error(error),
     }
 }

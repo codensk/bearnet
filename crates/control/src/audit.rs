@@ -1,7 +1,7 @@
 use crate::db::{format_timestamp, parse_timestamp};
 use crate::{ControlDb, Error, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, Row, TransactionBehavior};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -24,6 +24,12 @@ pub(crate) enum AuditAction {
     SettingsApplyFailed,
     MaintenanceApplyUpdate,
     MaintenanceRollback,
+    MaintenanceApplyUpdateIntent,
+    MaintenanceRollbackIntent,
+    MaintenanceApplyUpdateFailed,
+    MaintenanceRollbackFailed,
+    MaintenanceApplyUpdateUncertain,
+    MaintenanceRollbackUncertain,
 }
 
 impl AuditAction {
@@ -44,6 +50,12 @@ impl AuditAction {
             Self::SettingsApplyFailed => "settings.apply_failed",
             Self::MaintenanceApplyUpdate => "maintenance.apply_update",
             Self::MaintenanceRollback => "maintenance.rollback",
+            Self::MaintenanceApplyUpdateIntent => "maintenance.apply_update_intent",
+            Self::MaintenanceRollbackIntent => "maintenance.rollback_intent",
+            Self::MaintenanceApplyUpdateFailed => "maintenance.apply_update_failed",
+            Self::MaintenanceRollbackFailed => "maintenance.rollback_failed",
+            Self::MaintenanceApplyUpdateUncertain => "maintenance.apply_update_uncertain",
+            Self::MaintenanceRollbackUncertain => "maintenance.rollback_uncertain",
         }
     }
 }
@@ -116,17 +128,162 @@ impl AuditService {
             page_size,
         })
     }
+}
 
-    pub(crate) fn record(
-        &self,
-        actor: &str,
-        action: AuditAction,
-        entity_id: Option<Uuid>,
-        metadata: AuditMetadata,
-    ) -> Result<u64> {
-        let connection = self.db.lock_connection()?;
-        insert_event(&connection, actor, action, entity_id, metadata)
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MaintenanceOperationKind {
+    ApplyUpdate,
+    Rollback,
+}
+
+impl MaintenanceOperationKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ApplyUpdate => "apply_update",
+            Self::Rollback => "rollback",
+        }
     }
+
+    fn intent_action(self) -> AuditAction {
+        match self {
+            Self::ApplyUpdate => AuditAction::MaintenanceApplyUpdateIntent,
+            Self::Rollback => AuditAction::MaintenanceRollbackIntent,
+        }
+    }
+
+    fn outcome_action(self, succeeded: bool) -> AuditAction {
+        match (self, succeeded) {
+            (Self::ApplyUpdate, true) => AuditAction::MaintenanceApplyUpdate,
+            (Self::ApplyUpdate, false) => AuditAction::MaintenanceApplyUpdateFailed,
+            (Self::Rollback, true) => AuditAction::MaintenanceRollback,
+            (Self::Rollback, false) => AuditAction::MaintenanceRollbackFailed,
+        }
+    }
+
+    fn uncertain_action(self) -> AuditAction {
+        match self {
+            Self::ApplyUpdate => AuditAction::MaintenanceApplyUpdateUncertain,
+            Self::Rollback => AuditAction::MaintenanceRollbackUncertain,
+        }
+    }
+}
+
+pub struct MaintenanceJournal {
+    db: Arc<ControlDb>,
+}
+
+impl MaintenanceJournal {
+    pub fn new(db: Arc<ControlDb>) -> Self {
+        Self { db }
+    }
+
+    pub(crate) fn begin(&self, actor: &str, operation: MaintenanceOperationKind) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        let now = format_timestamp(Utc::now());
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if unresolved_maintenance(&transaction)? {
+            return Err(Error::MaintenanceRecoveryRequired);
+        }
+        transaction.execute(
+            "INSERT INTO maintenance_operations \
+             (id, actor, operation, state, created_at, completed_at) \
+             VALUES (?1, ?2, ?3, 'pending', ?4, NULL)",
+            params![id.to_string(), actor, operation.as_str(), now],
+        )?;
+        insert_event(
+            &transaction,
+            actor,
+            operation.intent_action(),
+            Some(id),
+            AuditMetadata::None,
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn finish(
+        &self,
+        id: Uuid,
+        operation: MaintenanceOperationKind,
+        succeeded: bool,
+        actor: &str,
+    ) -> Result<()> {
+        let state = if succeeded { "completed" } else { "failed" };
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = transaction.execute(
+            "UPDATE maintenance_operations SET state = ?2, completed_at = ?3 \
+             WHERE id = ?1 AND state = 'pending'",
+            params![id.to_string(), state, format_timestamp(Utc::now())],
+        )?;
+        if affected != 1 {
+            return Err(Error::MaintenanceRecoveryRequired);
+        }
+        insert_event(
+            &transaction,
+            actor,
+            operation.outcome_action(succeeded),
+            Some(id),
+            AuditMetadata::None,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn has_unresolved(&self) -> Result<bool> {
+        let connection = self.db.lock_connection()?;
+        unresolved_maintenance(&connection)
+    }
+
+    pub fn recover_interrupted(&self) -> Result<usize> {
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let interrupted = transaction
+            .prepare(
+                "SELECT id, actor, operation FROM maintenance_operations \
+                 WHERE state = 'pending' ORDER BY created_at, id",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (id, actor, operation) in &interrupted {
+            let id = Uuid::parse_str(id).map_err(|_| Error::MaintenanceRecoveryRequired)?;
+            let operation = match operation.as_str() {
+                "apply_update" => MaintenanceOperationKind::ApplyUpdate,
+                "rollback" => MaintenanceOperationKind::Rollback,
+                _ => return Err(Error::MaintenanceRecoveryRequired),
+            };
+            transaction.execute(
+                "UPDATE maintenance_operations SET state = 'recovery_required', completed_at = ?2 \
+                 WHERE id = ?1 AND state = 'pending'",
+                params![id.to_string(), format_timestamp(Utc::now())],
+            )?;
+            insert_event(
+                &transaction,
+                actor,
+                operation.uncertain_action(),
+                Some(id),
+                AuditMetadata::None,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(interrupted.len())
+    }
+}
+
+fn unresolved_maintenance(connection: &Connection) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM maintenance_operations \
+         WHERE state IN ('pending', 'recovery_required'))",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn insert_event(

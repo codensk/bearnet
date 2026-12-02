@@ -936,3 +936,432 @@ async fn complete_production_application_mounts_admin_and_internal_routers_witho
     let response = send(&app, internal).await;
     assert_eq!(response.status, StatusCode::NO_CONTENT);
 }
+
+fn reject_audit_inserts(database_path: &std::path::Path) {
+    let connection = Connection::open(database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_administrative_audit \
+             BEFORE INSERT ON audit_events BEGIN \
+             SELECT RAISE(ABORT, 'injected audit failure'); \
+             END;",
+        )
+        .unwrap();
+}
+
+fn stored_audit_count(database_path: &std::path::Path, action: &str) -> i64 {
+    let connection = Connection::open(database_path).unwrap();
+    connection
+        .query_row(
+            "SELECT count(*) FROM audit_events WHERE action = ?1",
+            [action],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn administrative_audit_failure_rolls_back_user_and_profile_creation_without_exposing_secrets(
+) {
+    let user_fixture = Fixture::new();
+    reject_audit_inserts(&user_fixture.database_path);
+    let response = send(
+        &user_fixture.app,
+        user_fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/users",
+                Some(user_body("Audit rollback")),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let connection = Connection::open(&user_fixture.database_path).unwrap();
+    let users: i64 = connection
+        .query_row("SELECT count(*) FROM users", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(users, 0);
+    assert_eq!(
+        RuntimeSnapshot::load(&user_fixture.runtime_path)
+            .unwrap()
+            .revision,
+        0
+    );
+
+    let profile_fixture = Fixture::new();
+    let user = profile_fixture
+        .db
+        .create_user(NewUser {
+            name: "Profile audit rollback".to_owned(),
+            expires_at: None,
+            quota_bytes: None,
+            max_sessions: 1,
+        })
+        .unwrap();
+    reject_audit_inserts(&profile_fixture.database_path);
+    let response = send(
+        &profile_fixture.app,
+        profile_fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/profiles",
+                Some(json!({"user_id": user.id.0})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response.json().get("download").is_none());
+    let connection = Connection::open(&profile_fixture.database_path).unwrap();
+    let profiles: i64 = connection
+        .query_row("SELECT count(*) FROM profiles", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(profiles, 0);
+    assert_eq!(
+        RuntimeSnapshot::load(&profile_fixture.runtime_path)
+            .unwrap()
+            .revision,
+        0
+    );
+}
+
+#[tokio::test]
+async fn administrative_audit_survives_post_commit_publication_failure() {
+    let fixture = Fixture::new();
+    let user = fixture
+        .db
+        .create_user(NewUser {
+            name: "Before publication failure".to_owned(),
+            expires_at: None,
+            quota_bytes: Some(1000),
+            max_sessions: 2,
+        })
+        .unwrap();
+    std::fs::remove_file(&fixture.runtime_path).unwrap();
+    std::fs::create_dir(&fixture.runtime_path).unwrap();
+
+    let response = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::PUT,
+                &format!("/api/v1/users/{}", user.id.0),
+                Some(json!({
+                    "name": "Committed with audit",
+                    "expires_at": null,
+                    "quota_bytes": 1000,
+                    "max_sessions": 2
+                })),
+            ),
+            true,
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        fixture.db.user(user.id).unwrap().name,
+        "Committed with audit"
+    );
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let revision: i64 = connection
+        .query_row(
+            "SELECT revision FROM runtime_outbox WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(stored_audit_count(&fixture.database_path, "user.update"), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn administrative_audit_maintenance_persists_intent_before_helper_and_completion_afterward() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let fixture = Fixture::new();
+    let database_path = fixture.database_path.clone();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request).await.unwrap();
+        let connection = Connection::open(database_path).unwrap();
+        let pending: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM maintenance_operations \
+                 WHERE operation = 'apply_update' AND state = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1, "helper ran without a durable pending intent");
+        stream
+            .write_all(b"{\"state\":\"healthy\",\"current_version\":\"1.0.0\",\"available_version\":null}\n")
+            .await
+            .unwrap();
+    });
+    let mut services = fixture.services.clone();
+    services.maintenance = Arc::new(MaintenanceService::new(&socket_path));
+    let app = admin_router_with_mode(services, AdminHttpMode::LoopbackTest);
+
+    let response = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    peer.await.unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let completed: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM maintenance_operations \
+             WHERE operation = 'apply_update' AND state = 'completed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(completed, 1);
+    assert_eq!(
+        stored_audit_count(&fixture.database_path, "maintenance.apply_update_intent"),
+        1
+    );
+    assert_eq!(
+        stored_audit_count(&fixture.database_path, "maintenance.apply_update"),
+        1
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn administrative_audit_maintenance_outcome_failure_is_explicit_and_recoverable() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let socket_directory = tempdir().unwrap();
+    let socket_path = socket_directory.path().join("helper.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let fixture = Fixture::new();
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_maintenance_completion_audit \
+             BEFORE INSERT ON audit_events \
+             WHEN NEW.action = 'maintenance.apply_update' BEGIN \
+             SELECT RAISE(ABORT, 'injected completion audit failure'); \
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request).await.unwrap();
+        stream
+            .write_all(b"{\"state\":\"healthy\",\"current_version\":\"1.0.0\",\"available_version\":null}\n")
+            .await
+            .unwrap();
+    });
+    let mut services = fixture.services.clone();
+    services.maintenance = Arc::new(MaintenanceService::new(&socket_path));
+    let app = admin_router_with_mode(services, AdminHttpMode::LoopbackTest);
+
+    let response = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/maintenance/apply-update",
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    peer.await.unwrap();
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.json()["code"], "maintenance_recovery_required");
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let pending: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM maintenance_operations \
+             WHERE operation = 'apply_update' AND state = 'pending'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pending, 1,
+        "uncertain helper outcome lost its durable intent"
+    );
+}
+
+fn assert_documented_response(document: &Value, path: &str, method: &str, status: StatusCode) {
+    let responses = document["paths"][path][method]["responses"]
+        .as_object()
+        .unwrap();
+    assert!(
+        responses.contains_key(status.as_str()),
+        "missing documented {status} for {method} {path}"
+    );
+    if status != StatusCode::OK {
+        assert!(
+            !responses.contains_key("200"),
+            "generic 200 remains on {method} {path}, whose observed status is {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn openapi_contract_settings_example_deserializes_and_validates() {
+    let fixture = Fixture::new();
+    let document = send(
+        &fixture.app,
+        fixture.auth(request(Method::GET, "/api/v1/openapi.json", None), false),
+    )
+    .await
+    .json();
+    let example = document["paths"]["/api/v1/settings"]["put"]["requestBody"]["content"]
+        ["application/json"]["example"]
+        .clone();
+    assert_eq!(example["expected_revision"], 1);
+    let settings: SettingsInput = serde_json::from_value(example["settings"].clone())
+        .expect("documented settings example must satisfy the real request deserializer");
+    ValidatedSettings::validate(settings, None, &AvailablePorts)
+        .expect("documented complete settings example must pass validation");
+}
+
+#[tokio::test]
+async fn openapi_contract_matches_live_create_no_content_and_unavailable_responses() {
+    let fixture = Fixture::new();
+    let document = send(
+        &fixture.app,
+        fixture.auth(request(Method::GET, "/api/v1/openapi.json", None), false),
+    )
+    .await
+    .json();
+
+    let created = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/users",
+                Some(user_body("OpenAPI user")),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let user_id = created.json()["id"].as_str().unwrap().to_owned();
+    assert_documented_response(&document, "/api/v1/users", "post", created.status);
+    assert_eq!(
+        document["paths"]["/internal/v1/sessions/{id}/close"]["post"]["responses"]["404"]
+            ["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/LegacyAuthError"
+    );
+    assert_eq!(
+        document["paths"]["/api/v1/metrics/summary"]["get"]["responses"]["401"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/LegacyAuthError"
+    );
+    assert_eq!(
+        document["paths"]["/api/v1/users"]["post"]["responses"]["201"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/UserResponse"
+    );
+
+    let issued = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/profiles",
+                Some(json!({"user_id": user_id})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::CREATED);
+    let profile_id = issued.json()["profile"]["id"].as_str().unwrap().to_owned();
+    assert_documented_response(&document, "/api/v1/profiles", "post", issued.status);
+    assert_eq!(
+        document["paths"]["/api/v1/profiles"]["post"]["responses"]["201"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/IssuedProfileResponse"
+    );
+
+    let download = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::GET,
+                &format!("/api/v1/profiles/{profile_id}/download"),
+                None,
+            ),
+            false,
+        ),
+    )
+    .await;
+    assert_documented_response(
+        &document,
+        "/api/v1/profiles/{id}/download",
+        "get",
+        download.status,
+    );
+
+    let backup = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::POST, "/api/v1/backup", Some(json!({}))),
+            true,
+        ),
+    )
+    .await;
+    assert_documented_response(&document, "/api/v1/backup", "post", backup.status);
+
+    let disabled = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                &format!("/api/v1/users/{user_id}/disable"),
+                Some(json!({})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::NO_CONTENT);
+    assert_documented_response(
+        &document,
+        "/api/v1/users/{id}/disable",
+        "post",
+        disabled.status,
+    );
+    assert!(
+        document["paths"]["/api/v1/users/{id}/disable"]["post"]["responses"]["204"]
+            .get("content")
+            .is_none()
+    );
+}
