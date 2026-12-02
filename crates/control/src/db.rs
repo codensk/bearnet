@@ -166,7 +166,7 @@ impl ControlDb {
         Ok(())
     }
 
-    fn lock_connection(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn lock_connection(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection
             .lock()
             .map_err(|_| Error::ConnectionPoisoned)
@@ -243,11 +243,11 @@ fn user_from_row(row: &Row<'_>) -> rusqlite::Result<User> {
     })
 }
 
-fn format_timestamp(timestamp: DateTime<Utc>) -> String {
+pub(crate) fn format_timestamp(timestamp: DateTime<Utc>) -> String {
     timestamp.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-fn parse_timestamp(value: &str, column: usize) -> rusqlite::Result<DateTime<Utc>> {
+pub(crate) fn parse_timestamp(value: &str, column: usize) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .map(|timestamp| timestamp.with_timezone(&Utc))
         .map_err(|error| conversion_error(column, Type::Text, error))
