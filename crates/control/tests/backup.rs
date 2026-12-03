@@ -1589,6 +1589,16 @@ async fn previous_profile_noise_and_ip_packets_work_after_restore_restart_over_u
     };
     let gateway_shutdown = CancellationToken::new();
     let gateway = tokio::spawn(run_gateway(gateway_config, gateway_shutdown.clone()));
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            if TcpStream::connect(gateway_address).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("gateway did not bind its listener");
     let (mut websocket, mut https_session) =
         websocket_client(gateway_address, server_public, &https).await;
     websocket
