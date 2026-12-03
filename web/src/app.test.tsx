@@ -52,7 +52,7 @@ describe('App session routing', () => {
     expect(window.location.pathname).toBe('/login');
     expect(window.history.state).toMatchObject({ from: '/users' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(document.title).toBe('Вход | BearNet');
+    await waitFor(() => expect(document.title).toBe('Вход | BearNet'));
 
     const user = userEvent.setup();
     await user.type(screen.getByLabelText('Имя пользователя', { exact: false }), 'Admin');
