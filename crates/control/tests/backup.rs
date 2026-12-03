@@ -96,16 +96,28 @@ struct Fixture {
     profiles: Arc<ProfileService>,
     settings: Arc<SettingsService>,
     service: Arc<BackupService>,
+    server_config_path: Option<PathBuf>,
     totp_secret: String,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_server_config(false)
+    }
+
+    fn new_with_server_config(full_node: bool) -> Self {
         let directory = tempdir().unwrap();
         let config_path = directory.path().join("control.toml");
         let database_path = directory.path().join("control.db");
         let runtime_path = directory.path().join("runtime.json");
-        let text = config_text(directory.path(), &hex::encode(SERVER_PRIVATE));
+        let mut text = config_text(directory.path(), &hex::encode(SERVER_PRIVATE));
+        let server_config_path = full_node.then(|| directory.path().join("server.toml"));
+        if let Some(path) = &server_config_path {
+            text = text.replace(
+                "\n[settings]\n",
+                &format!("\nserver_config_path = {:?}\n\n[settings]\n", path),
+            );
+        }
         std::fs::write(&config_path, &text).unwrap();
         let config = ControlConfig::parse(&text).unwrap();
         let db = Arc::new(ControlDb::open(&database_path).unwrap());
@@ -163,8 +175,52 @@ impl Fixture {
             profiles,
             settings,
             service,
+            server_config_path,
             totp_secret,
         }
+    }
+
+    fn new_full_node() -> Self {
+        let fixture = Self::new_with_server_config(true);
+        fixture.create_profile("Full-node restored profile", 9_000);
+        fixture.write_server_config(
+            SERVER_PRIVATE,
+            "backup-test-service-token-at-least-32-bytes",
+        );
+        fixture
+    }
+
+    fn write_server_config(&self, private: [u8; 32], service_token: &str) {
+        let path = self.server_config_path.as_ref().unwrap();
+        let snapshot = RuntimeSnapshot::load(&self.runtime_path).unwrap();
+        let profiles = snapshot
+            .profiles
+            .iter()
+            .map(|profile| {
+                format!(
+                    "[[profiles]]\nid = \"{}\"\npublic_key = \"{}\"\ntunnel_ips = [{}]\n",
+                    profile.id,
+                    profile.public_key,
+                    profile
+                        .tunnel_ips
+                        .iter()
+                        .map(|address| format!("\"{address}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect::<String>();
+        std::fs::write(
+            path,
+            format!(
+                "version = 1\nlisten_addr = \"127.0.0.1:51820\"\ntun_name = \"bn9restore0\"\nqueue_capacity = 321\nshard_count = 3\ncookie_policy = \"allow-cookieless\"\n\n[server]\nidentity_private_key = \"{}\"\n\n[control]\nendpoint = \"http://127.0.0.1:19443\"\nservice_token = \"{}\"\n\n{}",
+                hex::encode(private),
+                service_token,
+                profiles,
+            ),
+        )
+        .unwrap();
+        ServerConfig::load(path).unwrap();
     }
 
     fn reauth(&self) -> AdminReauth {
@@ -249,7 +305,8 @@ impl Fixture {
 }
 
 fn encrypt_payload(payload: &[u8], passphrase: &str) -> AgeEncryptedArchive {
-    let recipient = age::scrypt::Recipient::new(SecretString::from(passphrase.to_owned()));
+    let mut recipient = age::scrypt::Recipient::new(SecretString::from(passphrase.to_owned()));
+    recipient.set_work_factor(18);
     AgeEncryptedArchive::new(age::encrypt(&recipient, payload).unwrap()).unwrap()
 }
 
@@ -398,6 +455,176 @@ fn export_uses_online_backup_and_archive_round_trip_preserves_public_node_state(
     assert!(!String::from_utf8_lossy(&restored_db_bytes).contains(credential));
     assert!(!restored_config.contains(profile_private));
     assert!(!restored_config.contains(credential));
+}
+
+#[test]
+fn full_node_archive_restores_dependent_identity_token_options_and_public_profiles() {
+    let fixture = Fixture::new_full_node();
+    let archived_server = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    let archive = fixture.export();
+    let entries = decode_payload(&decrypt_payload(&archive, PASSPHRASE));
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().any(|(name, _)| name == "server.toml"));
+
+    fixture.create_profile("Post-backup profile", 12_000);
+    fixture.write_server_config([0x24; 32], "deliberately-different-service-token");
+    assert_ne!(
+        std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap(),
+        archived_server
+    );
+    fixture.restore(archive, PASSPHRASE).unwrap();
+
+    let restored = std::fs::read_to_string(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    assert_eq!(restored.as_bytes(), archived_server);
+    assert!(restored.contains(&hex::encode(SERVER_PRIVATE)));
+    assert!(restored.contains("backup-test-service-token-at-least-32-bytes"));
+    assert!(!restored.contains("deliberately-different-service-token"));
+    let parsed = ServerConfig::load(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    assert_eq!(parsed.queue_capacity.get(), 321);
+    assert_eq!(parsed.shard_count.get(), 3);
+    assert_eq!(parsed.tun_name, "bn9restore0");
+    assert_eq!(parsed.profile_count(), 1);
+    let (_, profiles, _) = public_state(&fixture.database_path);
+    assert_eq!(profiles.len(), 1);
+}
+
+#[test]
+fn dependent_config_missing_mismatch_or_wrong_deployment_shape_fails_before_mutation() {
+    for mode in [
+        "missing-entry",
+        "identity",
+        "token",
+        "endpoint",
+        "listen",
+        "profile",
+        "resources",
+        "tun",
+    ] {
+        let fixture = Fixture::new_full_node();
+        let archive = fixture.export();
+        let mut payload = decrypt_payload(&archive, PASSPHRASE);
+        if mode == "missing-entry" {
+            payload = replace_entry(&payload, "server.toml", None);
+        } else {
+            let server = decode_payload(&payload)
+                .into_iter()
+                .find(|(name, _)| name == "server.toml")
+                .unwrap()
+                .1;
+            let mut server = String::from_utf8(server).unwrap();
+            match mode {
+                "identity" => {
+                    server = server.replace(&hex::encode(SERVER_PRIVATE), &hex::encode([0x24; 32]))
+                }
+                "token" => {
+                    server = server.replace("backup-test-service-token-at-least-32-bytes", "wrong")
+                }
+                "endpoint" => server = server.replace("19443", "19444"),
+                "listen" => server = server.replace("51820", "51821"),
+                "profile" => {
+                    server = server.replace("tunnel_ips = [", "tunnel_ips = [\"198.51.100.99\", ")
+                }
+                "resources" => {
+                    server = server.replace("queue_capacity = 321", "queue_capacity = 0")
+                }
+                "tun" => server = server.replace("bn9restore0", "invalid/name"),
+                _ => unreachable!(),
+            }
+            payload = replace_entry(&payload, "server.toml", Some(server.into_bytes()));
+        }
+        let before = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();
+        let modified = encrypt_payload(&payload, PASSPHRASE);
+        assert!(fixture.restore(modified, PASSPHRASE).is_err(), "{mode}");
+        assert_eq!(
+            std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap(),
+            before,
+            "{mode}"
+        );
+        assert_eq!(fixture.db.list_users().unwrap().len(), 1, "{mode}");
+        assert!(!fixture.service.restart_required(), "{mode}");
+    }
+
+    let full = Fixture::new_full_node();
+    let archive = full.export();
+    let control_only = Fixture::new();
+    control_only.create_profile("Control-only profile", 1_000);
+    assert!(matches!(
+        control_only.restore(archive, PASSPHRASE),
+        Err(Error::BackupValidation)
+    ));
+    assert_eq!(
+        control_only.db.list_users().unwrap()[0].name,
+        "Control-only profile"
+    );
+    assert!(!control_only.service.restart_required());
+}
+
+#[test]
+fn restore_fences_newer_authentication_before_replay_capture_and_installation() {
+    let fixture = Fixture::new();
+    let archive = fixture.export();
+    let restore_time = Utc::now();
+    let restore_step = restore_time.timestamp() / 30;
+    Connection::open(&fixture.database_path)
+        .unwrap()
+        .execute(
+            "UPDATE admins SET last_totp_step = ?1 WHERE id = 1",
+            [restore_step - 1],
+        )
+        .unwrap();
+    fixture.service.fail_next(RestoreFault::InstallPrepared);
+    let restoring = Arc::clone(&fixture.service);
+    let credentials = AdminReauth::new(
+        "Admin",
+        PASSWORD.to_owned(),
+        totp_code_at(&fixture.totp_secret, restore_time),
+    );
+    let worker = std::thread::spawn(move || restoring.restore(archive, credentials, PASSPHRASE));
+    fixture.service.wait_for_install_pause();
+
+    let auth = Arc::clone(&fixture.auth);
+    let secret = fixture.totp_secret.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let login = std::thread::spawn(move || {
+        let result = auth.login(
+            bearnet_control::LoginRequest {
+                username: "Admin".to_owned(),
+                password: PASSWORD.to_owned(),
+                totp: totp_code_at(&secret, restore_time + chrono::Duration::seconds(30)),
+            },
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        sender.send(result).unwrap();
+    });
+    let early = receiver.recv_timeout(Duration::from_secs(2));
+    if early.is_ok() {
+        fixture.service.release_install_pause();
+    }
+    let login_result = match early {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            fixture.service.release_install_pause();
+            receiver.recv_timeout(TEST_TIMEOUT).unwrap()
+        }
+        Err(error) => panic!("authentication worker disconnected: {error}"),
+    };
+    assert!(matches!(login_result, Err(Error::RestartRequired)));
+    worker.join().unwrap().unwrap();
+    login.join().unwrap();
+
+    let connection = Connection::open(&fixture.database_path).unwrap();
+    let boundary: i64 = connection
+        .query_row(
+            "SELECT last_totp_step FROM admins WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(boundary >= restore_step);
+    let sessions: i64 = connection
+        .query_row("SELECT count(*) FROM admin_sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sessions, 0);
 }
 
 #[test]
@@ -724,6 +951,50 @@ fn replacement_faults_roll_back_and_interrupted_journal_recovers_on_startup() {
         .query_row("SELECT name FROM users", [], |row| row.get(0))
         .unwrap();
     assert_eq!(name, "Startup recovery");
+    assert!(!BackupService::recovery_journal_path(&fixture.config_path).exists());
+}
+
+#[test]
+fn dependent_replacement_faults_roll_back_and_startup_recovers_the_same_journal() {
+    for fault in [
+        RestoreFault::ServerConfigBackup,
+        RestoreFault::ServerConfigInstall,
+    ] {
+        let fixture = Fixture::new_full_node();
+        let archive = fixture.export();
+        let before = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();
+        fixture.service.fail_next(fault);
+        assert!(fixture.restore(archive, PASSPHRASE).is_err());
+        assert_eq!(
+            std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(fixture.db.list_users().unwrap().len(), 1);
+        assert!(!fixture.service.restart_required());
+        assert_eq!(
+            BackupService::recover_interrupted(&fixture.config_path).unwrap(),
+            0
+        );
+    }
+
+    let fixture = Fixture::new_full_node();
+    let archive = fixture.export();
+    let before = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    fixture
+        .service
+        .fail_next(RestoreFault::DatabaseInstallAndRollback);
+    assert!(matches!(
+        fixture.restore(archive, PASSPHRASE),
+        Err(Error::BackupRecoveryRequired)
+    ));
+    assert_eq!(
+        BackupService::recover_interrupted(&fixture.config_path).unwrap(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap(),
+        before
+    );
     assert!(!BackupService::recovery_journal_path(&fixture.config_path).exists());
 }
 

@@ -163,6 +163,7 @@ impl Fixture {
             service_token: "admin-api-test-service-token".to_owned(),
             server_identity_private_key: hex::encode([0x42; 32]),
             maintenance_socket: directory.path().join("missing-helper.sock"),
+            server_config_path: None,
             settings: settings(),
         };
         std::fs::write(&config_path, toml::to_string(&control_config).unwrap()).unwrap();

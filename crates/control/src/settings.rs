@@ -543,6 +543,8 @@ pub struct ControlConfig {
     pub service_token: String,
     pub server_identity_private_key: String,
     pub maintenance_socket: PathBuf,
+    #[serde(default)]
+    pub server_config_path: Option<PathBuf>,
     pub settings: SettingsInput,
 }
 

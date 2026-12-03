@@ -238,6 +238,7 @@ runtime_path = "$SCENARIO_DIR/runtime.json"
 service_token = "$SERVICE_TOKEN"
 server_identity_private_key = "$SERVER_PRIVATE"
 maintenance_socket = "$SCENARIO_DIR/helper.sock"
+server_config_path = "$SERVER_CONFIG"
 
 [settings]
 admin_port = $CONTROL_PORT
@@ -345,7 +346,7 @@ PY
         cargo run --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p bearnet-control \
         --example verify-age-archive -- "$SCENARIO_DIR/archive.age" \
         >"$SCENARIO_DIR/age-verify.log" 2>&1
-    grep -q '^BEARNET_AGE_ARCHIVE_OK version=1 entries=3' "$SCENARIO_DIR/age-verify.log" || {
+    grep -q '^BEARNET_AGE_ARCHIVE_OK version=1 entries=4' "$SCENARIO_DIR/age-verify.log" || {
         netns_error "independent age verification failed"
         return 1
     }
@@ -522,6 +523,22 @@ wait_for_accounting_to_settle
 }
 log "exporting and independently verifying the age archive"
 export_archive
+ARCHIVED_SERVER_SHA256=$(sha256sum "$SERVER_CONFIG" | awk '{print $1}')
+python3 - "$SERVER_CONFIG" "$SERVER_PRIVATE" "$SERVICE_TOKEN" <<'PY'
+import sys
+path, private, token = sys.argv[1:]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+text = text.replace(f'identity_private_key = "{private}"', f'identity_private_key = "{"24" * 32}"')
+text = text.replace(f'service_token = "{token}"', 'service_token = "deliberately-different-service-token"')
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PY
+chmod 0600 "$SERVER_CONFIG"
+[[ $(sha256sum "$SERVER_CONFIG" | awk '{print $1}') != "$ARCHIVED_SERVER_SHA256" ]] || {
+    netns_error "failed to install deliberately different dependent identity/token"
+    exit 1
+}
 log "checking same-step replay, wrong passphrase, and tamper rejection"
 restore_archive "$SCENARIO_DIR/archive.age" "$ARCHIVE_PASSPHRASE" 401 invalid_reauthentication
 fresh_reauth
@@ -539,6 +556,10 @@ restore_archive "$SCENARIO_DIR/tampered.age" "$ARCHIVE_PASSPHRASE" 400 backup_au
 fresh_reauth
 restore_archive "$SCENARIO_DIR/archive.age" "$ARCHIVE_PASSPHRASE" 200 ''
 [[ $(json_field "$SCENARIO_DIR/restore-response.json" restart_required) == True ]]
+[[ $(sha256sum "$SERVER_CONFIG" | awk '{print $1}') == "$ARCHIVED_SERVER_SHA256" ]] || {
+    netns_error "restore did not replace the deliberately different dependent config"
+    exit 1
+}
 log "stopping the complete node after the restore response"
 stop_node
 start_control
@@ -548,7 +569,6 @@ start_frontend
     netns_error "restored admin session was not revoked"
     exit 1
 }
-write_static_server_config
 start_server
 log "checking replay rejection after restart and performing a fresh login"
 python3 - "$SCENARIO_DIR/replay-request.json" "$ADMIN_PASSWORD" "$TOTP_CODE" <<'PY'

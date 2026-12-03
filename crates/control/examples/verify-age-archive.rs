@@ -8,7 +8,7 @@ use std::iter;
 use std::path::Path;
 
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
-const MAX_PLAINTEXT: u64 = 193 * 1024 * 1024;
+const MAX_PLAINTEXT: u64 = 194 * 1024 * 1024 + 64 * 1024;
 const MAGIC: &[u8; 8] = b"BEARNET\0";
 
 fn take<'a>(
@@ -78,13 +78,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     if take(&payload, &mut offset, 8)? != MAGIC || number(&payload, &mut offset, 4)? != 1 {
         return Err("unknown archive magic or version".into());
     }
-    if number(&payload, &mut offset, 4)? != 3 {
-        return Err("archive must contain exactly three entries".into());
+    let entry_count = number(&payload, &mut offset, 4)?;
+    if !matches!(entry_count, 3 | 4) {
+        return Err("archive must contain three or four entries".into());
     }
     let mut database = None;
     let mut config = None;
     let mut identity_key = None;
-    for _ in 0..3 {
+    let mut server_config = None;
+    for _ in 0..entry_count {
         let name_length = number(&payload, &mut offset, 2)? as usize;
         let name = std::str::from_utf8(take(&payload, &mut offset, name_length)?)?.to_owned();
         let length = number(&payload, &mut offset, 8)? as usize;
@@ -93,6 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "control.db" if database.is_none() => database = Some(contents),
             "control.toml" if config.is_none() => config = Some(contents),
             "server_identity.key" if identity_key.is_none() => identity_key = Some(contents),
+            "server.toml" if server_config.is_none() => server_config = Some(contents),
             _ => return Err("duplicate or unknown archive entry".into()),
         }
     }
@@ -111,9 +114,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     if configured_key != identity_key {
         return Err("configuration and separate server identity differ".into());
     }
-    IdentityKeyPair::from_private(identity_key)?;
+    IdentityKeyPair::from_private(identity_key.clone())?;
+    if parsed.server_config_path.is_some() != server_config.is_some()
+        || (entry_count == 3) != server_config.is_none()
+    {
+        return Err("archive and deployment shapes differ".into());
+    }
+    if let Some(server_config) = server_config {
+        let server: toml::Value = toml::from_str(std::str::from_utf8(&server_config)?)?;
+        let dependent_key = server
+            .get("server")
+            .and_then(|value| value.get("identity_private_key"))
+            .and_then(toml::Value::as_str)
+            .ok_or("missing dependent identity")?;
+        let service_token = server
+            .get("control")
+            .and_then(|value| value.get("service_token"))
+            .and_then(toml::Value::as_str)
+            .ok_or("missing dependent service token")?;
+        if hex::decode(dependent_key)? != identity_key || service_token != parsed.service_token {
+            return Err("dependent identity or service token differs".into());
+        }
+    }
     println!(
-        "BEARNET_AGE_ARCHIVE_OK version=1 entries=3 database_bytes={}",
+        "BEARNET_AGE_ARCHIVE_OK version=1 entries={} database_bytes={}",
+        entry_count,
         database.len()
     );
     Ok(())

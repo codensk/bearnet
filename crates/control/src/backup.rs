@@ -7,10 +7,12 @@ use age::secrecy::SecretString;
 use bearnet_protocol::IdentityKeyPair;
 use rusqlite::{backup::Backup, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::iter;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,16 +25,18 @@ use zeroize::{Zeroize, Zeroizing};
 pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_DATABASE_BYTES: u64 = 192 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_PLAINTEXT_BYTES: u64 = MAX_DATABASE_BYTES + MAX_CONFIG_BYTES + 64 * 1024;
+const MAX_PLAINTEXT_BYTES: u64 = MAX_DATABASE_BYTES + 2 * MAX_CONFIG_BYTES + 64 * 1024;
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 const MAX_PASSPHRASE_BYTES: usize = 1024;
 const SCRYPT_WORK_FACTOR: u8 = 18;
 const ARCHIVE_MAGIC: &[u8; 8] = b"BEARNET\0";
 const ARCHIVE_VERSION: u32 = 1;
-const ARCHIVE_ENTRIES: u32 = 3;
+const CONTROL_ARCHIVE_ENTRIES: u32 = 3;
+const FULL_NODE_ARCHIVE_ENTRIES: u32 = 4;
 const DATABASE_ENTRY: &str = "control.db";
 const CONFIG_ENTRY: &str = "control.toml";
 const IDENTITY_ENTRY: &str = "server_identity.key";
+const SERVER_CONFIG_ENTRY: &str = "server.toml";
 
 pub struct AgeEncryptedArchive(Vec<u8>);
 
@@ -89,7 +93,17 @@ pub enum RestoreFault {
     DatabaseInstallAndRollback,
     ConfigBackup,
     ConfigInstall,
+    ServerConfigBackup,
+    ServerConfigInstall,
     Commit,
+    InstallPrepared,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct InstallGate {
+    paused: bool,
+    released: bool,
 }
 
 #[derive(Clone)]
@@ -98,6 +112,7 @@ struct BackupPaths {
     database: PathBuf,
     runtime: PathBuf,
     maintenance_socket: PathBuf,
+    server_config: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -118,12 +133,43 @@ struct RecoveryJournal {
     staged_config: PathBuf,
     rollback_database: PathBuf,
     rollback_config: PathBuf,
+    #[serde(default)]
+    server_config: Option<PathBuf>,
+    #[serde(default)]
+    staged_server_config: Option<PathBuf>,
+    #[serde(default)]
+    rollback_server_config: Option<PathBuf>,
 }
 
 struct ParsedArchive {
     database: Zeroizing<Vec<u8>>,
     config: Zeroizing<Vec<u8>>,
     identity: Zeroizing<Vec<u8>>,
+    server_config: Option<Zeroizing<Vec<u8>>>,
+}
+
+#[derive(Deserialize)]
+struct DependentConfigFile {
+    server: DependentServer,
+    control: Option<DependentControl>,
+    #[serde(default)]
+    profiles: Vec<DependentProfile>,
+}
+
+#[derive(Deserialize)]
+struct DependentServer {
+    identity_private_key: String,
+}
+
+#[derive(Deserialize)]
+struct DependentControl {
+    endpoint: String,
+    service_token: String,
+}
+
+#[derive(Deserialize)]
+struct DependentProfile {
+    id: uuid::Uuid,
 }
 
 struct PreparedRestore {
@@ -157,6 +203,8 @@ pub struct BackupService {
     shutdown: CancellationToken,
     #[cfg(debug_assertions)]
     fault: std::sync::Mutex<Option<RestoreFault>>,
+    #[cfg(debug_assertions)]
+    install_gate: Arc<(std::sync::Mutex<InstallGate>, std::sync::Condvar)>,
 }
 
 impl BackupService {
@@ -175,6 +223,7 @@ impl BackupService {
         if configured.server_identity_private_key != config.server_identity_private_key
             || configured.database_path != config.database_path
             || configured.runtime_path != config.runtime_path
+            || configured.server_config_path != config.server_config_path
         {
             return Err(Error::BackupValidation);
         }
@@ -187,12 +236,15 @@ impl BackupService {
                 database: config.database_path.clone(),
                 runtime: config.runtime_path.clone(),
                 maintenance_socket: config.maintenance_socket.clone(),
+                server_config: config.server_config_path.clone(),
             },
             server_identity_private: Zeroizing::new(private),
             restart_required: AtomicBool::new(false),
             shutdown,
             #[cfg(debug_assertions)]
             fault: std::sync::Mutex::new(None),
+            #[cfg(debug_assertions)]
+            install_gate: Arc::default(),
         })
     }
 
@@ -204,6 +256,40 @@ impl BackupService {
     pub fn fail_next(&self, fault: RestoreFault) {
         *self.fault.lock().unwrap() = Some(fault);
     }
+
+    #[cfg(debug_assertions)]
+    pub fn wait_for_install_pause(&self) {
+        let (lock, wake) = &*self.install_gate;
+        let mut gate = lock.lock().unwrap();
+        while !gate.paused {
+            gate = wake.wait(gate).unwrap();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn release_install_pause(&self) {
+        let (lock, wake) = &*self.install_gate;
+        lock.lock().unwrap().released = true;
+        wake.notify_all();
+    }
+
+    #[cfg(debug_assertions)]
+    fn pause_at_install_if_requested(&self) {
+        if *self.fault.lock().unwrap() != Some(RestoreFault::InstallPrepared) {
+            return;
+        }
+        *self.fault.lock().unwrap() = None;
+        let (lock, wake) = &*self.install_gate;
+        let mut gate = lock.lock().unwrap();
+        gate.paused = true;
+        wake.notify_all();
+        while !gate.released {
+            gate = wake.wait(gate).unwrap();
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn pause_at_install_if_requested(&self) {}
 
     pub fn export(
         &self,
@@ -238,6 +324,15 @@ impl BackupService {
             return Err(Error::BackupValidation);
         }
 
+        if current.server_config_path != self.paths.server_config {
+            return Err(Error::BackupValidation);
+        }
+        let server_config = self
+            .paths
+            .server_config
+            .as_ref()
+            .map(|path| read_limited(path, MAX_CONFIG_BYTES))
+            .transpose()?;
         let snapshot_path = temporary_path(&self.paths.database, "export");
         create_empty_private(&snapshot_path)?;
         let cleanup = CleanupFiles(vec![snapshot_path.clone()]);
@@ -248,6 +343,9 @@ impl BackupService {
             backup.run_to_completion(128, Duration::ZERO, None)?;
         }
         check_integrity(&destination)?;
+        if let (Some(path), Some(bytes)) = (&self.paths.server_config, &server_config) {
+            validate_dependent_config(path, bytes, &current, &destination)?;
+        }
         drop(destination);
         let metadata = fs::metadata(&snapshot_path).map_err(Error::BackupIo)?;
         if metadata.len() > MAX_DATABASE_BYTES {
@@ -255,7 +353,12 @@ impl BackupService {
         }
         let database = read_limited(&snapshot_path, MAX_DATABASE_BYTES)?;
         drop(cleanup);
-        let payload = encode_archive(&database, &config_bytes, &self.server_identity_private)?;
+        let payload = encode_archive(
+            &database,
+            &config_bytes,
+            &self.server_identity_private,
+            server_config.as_ref().map(|bytes| bytes.as_slice()),
+        )?;
         encrypt_payload(&payload, passphrase)
     }
 
@@ -267,7 +370,19 @@ impl BackupService {
     ) -> Result<RestoreReport> {
         validate_passphrase(passphrase, &admin_reauth.password)?;
         let receipt = self.auth.reauthenticate(&admin_reauth)?;
-        let result = self.restore_validated(archive, passphrase, &receipt);
+        self.restart_required.store(true, Ordering::Release);
+        let old_connection = match self.db.retire_and_lock() {
+            Ok(connection) => connection,
+            Err(error) => return Err(error),
+        };
+        let result = match self.restore_validated(archive, passphrase, &receipt, &old_connection) {
+            Ok(prepared) => self.install_prepared(prepared, old_connection),
+            Err(error) => {
+                self.resume_after_rollback(&old_connection);
+                drop(old_connection);
+                Err(error)
+            }
+        };
         if result.is_err() && !self.restart_required() {
             let _ = self.audit_live(AuditAction::BackupRestoreFailed, &receipt.username);
         }
@@ -279,13 +394,16 @@ impl BackupService {
         archive: AgeEncryptedArchive,
         passphrase: &str,
         receipt: &crate::auth::ReauthReceipt,
-    ) -> Result<RestoreReport> {
+        old_connection: &Connection,
+    ) -> Result<PreparedRestore> {
         let plaintext = decrypt_payload(&archive, passphrase)?;
         let parsed = parse_archive(&plaintext)?;
+        if parsed.server_config.is_some() != self.paths.server_config.is_some() {
+            return Err(Error::BackupValidation);
+        }
         let config = self.validate_restored_config(&parsed.config, &parsed.identity)?;
-        let current_step = self.current_replay_boundary(receipt.totp_step)?;
-        let prepared = self.stage_restore(&parsed, &config, current_step, &receipt.username)?;
-        self.install_prepared(prepared)
+        let current_step = Self::current_replay_boundary(old_connection, receipt.totp_step)?;
+        self.stage_restore(&parsed, &config, current_step, &receipt.username)
     }
 
     fn validate_restored_config(
@@ -310,9 +428,13 @@ impl BackupService {
         }
         ValidatedSettings::validate(config.settings.clone(), None, &AvailablePorts)
             .map_err(|_| Error::BackupValidation)?;
+        if config.server_config_path.is_some() != self.paths.server_config.is_some() {
+            return Err(Error::BackupValidation);
+        }
         config.database_path = self.paths.database.clone();
         config.runtime_path = self.paths.runtime.clone();
         config.maintenance_socket = self.paths.maintenance_socket.clone();
+        config.server_config_path = self.paths.server_config.clone();
         let serialized = toml::to_string(&config).map_err(|_| Error::BackupValidation)?;
         if serialized.len() as u64 > MAX_CONFIG_BYTES {
             return Err(Error::BackupTooLarge);
@@ -320,8 +442,7 @@ impl BackupService {
         Ok(Zeroizing::new(serialized.into_bytes()))
     }
 
-    fn current_replay_boundary(&self, receipt_step: i64) -> Result<i64> {
-        let connection = self.db.lock_connection()?;
+    fn current_replay_boundary(connection: &Connection, receipt_step: i64) -> Result<i64> {
         let stored: Option<i64> = connection.query_row(
             "SELECT last_totp_step FROM admins WHERE id = 1",
             [],
@@ -344,14 +465,40 @@ impl BackupService {
         let staged_config = temporary_path(&self.paths.config, "restore-new");
         let rollback_database = temporary_path(&self.paths.database, "restore-old");
         let rollback_config = temporary_path(&self.paths.config, "restore-old");
-        let cleanup = CleanupFiles(vec![staged_database.clone(), staged_config.clone()]);
+        let staged_server_config = self
+            .paths
+            .server_config
+            .as_ref()
+            .map(|path| temporary_path(path, "restore-new"));
+        let rollback_server_config = self
+            .paths
+            .server_config
+            .as_ref()
+            .map(|path| temporary_path(path, "restore-old"));
+        let mut cleanup_paths = vec![staged_database.clone(), staged_config.clone()];
+        cleanup_paths.extend(staged_server_config.iter().cloned());
+        let cleanup = CleanupFiles(cleanup_paths);
         write_new_private(&staged_database, &parsed.database)?;
         write_new_private(&staged_config, config)?;
+        if let (Some(path), Some(bytes)) = (&staged_server_config, &parsed.server_config) {
+            write_new_private(path, bytes)?;
+        }
         let report = self
             .validate_staged_database(&staged_database, current_step, actor)
             .inspect_err(|_| {
                 remove_sidecars(&staged_database);
             })?;
+        if let Some(path) = &staged_server_config {
+            let restored_config = ControlConfig::parse(
+                std::str::from_utf8(config).map_err(|_| Error::BackupValidation)?,
+            )?;
+            let staged_connection = Connection::open(&staged_database)?;
+            let server_bytes = parsed
+                .server_config
+                .as_deref()
+                .ok_or(Error::BackupValidation)?;
+            validate_dependent_config(path, server_bytes, &restored_config, &staged_connection)?;
+        }
         let journal = RecoveryJournal {
             version: 1,
             state: JournalState::Prepared,
@@ -361,6 +508,9 @@ impl BackupService {
             staged_config,
             rollback_database,
             rollback_config,
+            server_config: self.paths.server_config.clone(),
+            staged_server_config,
+            rollback_server_config,
         };
         cleanup.disarm();
         Ok(PreparedRestore { journal, report })
@@ -422,9 +572,12 @@ impl BackupService {
         })
     }
 
-    fn install_prepared(&self, prepared: PreparedRestore) -> Result<RestoreReport> {
-        self.restart_required.store(true, Ordering::Release);
-        let old_connection = self.db.retire_and_lock()?;
+    fn install_prepared(
+        &self,
+        prepared: PreparedRestore,
+        old_connection: std::sync::MutexGuard<'_, Connection>,
+    ) -> Result<RestoreReport> {
+        self.pause_at_install_if_requested();
         if let Err(error) = old_connection
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
         {
@@ -484,10 +637,25 @@ impl BackupService {
         rename_synced(&journal.config, &journal.rollback_config)?;
         self.inject_fault(RestoreFault::ConfigInstall)?;
         rename_synced(&journal.staged_config, &journal.config)?;
+        if let (Some(destination), Some(staged), Some(rollback)) = (
+            &journal.server_config,
+            &journal.staged_server_config,
+            &journal.rollback_server_config,
+        ) {
+            self.inject_fault(RestoreFault::ServerConfigBackup)?;
+            rename_synced(destination, rollback)?;
+            self.inject_fault(RestoreFault::ServerConfigInstall)?;
+            rename_synced(staged, destination)?;
+        }
         Ok(())
     }
 
     fn rollback_files(&self, journal: &RecoveryJournal) -> Result<()> {
+        if let (Some(destination), Some(rollback)) =
+            (&journal.server_config, &journal.rollback_server_config)
+        {
+            restore_old_file(destination, rollback)?;
+        }
         restore_old_file(&journal.config, &journal.rollback_config)?;
         self.inject_fault(RestoreFault::DatabaseRollback)?;
         restore_old_file(&journal.database, &journal.rollback_database)?;
@@ -546,10 +714,24 @@ impl BackupService {
         }
         let journal: RecoveryJournal =
             serde_json::from_slice(&bytes).map_err(|_| Error::BackupRecoveryRequired)?;
-        if journal.version != 1 {
+        if journal.version != 1
+            || !matches!(
+                (
+                    &journal.server_config,
+                    &journal.staged_server_config,
+                    &journal.rollback_server_config,
+                ),
+                (Some(_), Some(_), Some(_)) | (None, None, None)
+            )
+        {
             return Err(Error::BackupRecoveryRequired);
         }
         if journal.state == JournalState::Prepared {
+            if let (Some(destination), Some(rollback)) =
+                (&journal.server_config, &journal.rollback_server_config)
+            {
+                restore_old_file(destination, rollback)?;
+            }
             restore_old_file(&journal.config, &journal.rollback_config)?;
             restore_old_file(&journal.database, &journal.rollback_database)?;
             cleanup_prepared_files(&journal);
@@ -558,11 +740,105 @@ impl BackupService {
         }
         let _ = fs::remove_file(&journal.staged_database);
         let _ = fs::remove_file(&journal.staged_config);
+        if let Some(staged) = &journal.staged_server_config {
+            let _ = fs::remove_file(staged);
+        }
         fs::remove_file(&path).map_err(Error::BackupIo)?;
         sync_parent(&journal.database)?;
         sync_parent(&journal.config)?;
+        if let Some(server_config) = &journal.server_config {
+            sync_parent(server_config)?;
+        }
         Ok(1)
     }
+}
+
+fn validate_dependent_config(
+    path: &Path,
+    bytes: &[u8],
+    control: &ControlConfig,
+    database: &Connection,
+) -> Result<()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::BackupValidation)?;
+    let raw: DependentConfigFile = toml::from_str(text).map_err(|_| Error::BackupValidation)?;
+    let parsed = bearnet_server::ServerConfig::load(path).map_err(|_| Error::BackupValidation)?;
+    parsed.validate().map_err(|_| Error::BackupValidation)?;
+    let dependent_private = decode_identity(&raw.server.identity_private_key)?;
+    let control_private = decode_identity(&control.server_identity_private_key)?;
+    if !bool::from(
+        dependent_private
+            .as_slice()
+            .ct_eq(control_private.as_slice()),
+    ) || parsed.listen_addr != control.settings.direct_udp_listen
+    {
+        return Err(Error::BackupValidation);
+    }
+    let dependent_control = raw.control.ok_or(Error::BackupValidation)?;
+    let endpoint =
+        url::Url::parse(&dependent_control.endpoint).map_err(|_| Error::BackupValidation)?;
+    let expected_endpoint =
+        url::Url::parse(&format!("http://127.0.0.1:{}", control.settings.admin_port))
+            .map_err(|_| Error::BackupValidation)?;
+    if endpoint != expected_endpoint
+        || !bool::from(
+            dependent_control
+                .service_token
+                .as_bytes()
+                .ct_eq(control.service_token.as_bytes()),
+        )
+    {
+        return Err(Error::BackupValidation);
+    }
+
+    let mut statement = database.prepare(
+        "SELECT p.id, p.public_key, p.tunnel_ipv4, p.tunnel_ipv6 \
+         FROM profiles p JOIN users u ON u.id = p.user_id \
+         WHERE p.revoked_at IS NULL AND u.enabled = 1 \
+           AND p.public_key IS NOT NULL AND p.tunnel_ipv4 IS NOT NULL \
+           AND p.tunnel_ipv6 IS NOT NULL",
+    )?;
+    let expected = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .map(|row| {
+            let (id, public_key, ipv4, ipv6) = row?;
+            let id = uuid::Uuid::parse_str(&id).map_err(|_| Error::BackupValidation)?;
+            let ipv4 = ipv4.parse().map_err(|_| Error::BackupValidation)?;
+            let ipv6 = ipv6.parse().map_err(|_| Error::BackupValidation)?;
+            Ok((id, (public_key, vec![ipv4, ipv6])))
+        })
+        .collect::<Result<BTreeMap<_, (Vec<u8>, Vec<IpAddr>)>>>()?;
+    let public = parsed.public_config();
+    let actual = public
+        .profiles()
+        .map(|profile| {
+            (
+                profile.id.0,
+                (profile.public_key, profile.tunnel_ips.clone()),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if actual.len() != expected.len() || raw.profiles.len() != expected.len() {
+        return Err(Error::BackupValidation);
+    }
+    for (id, (public_key, tunnel_ips)) in expected {
+        if !raw.profiles.iter().any(|profile| profile.id == id) {
+            return Err(Error::BackupValidation);
+        }
+        let Some((actual_key, actual_ips)) = actual.get(&id) else {
+            return Err(Error::BackupValidation);
+        };
+        if actual_key.as_bytes().as_slice() != public_key || *actual_ips != tunnel_ips {
+            return Err(Error::BackupValidation);
+        }
+    }
+    Ok(())
 }
 
 fn validate_passphrase(passphrase: &str, admin_password: &str) -> Result<()> {
@@ -621,22 +897,34 @@ fn decrypt_payload(archive: &AgeEncryptedArchive, passphrase: &str) -> Result<Ze
     Ok(Zeroizing::new(plaintext))
 }
 
-fn encode_archive(database: &[u8], config: &[u8], identity: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+fn encode_archive(
+    database: &[u8],
+    config: &[u8],
+    identity: &[u8],
+    server_config: Option<&[u8]>,
+) -> Result<Zeroizing<Vec<u8>>> {
     if database.len() as u64 > MAX_DATABASE_BYTES
         || config.len() as u64 > MAX_CONFIG_BYTES
+        || server_config.is_some_and(|bytes| bytes.len() as u64 > MAX_CONFIG_BYTES)
         || identity.len() != 32
     {
         return Err(Error::BackupTooLarge);
     }
-    let size = 16_usize
-        .checked_add(database.len())
-        .and_then(|size| size.checked_add(config.len()))
-        .and_then(|size| size.checked_add(identity.len()))
-        .and_then(|size| {
-            size.checked_add(
-                3 * 10 + DATABASE_ENTRY.len() + CONFIG_ENTRY.len() + IDENTITY_ENTRY.len(),
-            )
-        })
+    let entries = [
+        (DATABASE_ENTRY, database),
+        (CONFIG_ENTRY, config),
+        (IDENTITY_ENTRY, identity),
+    ];
+    let count = if server_config.is_some() {
+        FULL_NODE_ARCHIVE_ENTRIES
+    } else {
+        CONTROL_ARCHIVE_ENTRIES
+    };
+    let size = entries
+        .iter()
+        .map(|(name, bytes)| 10_usize + name.len() + bytes.len())
+        .chain(server_config.map(|bytes| 10_usize + SERVER_CONFIG_ENTRY.len() + bytes.len()))
+        .try_fold(16_usize, |size, entry| size.checked_add(entry))
         .ok_or(Error::BackupTooLarge)?;
     if size as u64 > MAX_PLAINTEXT_BYTES {
         return Err(Error::BackupTooLarge);
@@ -644,12 +932,11 @@ fn encode_archive(database: &[u8], config: &[u8], identity: &[u8]) -> Result<Zer
     let mut payload = Vec::with_capacity(size);
     payload.extend_from_slice(ARCHIVE_MAGIC);
     payload.extend_from_slice(&ARCHIVE_VERSION.to_le_bytes());
-    payload.extend_from_slice(&ARCHIVE_ENTRIES.to_le_bytes());
-    for (name, bytes) in [
-        (DATABASE_ENTRY, database),
-        (CONFIG_ENTRY, config),
-        (IDENTITY_ENTRY, identity),
-    ] {
+    payload.extend_from_slice(&count.to_le_bytes());
+    for (name, bytes) in entries
+        .into_iter()
+        .chain(server_config.map(|bytes| (SERVER_CONFIG_ENTRY, bytes)))
+    {
         payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
         payload.extend_from_slice(name.as_bytes());
         payload.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -695,16 +982,21 @@ fn parse_archive(payload: &[u8]) -> Result<ParsedArchive> {
         bytes: payload,
         offset: 0,
     };
-    if cursor.take(8)? != ARCHIVE_MAGIC
-        || cursor.u32()? != ARCHIVE_VERSION
-        || cursor.u32()? != ARCHIVE_ENTRIES
-    {
+    if cursor.take(8)? != ARCHIVE_MAGIC || cursor.u32()? != ARCHIVE_VERSION {
+        return Err(Error::BackupValidation);
+    }
+    let entry_count = cursor.u32()?;
+    if !matches!(
+        entry_count,
+        CONTROL_ARCHIVE_ENTRIES | FULL_NODE_ARCHIVE_ENTRIES
+    ) {
         return Err(Error::BackupValidation);
     }
     let mut database = None;
     let mut config = None;
     let mut identity = None;
-    for _ in 0..ARCHIVE_ENTRIES {
+    let mut server_config = None;
+    for _ in 0..entry_count {
         let name_length = usize::from(cursor.u16()?);
         if name_length == 0 || name_length > 64 {
             return Err(Error::BackupValidation);
@@ -714,7 +1006,7 @@ fn parse_archive(payload: &[u8]) -> Result<ParsedArchive> {
         let length = cursor.u64()?;
         let maximum = match name {
             DATABASE_ENTRY => MAX_DATABASE_BYTES,
-            CONFIG_ENTRY => MAX_CONFIG_BYTES,
+            CONFIG_ENTRY | SERVER_CONFIG_ENTRY => MAX_CONFIG_BYTES,
             IDENTITY_ENTRY => 32,
             _ => return Err(Error::BackupValidation),
         };
@@ -726,19 +1018,23 @@ fn parse_archive(payload: &[u8]) -> Result<ParsedArchive> {
             DATABASE_ENTRY => &mut database,
             CONFIG_ENTRY => &mut config,
             IDENTITY_ENTRY => &mut identity,
+            SERVER_CONFIG_ENTRY => &mut server_config,
             _ => unreachable!(),
         };
         if target.replace(contents).is_some() {
             return Err(Error::BackupValidation);
         }
     }
-    if cursor.offset != payload.len() {
+    if cursor.offset != payload.len()
+        || (entry_count == CONTROL_ARCHIVE_ENTRIES) != server_config.is_none()
+    {
         return Err(Error::BackupValidation);
     }
     Ok(ParsedArchive {
         database: database.ok_or(Error::BackupValidation)?,
         config: config.ok_or(Error::BackupValidation)?,
         identity: identity.ok_or(Error::BackupValidation)?,
+        server_config,
     })
 }
 
@@ -849,6 +1145,15 @@ fn cleanup_prepared_files(journal: &RecoveryJournal) {
     let _ = fs::remove_file(&journal.staged_config);
     let _ = fs::remove_file(&journal.rollback_database);
     let _ = fs::remove_file(&journal.rollback_config);
+    for path in [
+        &journal.staged_server_config,
+        &journal.rollback_server_config,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = fs::remove_file(path);
+    }
     remove_sidecars(&journal.staged_database);
 }
 
@@ -857,6 +1162,15 @@ fn cleanup_committed_files(journal: &RecoveryJournal) {
     let _ = fs::remove_file(&journal.rollback_config);
     let _ = fs::remove_file(&journal.staged_database);
     let _ = fs::remove_file(&journal.staged_config);
+    for path in [
+        &journal.staged_server_config,
+        &journal.rollback_server_config,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = fs::remove_file(path);
+    }
     let path = BackupService::recovery_journal_path(&journal.config);
     let _ = fs::remove_file(path);
 }

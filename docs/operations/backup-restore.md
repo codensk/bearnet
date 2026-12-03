@@ -4,13 +4,14 @@ BearNet is currently a **public beta; an independent security audit has not been
 
 ## Scope and confidentiality
 
-Archive format version 1 contains exactly three length-checked entries:
+Archive format version 1 contains three length-checked entries for a control-only deployment, or four when the optional typed `server_config_path` is configured in `control.toml`:
 
 - `control.db`: a consistent snapshot produced with SQLite's online backup API, not a copy of the database plus its WAL/SHM sidecars. This includes users, public profiles, aggregate quotas, settings, audit state, and administrator security state.
 - `control.toml`: the current control configuration, including the internal service token and server identity private key.
 - `server_identity.key`: the 32-byte server identity private key, which must match the key in `control.toml`.
+- `server.toml`: present exactly when `server_config_path` is configured. It carries the data-plane identity, Control endpoint and service token, public profiles, and queue/shard/cookie/TUN options.
 
-These are node secrets. Protect the archive and any exported test copies as carefully as the live configuration. `runtime.json` is not archived; startup constructs and publishes a fresh runtime snapshot from the restored database.
+Export and restore require the archive shape to match the deployment. A full-node deployment rejects a missing `server.toml`; a control-only deployment rejects an archive that contains one instead of silently discarding it. These are node secrets. Protect the archive and any exported test copies as carefully as the live configuration. `runtime.json` is not archived; startup constructs and publishes a fresh runtime snapshot from the restored database.
 
 Profile private keys and issued profile bearer credentials are **not** in the archive. BearNet returns those values once at issuance and never stores them. They cannot be recovered from a backup, a restored public profile, or `GET /api/v1/profiles/{id}/download` (which remains 410). Retain the original `.bearnet` files securely if clients need to reconnect after restore.
 
@@ -20,11 +21,11 @@ The binary age envelope and all temporary staging files are bounded:
 | --- | ---: |
 | Encrypted archive | 256 MiB (268,435,456 bytes) |
 | SQLite snapshot | 192 MiB (201,326,592 bytes) |
-| Configuration text | 1 MiB (1,048,576 bytes) |
-| Decrypted payload including bounded entry overhead | 202,441,728 bytes |
+| Configuration text per `control.toml` or `server.toml` entry | 1 MiB (1,048,576 bytes) |
+| Decrypted payload including bounded entry overhead | 203,489,280 bytes |
 | Restore multipart body, including bounded overhead | 268,500,992 bytes |
 | Export JSON body | 2,048 bytes |
-| Archive entry count | Exactly 3 |
+| Archive entry count | Exactly 3 control-only, or exactly 4 full-node |
 
 Export uses the maintained `age` crate's scrypt recipient with work factor 2^18. Restore accepts no larger work factor, which bounds malicious KDF cost and makes archives portable across devices. No project-specific AEAD, password KDF, or archive path handling is used. Unknown magic/version, duplicate or missing entries, excess lengths, and trailing data are rejected.
 
@@ -40,7 +41,7 @@ Every export and every restore attempt requires all of the following:
 
 A successful reauthentication transaction advances the existing `last_totp_step` replay boundary and writes a secret-free `auth.reauth` audit event. Concurrent or repeated use of the same step has only one possible winner. **Each attempt consumes the reauthentication, including a wrong archive passphrase, tampered archive, or rejected restore.** Obtain a fresh TOTP for every retry; the panel does not silently reuse it.
 
-Restore also writes `max(current, restored)` for `last_totp_step` into the staged database. Restoring older data cannot reopen a TOTP replay window. Administrator sessions are deleted, open control sessions are closed, and a new login is required after restart.
+Immediately after reauthentication, restore fences normal Control use and holds the retired database lock through replay capture, validation, staging, and replacement. It writes `max(current, restored)` for `last_totp_step` into the staged database, so a concurrent login cannot advance and then lose a newer consumed step. Restoring older data cannot reopen a TOTP replay window. Administrator sessions are deleted, open control sessions are closed, and a new login is required after restart. Ordinary validation or rollback failures resume the old handle and clear the fence; success remains fenced until restart.
 
 Passwords, TOTP values, and archive passphrases travel only in HTTPS request bodies. They are not accepted in URLs, query strings, custom headers, OpenAPI examples, audit metadata, or logs. The service token is never a Settings field.
 
@@ -61,21 +62,21 @@ Restore is destructive. Read the final confirmation and understand that the curr
 1. Stop using the node for normal traffic and administration.
 2. In **Maintenance → Restore backup**, select the age archive and enter the admin password, a fresh TOTP, and the archive passphrase.
 3. Confirm replacement. A successful response has `restart_required: true`; it is not a claim that the node is healthy.
-4. Perform a controlled **full control-plane and node restart after the response**. The existing in-process `Arc<ControlDb>` services are not hot-swapped. The retiring process fences normal service use and initiates its own shutdown, but an external operator must start the complete deployment again.
+4. Perform a controlled **full control-plane and node restart after the response**. The existing in-process `Arc<ControlDb>` services are not hot-swapped. The retiring process fences normal service use and initiates its own shutdown, but an external operator must start the complete deployment again. On a full-node deployment, `bearnet-server` reads the restored `server.toml` from the trusted `server_config_path`; do not regenerate it from the Control config after restore.
 5. Probe the restarted API, then log in with a fresh TOTP. Do not continue using the pre-restore page or assume a late network response proves success.
 
-Before any destination mutation, restore validates age authentication, archive structure and bounds, SQLite header/integrity/foreign keys/migrations, configuration parsing and settings, server-key validity, and config/key equality. Wrong passphrases, tampering, partial SQLite, missing or mismatched keys, and unknown formats leave live application data, configuration, and runtime files unchanged. Reauthentication bookkeeping and its allowlisted audit events may still change, because every attempt consumed a TOTP.
+Before any destination mutation, restore validates age authentication, archive structure and bounds, SQLite header/integrity/foreign keys/migrations, configuration parsing and settings, server-key validity, and config/key equality. For a full-node archive it also runs the real `bearnet-server` configuration parser, including resource and TUN validation, and checks the dependent private key, loopback Control endpoint and service token, UDP listen address, and public profile IDs/keys/tunnel IPs against the staged restored database. Wrong passphrases, tampering, partial SQLite, missing or mismatched dependent material, and unknown formats leave live application data and configuration unchanged. Reauthentication bookkeeping and its allowlisted audit events may still change, because every attempt consumed a TOTP.
 
-Archive-supplied paths are never destinations. The restored `database_path`, `runtime_path`, and `maintenance_socket` are replaced with the active deployment's trusted paths. The database is staged in the live database filesystem and configuration in the live config filesystem, with restrictive permissions and file/directory synchronization.
+Archive-supplied paths are never destinations. The restored `database_path`, `runtime_path`, `maintenance_socket`, and `server_config_path` are replaced with the active deployment's trusted paths. The database and each configured file are staged beside their trusted destinations with restrictive permissions and file/directory synchronization. Valid queue, shard, cookie, and TUN options in `server.toml` are preserved; the archived server file is not regenerated from Control settings.
 
 ### Replacement journal and rollback
 
 Replacement uses a durable `.bearnet-control-restore-v1.json` journal next to the active configuration:
 
-- `prepared`: an incomplete replacement must roll back to the prior active DB/config on startup.
-- `committed`: both replacements are durable; startup removes old rollback/staging files and retains the restored pair.
+- `prepared`: an incomplete replacement must roll back every prior active DB/config file, including the optional dependent server config, on startup.
+- `committed`: all replacements are durable; startup removes old rollback/staging files and retains the restored set.
 
-Stale WAL/SHM sidecars are handled before replacement. Each rename and its parent directory are synchronized. A replacement fault rolls back both files. If rollback itself is interrupted or fails, the service stays fenced for recovery instead of silently continuing with mixed state.
+Stale WAL/SHM sidecars are handled before replacement. Each rename and its parent directory are synchronized. A replacement fault rolls back the complete configured file set. If rollback itself is interrupted or fails, the service stays fenced for recovery instead of silently continuing with mixed state.
 
 Startup performs journal recovery **before opening the restored configuration or SQLite**, then runs normal migrations and runtime reconciliation/publication. If startup reports backup recovery required, do not delete the journal, repeatedly restore over the unknown state, or continue normal traffic. Correct the storage/permission problem and start with the same trusted config so recovery can finish.
 
