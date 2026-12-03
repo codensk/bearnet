@@ -507,13 +507,11 @@ async fn dedicated_client_ip_not_xff_controls_per_ip_limiting() {
 fn caddy_admin_proxy_sanitizes_dedicated_client_ip_and_asserts_https() {
     let snippet = include_str!("../../../deploy/caddy/admin.snippet");
     assert!(snippet.contains("header_up X-Forwarded-Proto https"));
-    let strip = snippet
-        .find("header_up -X-BearNet-Client-IP")
-        .expect("client-supplied dedicated IP must be stripped");
     let overwrite = snippet
         .find("header_up X-BearNet-Client-IP {remote_host}")
         .expect("dedicated IP must be overwritten with the actual remote host");
-    assert!(strip < overwrite);
+    assert!(overwrite > 0);
+    assert!(!snippet.contains("header_up -X-BearNet-Client-IP"));
 }
 
 #[tokio::test]
