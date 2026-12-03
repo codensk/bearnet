@@ -311,7 +311,8 @@ fn encrypt_payload(payload: &[u8], passphrase: &str) -> AgeEncryptedArchive {
 }
 
 fn decrypt_payload(archive: &AgeEncryptedArchive, passphrase: &str) -> Vec<u8> {
-    let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
+    let mut identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
+    identity.set_max_work_factor(18);
     age::decrypt(&identity, archive.as_bytes()).unwrap()
 }
 
