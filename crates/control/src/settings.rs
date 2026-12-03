@@ -481,7 +481,7 @@ fn serialize_settings(settings: &ValidatedSettings) -> Result<String> {
     serde_json::to_string(settings).map_err(|_| Error::SettingsSerialization)
 }
 
-fn active_settings(connection: &Connection) -> Result<Option<SettingsView>> {
+pub(crate) fn active_settings(connection: &Connection) -> Result<Option<SettingsView>> {
     connection
         .query_row(
             "SELECT revision, settings_json FROM settings_revisions WHERE state = 'active'",

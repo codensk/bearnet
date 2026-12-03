@@ -71,6 +71,8 @@ SERVER_PUBLIC=
 SERVER_PRIVATE=
 SERVICE_TOKEN=
 EXPECTED_USAGE=
+DIVERGENT_ADMIN_PORT=19445
+DIVERGENT_UDP_PORT=52820
 
 log() {
     printf '[control-panel-e2e] %s\n' "$*"
@@ -327,6 +329,57 @@ PY
     }
 }
 
+assert_static_active_divergence() {
+    python3 - "$CONTROL_CONFIG" "$SCENARIO_DIR/control.db" "$CONTROL_PORT" "$SERVER_PORT" \
+        "$DIVERGENT_ADMIN_PORT" "$DIVERGENT_UDP_PORT" <<'PY'
+import json, sqlite3, sys, tomllib
+config_path, database_path, active_admin, active_udp, static_admin, static_udp = sys.argv[1:]
+with open(config_path, "rb") as handle:
+    static = tomllib.load(handle)["settings"]
+with sqlite3.connect(database_path) as connection:
+    row = connection.execute(
+        "SELECT settings_json FROM settings_revisions WHERE state = 'active'"
+    ).fetchone()
+active = json.loads(row[0])
+assert static["admin_port"] == int(static_admin)
+assert static["direct_udp_listen"].rsplit(":", 1)[1] == static_udp
+assert active["admin_port"] == int(active_admin)
+assert active["direct_udp_listen"].rsplit(":", 1)[1] == active_udp
+assert active["public_udp_endpoint"].rsplit(":", 1)[1] == active_udp
+print("STATIC_ACTIVE_SETTINGS_DIVERGENCE=PASS")
+PY
+}
+
+diverge_static_control_settings() {
+    python3 - "$CONTROL_CONFIG" "$SERVER_OUTER_IPV4" "$CONTROL_PORT" "$SERVER_PORT" \
+        "$DIVERGENT_ADMIN_PORT" "$DIVERGENT_UDP_PORT" <<'PY'
+import sys
+path, server_ip, active_admin, active_udp, static_admin, static_udp = sys.argv[1:]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+text = text.replace(f"admin_port = {active_admin}", f"admin_port = {static_admin}", 1)
+text = text.replace(
+    f'panel_url = "https://vpn.example:{active_admin}"',
+    f'panel_url = "https://vpn.example:{static_admin}"',
+    1,
+)
+text = text.replace(
+    f'public_udp_endpoint = "{server_ip}:{active_udp}"',
+    f'public_udp_endpoint = "{server_ip}:{static_udp}"',
+    1,
+)
+text = text.replace(
+    f'direct_udp_listen = "{server_ip}:{active_udp}"',
+    f'direct_udp_listen = "{server_ip}:{static_udp}"',
+    1,
+)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PY
+    chmod 0600 "$CONTROL_CONFIG"
+    assert_static_active_divergence
+}
+
 export_archive() {
     fresh_reauth
     python3 - "$SCENARIO_DIR/export.json" "$ADMIN_PASSWORD" "$TOTP_CODE" "$ARCHIVE_PASSPHRASE" <<'PY'
@@ -521,6 +574,8 @@ wait_for_accounting_to_settle
     netns_error "real tunnel traffic did not update the aggregate user quota"
     exit 1
 }
+log "introducing static-only settings divergence without changing active DB listeners"
+diverge_static_control_settings
 log "exporting and independently verifying the age archive"
 export_archive
 ARCHIVED_SERVER_SHA256=$(sha256sum "$SERVER_CONFIG" | awk '{print $1}')
@@ -574,6 +629,7 @@ start_frontend
     exit 1
 }
 start_server
+assert_static_active_divergence
 log "checking replay rejection after restart and performing a fresh login"
 python3 - "$SCENARIO_DIR/replay-request.json" "$ADMIN_PASSWORD" "$TOTP_CODE" <<'PY'
 import json, sys

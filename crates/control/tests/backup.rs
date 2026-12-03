@@ -5,7 +5,7 @@ use bearnet_control::{
     AdminAuthService, AdminReauth, AgeEncryptedArchive, AuditService, AvailablePorts,
     BackupService, BootstrapConfirmRequest, ControlConfig, ControlDb, Error, HttpsProfileConfig,
     IssuedProfile, MaintenanceService, NewUser, ProfileService, ProfileServiceConfig, RestoreFault,
-    RestoreReport, RuntimeSnapshot, SettingsService,
+    RestoreReport, RuntimeSnapshot, SettingsService, ValidatedSettings,
 };
 use bearnet_gateway::{run_gateway, GatewayConfig, MAX_FRAME_BYTES};
 use bearnet_protocol::{ClientHandshake, IdentityKeyPair, PublicKey, ServerHello, Session};
@@ -191,6 +191,16 @@ impl Fixture {
     }
 
     fn write_server_config(&self, private: [u8; 32], service_token: &str) {
+        self.write_server_config_with_listeners(private, service_token, 19443, 51820);
+    }
+
+    fn write_server_config_with_listeners(
+        &self,
+        private: [u8; 32],
+        service_token: &str,
+        admin_port: u16,
+        udp_port: u16,
+    ) {
         let path = self.server_config_path.as_ref().unwrap();
         let snapshot = RuntimeSnapshot::load(&self.runtime_path).unwrap();
         let profiles = snapshot
@@ -213,8 +223,10 @@ impl Fixture {
         std::fs::write(
             path,
             format!(
-                "version = 1\nlisten_addr = \"127.0.0.1:51820\"\ntun_name = \"bn9restore0\"\nqueue_capacity = 321\nshard_count = 3\ncookie_policy = \"allow-cookieless\"\n\n[server]\nidentity_private_key = \"{}\"\n\n[control]\nendpoint = \"http://127.0.0.1:19443\"\nservice_token = \"{}\"\n\n{}",
+                "version = 1\nlisten_addr = \"127.0.0.1:{}\"\ntun_name = \"bn9restore0\"\nqueue_capacity = 321\nshard_count = 3\ncookie_policy = \"allow-cookieless\"\n\n[server]\nidentity_private_key = \"{}\"\n\n[control]\nendpoint = \"http://127.0.0.1:{}\"\nservice_token = \"{}\"\n\n{}",
+                udp_port,
                 hex::encode(private),
+                admin_port,
                 service_token,
                 profiles,
             ),
@@ -369,6 +381,61 @@ fn replace_entry(payload: &[u8], name: &str, replacement: Option<Vec<u8>>) -> Ve
     encode_payload(&borrowed)
 }
 
+const ACTIVE_ADMIN_PORT: u32 = 20443;
+const ACTIVE_UDP_PORT: u16 = 52820;
+
+fn write_active_settings(config_path: &Path, database_path: &Path) {
+    let config = ControlConfig::load(config_path).unwrap();
+    let mut input = config.settings;
+    input.admin_port = ACTIVE_ADMIN_PORT;
+    input.panel_url = format!("https://vpn.example:{ACTIVE_ADMIN_PORT}");
+    input.direct_udp_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, ACTIVE_UDP_PORT));
+    input.public_udp_endpoint = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 20), ACTIVE_UDP_PORT));
+    let validated = ValidatedSettings::validate(input, None, &AvailablePorts).unwrap();
+    let serialized = serde_json::to_string(&validated).unwrap();
+    Connection::open(database_path)
+        .unwrap()
+        .execute(
+            "UPDATE settings_revisions SET settings_json = ?1 WHERE state = 'active'",
+            [serialized],
+        )
+        .unwrap();
+}
+
+fn make_divergent_archive(
+    fixture: &Fixture,
+    dependent_matches_active: bool,
+) -> AgeEncryptedArchive {
+    let archive = fixture.export();
+    let mut payload = decrypt_payload(&archive, PASSPHRASE);
+    let entries = decode_payload(&payload);
+    let database = entries
+        .iter()
+        .find(|(name, _)| name == "control.db")
+        .unwrap()
+        .1
+        .clone();
+    let path = fixture.directory.join("divergent-active.db");
+    std::fs::write(&path, database).unwrap();
+    write_active_settings(&fixture.config_path, &path);
+    let database = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    payload = replace_entry(&payload, "control.db", Some(database));
+    if dependent_matches_active {
+        let server = decode_payload(&payload)
+            .into_iter()
+            .find(|(name, _)| name == "server.toml")
+            .unwrap()
+            .1;
+        let server = String::from_utf8(server)
+            .unwrap()
+            .replace("19443", &ACTIVE_ADMIN_PORT.to_string())
+            .replace("51820", &ACTIVE_UDP_PORT.to_string());
+        payload = replace_entry(&payload, "server.toml", Some(server.into_bytes()));
+    }
+    encrypt_payload(&payload, PASSPHRASE)
+}
+
 fn public_state(path: &Path) -> (Vec<bearnet_control::User>, Vec<(String, String, i64)>, i64) {
     let connection = Connection::open(path).unwrap();
     let users = bearnet_control::ControlDb::open(path)
@@ -487,6 +554,104 @@ fn full_node_archive_restores_dependent_identity_token_options_and_public_profil
     assert_eq!(parsed.profile_count(), 1);
     let (_, profiles, _) = public_state(&fixture.database_path);
     assert_eq!(profiles.len(), 1);
+}
+
+#[test]
+fn export_uses_active_settings_for_dependent_endpoint_and_udp_listener() {
+    let fixture = Fixture::new_full_node();
+    write_active_settings(&fixture.config_path, &fixture.database_path);
+    fixture.write_server_config_with_listeners(
+        SERVER_PRIVATE,
+        "backup-test-service-token-at-least-32-bytes",
+        ACTIVE_ADMIN_PORT as u16,
+        ACTIVE_UDP_PORT,
+    );
+    let archive = fixture.export();
+    let entries = decode_payload(&decrypt_payload(&archive, PASSPHRASE));
+    let server = entries
+        .into_iter()
+        .find(|(name, _)| name == "server.toml")
+        .unwrap()
+        .1;
+    let server = String::from_utf8(server).unwrap();
+    assert!(server.contains(&format!(
+        "endpoint = \"http://127.0.0.1:{ACTIVE_ADMIN_PORT}\""
+    )));
+    assert!(server.contains(&format!("listen_addr = \"127.0.0.1:{ACTIVE_UDP_PORT}\"")));
+    let control = ControlConfig::load(&fixture.config_path).unwrap();
+    assert_eq!(control.settings.admin_port, 19443);
+    assert_eq!(control.settings.direct_udp_listen.port(), 51820);
+}
+
+#[test]
+fn export_rejects_dependent_values_that_match_only_static_settings() {
+    let fixture = Fixture::new_full_node();
+    write_active_settings(&fixture.config_path, &fixture.database_path);
+    let before = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    fixture.permit_another_test_step();
+    assert!(matches!(
+        fixture.service.export(fixture.reauth(), PASSPHRASE),
+        Err(Error::BackupValidation)
+    ));
+    assert_eq!(
+        std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn restore_accepts_divergent_archive_when_dependent_values_match_staged_active_settings() {
+    let source = Fixture::new_full_node();
+    let expected_profiles = public_state(&source.database_path).1;
+    let archive = make_divergent_archive(&source, true);
+    let fixture = Fixture::new_full_node();
+    fixture.restore(archive, PASSPHRASE).unwrap();
+
+    let control = ControlConfig::load(&fixture.config_path).unwrap();
+    assert_eq!(control.settings.admin_port, 19443);
+    assert_eq!(control.settings.direct_udp_listen.port(), 51820);
+    let server = ServerConfig::load(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    assert_eq!(server.listen_addr.port(), ACTIVE_UDP_PORT);
+    let restored = std::fs::read_to_string(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    assert!(restored.contains(&format!(
+        "endpoint = \"http://127.0.0.1:{ACTIVE_ADMIN_PORT}\""
+    )));
+    let settings = SettingsService::new(
+        Arc::new(ControlDb::open(&fixture.database_path).unwrap()),
+        control.settings,
+        Arc::new(AvailablePorts),
+        Arc::new(bearnet_control::UnavailableSettingsHelper),
+    )
+    .unwrap();
+    let active = settings.current().unwrap().settings;
+    assert_eq!(active.admin_port, ACTIVE_ADMIN_PORT as u16);
+    assert_eq!(active.direct_udp_listen.port(), ACTIVE_UDP_PORT);
+    assert_eq!(active.public_udp_endpoint.port(), ACTIVE_UDP_PORT);
+    assert_eq!(public_state(&fixture.database_path).1, expected_profiles);
+}
+
+#[test]
+fn restore_rejects_static_only_dependent_values_against_staged_active_settings_without_mutation() {
+    let source = Fixture::new_full_node();
+    let archive = make_divergent_archive(&source, false);
+    let fixture = Fixture::new_full_node();
+    let database = std::fs::read(&fixture.database_path).unwrap();
+    let config = std::fs::read(&fixture.config_path).unwrap();
+    let server = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();
+    let runtime = std::fs::read(&fixture.runtime_path).unwrap();
+    assert!(matches!(
+        fixture.restore(archive, PASSPHRASE),
+        Err(Error::BackupValidation)
+    ));
+    assert_eq!(std::fs::read(&fixture.database_path).unwrap(), database);
+    assert_eq!(std::fs::read(&fixture.config_path).unwrap(), config);
+    assert_eq!(
+        std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap(),
+        server
+    );
+    assert_eq!(std::fs::read(&fixture.runtime_path).unwrap(), runtime);
+    assert!(!fixture.service.restart_required());
+    assert_eq!(fixture.db.list_users().unwrap().len(), 1);
 }
 
 #[test]

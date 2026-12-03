@@ -1,5 +1,5 @@
 use crate::audit::{insert_event, AuditAction, AuditMetadata};
-use crate::settings::ValidatedSettings;
+use crate::settings::{active_settings, ValidatedSettings};
 use crate::{
     AdminAuthService, AdminReauth, AvailablePorts, ControlConfig, ControlDb, Error, Result,
 };
@@ -775,22 +775,25 @@ fn validate_dependent_config(
     let raw: DependentConfigFile = toml::from_str(text).map_err(|_| Error::BackupValidation)?;
     let parsed = bearnet_server::ServerConfig::load(path).map_err(|_| Error::BackupValidation)?;
     parsed.validate().map_err(|_| Error::BackupValidation)?;
+    let active = active_settings(database)
+        .map_err(|_| Error::BackupValidation)?
+        .ok_or(Error::BackupValidation)?
+        .settings;
     let dependent_private = decode_identity(&raw.server.identity_private_key)?;
     let control_private = decode_identity(&control.server_identity_private_key)?;
     if !bool::from(
         dependent_private
             .as_slice()
             .ct_eq(control_private.as_slice()),
-    ) || parsed.listen_addr != control.settings.direct_udp_listen
+    ) || parsed.listen_addr != active.direct_udp_listen
     {
         return Err(Error::BackupValidation);
     }
     let dependent_control = raw.control.ok_or(Error::BackupValidation)?;
     let endpoint =
         url::Url::parse(&dependent_control.endpoint).map_err(|_| Error::BackupValidation)?;
-    let expected_endpoint =
-        url::Url::parse(&format!("http://127.0.0.1:{}", control.settings.admin_port))
-            .map_err(|_| Error::BackupValidation)?;
+    let expected_endpoint = url::Url::parse(&format!("http://127.0.0.1:{}", active.admin_port))
+        .map_err(|_| Error::BackupValidation)?;
     if endpoint != expected_endpoint
         || !bool::from(
             dependent_control
