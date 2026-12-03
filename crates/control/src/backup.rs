@@ -97,6 +97,7 @@ pub enum RestoreFault {
     ServerConfigInstall,
     Commit,
     InstallPrepared,
+    RetireLock,
 }
 
 #[cfg(debug_assertions)]
@@ -291,6 +292,17 @@ impl BackupService {
     #[cfg(not(debug_assertions))]
     fn pause_at_install_if_requested(&self) {}
 
+    fn retire_and_lock_for_restore(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        #[cfg(debug_assertions)]
+        if *self.fault.lock().unwrap() == Some(RestoreFault::RetireLock) {
+            *self.fault.lock().unwrap() = None;
+            let connection = self.db.retire_and_lock()?;
+            drop(connection);
+            return Err(Error::ConnectionPoisoned);
+        }
+        self.db.retire_and_lock()
+    }
+
     pub fn export(
         &self,
         admin_reauth: AdminReauth,
@@ -371,7 +383,7 @@ impl BackupService {
         validate_passphrase(passphrase, &admin_reauth.password)?;
         let receipt = self.auth.reauthenticate(&admin_reauth)?;
         self.restart_required.store(true, Ordering::Release);
-        let old_connection = match self.db.retire_and_lock() {
+        let old_connection = match self.retire_and_lock_for_restore() {
             Ok(connection) => connection,
             Err(error) => return Err(error),
         };

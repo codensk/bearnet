@@ -1000,6 +1000,70 @@ fn dependent_replacement_faults_roll_back_and_startup_recovers_the_same_journal(
 }
 
 #[test]
+fn retirement_lock_failure_keeps_service_and_database_fenced() {
+    let fixture = Fixture::new();
+    let archive = fixture.export();
+    let before_config = std::fs::read(&fixture.config_path).unwrap();
+    fixture.service.fail_next(RestoreFault::RetireLock);
+    assert!(matches!(
+        fixture.restore(archive, PASSPHRASE),
+        Err(Error::ConnectionPoisoned)
+    ));
+    assert!(fixture.service.restart_required());
+    assert!(matches!(
+        fixture.db.list_users(),
+        Err(Error::RestartRequired)
+    ));
+    assert_eq!(std::fs::read(&fixture.config_path).unwrap(), before_config);
+}
+
+#[test]
+fn incomplete_dependent_journal_shapes_fail_recovery_without_mutating_destinations() {
+    let fixture = Fixture::new_full_node();
+    let archive = fixture.export();
+    fixture
+        .service
+        .fail_next(RestoreFault::DatabaseInstallAndRollback);
+    assert!(matches!(
+        fixture.restore(archive, PASSPHRASE),
+        Err(Error::BackupRecoveryRequired)
+    ));
+    let journal_path = BackupService::recovery_journal_path(&fixture.config_path);
+    let valid: Value = serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    let database = std::fs::read(&fixture.database_path).ok();
+    let config = std::fs::read(&fixture.config_path).unwrap();
+    let server = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();
+
+    for field in [
+        "server_config",
+        "staged_server_config",
+        "rollback_server_config",
+    ] {
+        let mut malformed = valid.clone();
+        malformed.as_object_mut().unwrap().remove(field);
+        std::fs::write(&journal_path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(matches!(
+            BackupService::recover_interrupted(&fixture.config_path),
+            Err(Error::BackupRecoveryRequired)
+        ));
+        assert_eq!(std::fs::read(&fixture.database_path).ok(), database);
+        assert_eq!(std::fs::read(&fixture.config_path).unwrap(), config);
+        assert_eq!(
+            std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap(),
+            server
+        );
+        assert!(journal_path.exists(), "{field}");
+    }
+
+    std::fs::write(&journal_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+    assert_eq!(
+        BackupService::recover_interrupted(&fixture.config_path).unwrap(),
+        1
+    );
+    assert!(!journal_path.exists());
+}
+
+#[test]
 fn journal_write_fault_cleans_staging_and_resumes_the_active_service() {
     let fixture = Fixture::new();
     fixture.create_profile("Journal cleanup", 4_000);
