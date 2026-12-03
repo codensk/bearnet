@@ -267,8 +267,12 @@ impl ControlDb {
         Ok(connection)
     }
 
-    pub(crate) fn retire_and_lock(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn retire_and_lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.retire();
         self.connection
             .lock()
             .map_err(|_| Error::ConnectionPoisoned)
@@ -368,7 +372,7 @@ pub(crate) fn reset_user_quota_in(connection: &Connection, id: UserId) -> Result
 impl PreparedUser {
     fn new(new_user: NewUser) -> Result<Self> {
         let name = new_user.name.trim().to_owned();
-        if name.is_empty() {
+        if !(1..=200).contains(&name.chars().count()) {
             return Err(Error::InvalidName);
         }
         if new_user.max_sessions == 0 {

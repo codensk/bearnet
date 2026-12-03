@@ -217,7 +217,11 @@ start_control() {
         >>"$SCENARIO_DIR/control.log" 2>&1 &
     CONTROL_PID=$!
     PIDS+=("$CONTROL_PID")
-    wait_for_tcp "$SERVER_NS" "$CONTROL_PORT"
+    if ! wait_for_tcp "$SERVER_NS" "$CONTROL_PORT"; then
+        netns_error "Control did not start on loopback port $CONTROL_PORT"
+        cat "$SCENARIO_DIR/control.log" >&2
+        return 1
+    fi
 }
 
 stop_node() {
@@ -241,12 +245,13 @@ service_token = "$SERVICE_TOKEN"
 server_identity_private_key = "$SERVER_PRIVATE"
 maintenance_socket = "$SCENARIO_DIR/helper.sock"
 server_config_path = "$SERVER_CONFIG"
+certificate_sha256 = "$CERTIFICATE_PIN"
 
 [settings]
 admin_port = $CONTROL_PORT
-domain = "vpn.example"
-panel_url = "https://vpn.example:$CONTROL_PORT"
-vpn_url = "https://vpn.example"
+domain = "$SERVER_OUTER_IPV4"
+panel_url = "https://$SERVER_OUTER_IPV4:$CONTROL_PORT"
+vpn_url = "https://$SERVER_OUTER_IPV4"
 decoy_url = "https://localhost:$DECOY_PORT"
 public_udp_endpoint = "$SERVER_OUTER_IPV4:$SERVER_PORT"
 direct_udp_listen = "$SERVER_OUTER_IPV4:$SERVER_PORT"
@@ -298,7 +303,8 @@ EOF
 }
 
 issue_profile() {
-    write_json "$SCENARIO_DIR/user-request.json" '{"name":"Control panel restore","expires_at":null,"quota_bytes":1000000000,"max_sessions":2}'
+    local profile_name=${1:-Control panel restore}
+    write_json "$SCENARIO_DIR/user-request.json" "{\"name\":\"$profile_name\",\"expires_at\":null,\"quota_bytes\":1000000000,\"max_sessions\":2}"
     local status
     status=$(api_mutation POST /api/v1/users "$SCENARIO_DIR/user-request.json" "$SCENARIO_DIR/user.json")
     [[ $status == 201 ]] || { netns_error "create user returned $status"; return 1; }
@@ -308,17 +314,39 @@ issue_profile() {
     [[ $status == 201 ]] || { netns_error "issue profile returned $status"; return 1; }
     PROFILE_ID=$(json_field "$SCENARIO_DIR/issued.json" profile.id)
     CLIENT_PUBLIC=$(json_field "$SCENARIO_DIR/issued.json" profile.public_key)
-    python3 - "$SCENARIO_DIR/issued.json" "$CLIENT_PROFILE" "$CERTIFICATE_PIN" "https://$SERVER_OUTER_IPV4:$HTTPS_PORT" <<'PY'
+    json_field "$SCENARIO_DIR/issued.json" download.contents >"$CLIENT_PROFILE"
+    chmod 0600 "$CLIENT_PROFILE"
+    local -a tunnel_ips
+    readarray -t tunnel_ips < <(python3 - "$CLIENT_PROFILE" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
-    issued = json.load(handle)
-contents = json.loads(issued["download"]["contents"])
-contents["certificate_sha256"] = sys.argv[3]
-contents["https_endpoint"] = sys.argv[4]
-with open(sys.argv[2], "w", encoding="utf-8") as handle:
-    json.dump(contents, handle)
+    for address in json.load(handle)["tunnel_ips"]:
+        print(address)
 PY
-    chmod 0600 "$CLIENT_PROFILE"
+)
+    [[ ${#tunnel_ips[@]} -eq 2 ]]
+    CLIENT_TUN_IPV4=${tunnel_ips[0]}
+    CLIENT_TUN_IPV6=${tunnel_ips[1]}
+    [[ $(json_field "$CLIENT_PROFILE" certificate_sha256) == "$CERTIFICATE_PIN" ]] || {
+        netns_error "untouched issued profile omitted or changed the configured certificate pin"
+        return 1
+    }
+    [[ $(json_field "$CLIENT_PROFILE" https_endpoint) == "https://$SERVER_OUTER_IPV4" ]] || {
+        netns_error "untouched issued profile has an unexpected HTTPS endpoint"
+        return 1
+    }
+    [[ $(json_field "$CLIENT_PROFILE" udp_endpoint) == "$SERVER_OUTER_IPV4:$SERVER_PORT" ]] || {
+        netns_error "issued profile has an unexpected UDP endpoint"
+        return 1
+    }
+    [[ $(json_field "$CLIENT_PROFILE" websocket_path) == "$PRIVATE_PATH" ]] || {
+        netns_error "issued profile has an unexpected WebSocket path"
+        return 1
+    }
+    [[ $(json_field "$CLIENT_PROFILE" mtu) == "$MTU" ]] || {
+        netns_error "issued profile has an unexpected MTU"
+        return 1
+    }
     CLIENT_PRIVATE=$(json_field "$CLIENT_PROFILE" identity_private_key)
     TOKEN=$(json_field "$CLIENT_PROFILE" https_credential)
     local profile_server_public
@@ -359,8 +387,8 @@ with open(path, encoding="utf-8") as handle:
     text = handle.read()
 text = text.replace(f"admin_port = {active_admin}", f"admin_port = {static_admin}", 1)
 text = text.replace(
-    f'panel_url = "https://vpn.example:{active_admin}"',
-    f'panel_url = "https://vpn.example:{static_admin}"',
+    f'panel_url = "https://{server_ip}:{active_admin}"',
+    f'panel_url = "https://{server_ip}:{static_admin}"',
     1,
 )
 text = text.replace(
@@ -503,6 +531,108 @@ assert_public_privacy() {
     }
 }
 
+render_server_config_from_runtime() {
+    python3 - "$CONTROL_CONFIG" "$SCENARIO_DIR/runtime.json" "$SERVER_CONFIG" \
+        "$CONTROL_PORT" "$SERVER_PORT" "$SERVER_TUN" <<'PY'
+import json, sys, tomllib
+control_path, runtime_path, output_path, control_port, server_port, tun_name = sys.argv[1:]
+with open(control_path, "rb") as handle:
+    control = tomllib.load(handle)
+with open(runtime_path, encoding="utf-8") as handle:
+    runtime = json.load(handle)
+profiles = "".join(
+    f'[[profiles]]\nid = "{profile["id"]}"\npublic_key = "{profile["public_key"]}"\n'
+    f'tunnel_ips = [{", ".join(json.dumps(address) for address in profile["tunnel_ips"])}]\n\n'
+    for profile in runtime["profiles"]
+)
+with open(output_path, "w", encoding="utf-8") as handle:
+    handle.write(f'''version = 1
+listen_addr = "{control["settings"]["direct_udp_listen"]}"
+tun_name = "{tun_name}"
+queue_capacity = 256
+shard_count = 2
+cookie_policy = "require-cookie"
+
+[server]
+identity_private_key = "{control["server_identity_private_key"]}"
+
+[control]
+endpoint = "http://127.0.0.1:{control_port}"
+service_token = "{control["service_token"]}"
+
+{profiles}''')
+PY
+    chmod 0600 "$SERVER_CONFIG"
+}
+
+apply_post_settings_revision() {
+    log "committing a typed-fixture settings revision before the external full-node restart"
+    stop_node
+    CONTROL_PORT=$DIVERGENT_ADMIN_PORT
+    SERVER_PORT=$DIVERGENT_UDP_PORT
+    export BEARNET_ADMIN_PORT=$CONTROL_PORT
+    MTU=1400
+    PRIVATE_PATH="/relay-settings-$(</proc/sys/kernel/random/uuid)"
+    ip netns exec "$SERVER_NS" cargo run --quiet --manifest-path "$ROOT_DIR/Cargo.toml" \
+        -p bearnet-control --example apply-settings-fixture -- \
+        "$CONTROL_CONFIG" "$CONTROL_PORT" "$SERVER_PORT" "$MTU" "$PRIVATE_PATH" \
+        >"$SCENARIO_DIR/settings-apply.log" 2>&1
+    grep -q '^SETTINGS_REVISION_RESTART_REQUIRED revision=[0-9][0-9]* shutdown=true$' \
+        "$SCENARIO_DIR/settings-apply.log"
+    SERVER_PRIVATE=$(python3 - "$CONTROL_CONFIG" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as handle:
+    print(tomllib.load(handle)["server_identity_private_key"])
+PY
+)
+    SERVICE_TOKEN=$(python3 - "$CONTROL_CONFIG" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as handle:
+    print(tomllib.load(handle)["service_token"])
+PY
+)
+    write_control_config
+    RENDER_OUTPUT=$(env BEARNET_DOMAIN= BEARNET_HTTPS_PORT="$HTTPS_PORT" \
+        BEARNET_GATEWAY_ADDR="http://127.0.0.1:$GATEWAY_PORT" \
+        BEARNET_WEBSOCKET_PATH="$PRIVATE_PATH" \
+        BEARNET_DECOY_URL="https://localhost:$DECOY_PORT" \
+        BEARNET_ADMIN_PORT="$CONTROL_PORT" "$ROOT_DIR/scripts/render-caddyfile.sh" \
+        "$SCENARIO_DIR/frontend/Caddyfile")
+    [[ $RENDER_OUTPUT == "BEARNET_CERTIFICATE_SHA256=$CERTIFICATE_PIN" ]]
+    cat >>"$SCENARIO_DIR/frontend/Caddyfile" <<EOF
+
+https://:$ADMIN_HTTPS_PORT {
+    tls "$FRONTEND_CERT" "$SCENARIO_DIR/frontend/bearnet-self-signed.key" {
+        protocols tls1.3 tls1.3
+    }
+    import bearnet_admin
+}
+EOF
+    start_control
+    if ! start_frontend; then
+        netns_error "post-settings frontend startup failed"
+        for log_file in control fixture caddy; do
+            cat "$SCENARIO_DIR/$log_file.log" >&2
+        done
+        return 1
+    fi
+    api_session
+    issue_profile "Post-settings restart"
+    stop_process "$FIXTURE_PID" TERM
+    stop_process "$CADDY_PID" TERM
+    start_frontend
+    render_server_config_from_runtime
+    ensure_tun_name_available "$SERVER_TUN" "$SERVER_NS"
+    start_server
+    log "proving the post-restart profile over the new UDP listener and WebSocket path"
+    prove_old_profile
+    log "validating the post-settings dependent configuration through backup export"
+    export_archive
+    assert_public_privacy
+    assert_process_logs_redacted
+    log "PASS: post-settings full restart, active listeners, profile values and backup validation"
+}
+
 preflight
 for binary in "$CLI_BIN" "$SERVER_BIN" "$CONTROL_BIN"; do
     [[ -x $binary ]] || { netns_error "build the release node and control binaries first: $binary"; exit 1; }
@@ -525,10 +655,16 @@ generate_identity server
 SERVER_PRIVATE=$(raw_key "$SCENARIO_DIR/server-private.der")
 SERVER_PUBLIC=$(raw_key "$SCENARIO_DIR/server-public.der")
 SERVICE_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-write_control_config
 export BEARNET_ADMIN_PORT=$CONTROL_PORT
 mkdir -p "$SCENARIO_DIR/frontend/caddy"
 cp "$ROOT_DIR"/deploy/caddy/*.snippet "$SCENARIO_DIR/frontend/caddy/"
+FRONTEND_CERT=$SCENARIO_DIR/frontend/bearnet-self-signed.pem
+DECOY_CERT=$SCENARIO_DIR/decoy-cert.pem
+openssl req -x509 -newkey rsa:2048 -sha256 -days 1 -nodes \
+    -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:$SERVER_OUTER_IPV4" \
+    -keyout "$SCENARIO_DIR/frontend/bearnet-self-signed.key" \
+    -out "$FRONTEND_CERT" >/dev/null 2>&1
 RENDER_OUTPUT=$(env BEARNET_DOMAIN= BEARNET_HTTPS_PORT="$HTTPS_PORT" \
     BEARNET_GATEWAY_ADDR="http://127.0.0.1:$GATEWAY_PORT" \
     BEARNET_WEBSOCKET_PATH="$PRIVATE_PATH" \
@@ -537,16 +673,10 @@ RENDER_OUTPUT=$(env BEARNET_DOMAIN= BEARNET_HTTPS_PORT="$HTTPS_PORT" \
     "$SCENARIO_DIR/frontend/Caddyfile")
 [[ $RENDER_OUTPUT =~ ^BEARNET_CERTIFICATE_SHA256=[0-9a-f]{64}$ ]]
 CERTIFICATE_PIN=${RENDER_OUTPUT#*=}
-FRONTEND_CERT=$SCENARIO_DIR/frontend/bearnet-self-signed.pem
-DECOY_CERT=$SCENARIO_DIR/decoy-cert.pem
-openssl req -x509 -newkey rsa:2048 -sha256 -days 1 -nodes \
-    -subj "/CN=localhost" \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:$SERVER_OUTER_IPV4" \
-    -keyout "$SCENARIO_DIR/frontend/bearnet-self-signed.key" \
-    -out "$FRONTEND_CERT" >/dev/null 2>&1
-CERTIFICATE_PIN=$(openssl x509 -in "$FRONTEND_CERT" -outform DER 2>/dev/null | \
+EXPECTED_CERTIFICATE_PIN=$(openssl x509 -in "$FRONTEND_CERT" -outform DER 2>/dev/null | \
     openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}')
-[[ $CERTIFICATE_PIN =~ ^[0-9a-f]{64}$ ]]
+[[ $CERTIFICATE_PIN == "$EXPECTED_CERTIFICATE_PIN" ]]
+write_control_config
 cat >>"$SCENARIO_DIR/frontend/Caddyfile" <<EOF
 
 https://:$ADMIN_HTTPS_PORT {
@@ -664,3 +794,4 @@ if grep -Fqe "$ADMIN_PASSWORD" "$SCENARIO_DIR/control.log" || grep -Fqe "$ARCHIV
     exit 1
 fi
 log "PASS: real age export/restore/restart, replay boundary, UDP+HTTPS profiles, quota, identity and privacy"
+apply_post_settings_revision

@@ -1,7 +1,7 @@
 use bearnet_control::{
-    spawn_schedulers, AuditService, AvailablePorts, ControlDb, Error, MaintenanceService,
-    PortChecker, PortProtocol, Result, RetentionReport, RollupTask, SettingsHelper, SettingsInput,
-    SettingsService, ValidatedSettings,
+    spawn_schedulers, AuditService, AvailablePorts, ControlConfig, ControlDb, Error,
+    MaintenanceService, PortChecker, PortProtocol, Result, RetentionReport, RollupTask,
+    SettingsHelper, SettingsInput, SettingsService, ValidatedSettings,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -212,6 +212,89 @@ fn settings_validate_urls_domain_mtu_dns_retention_and_admin_port_boundaries() {
 }
 
 #[test]
+fn public_ipv4_and_bracketed_ipv6_settings_use_canonical_host_matching() {
+    for (domain, panel_url, vpn_url) in [
+        (
+            "203.0.113.7",
+            "https://203.0.113.7:9443",
+            "https://203.0.113.7",
+        ),
+        ("fd00::1", "https://[fd00::1]:9443", "https://[fd00::1]"),
+        (
+            "fd00:0:0:0:0:0:0:1",
+            "https://[fd00::1]:9443",
+            "https://[fd00::1]",
+        ),
+    ] {
+        let mut candidate = input();
+        candidate.domain = domain.to_owned();
+        candidate.panel_url = panel_url.to_owned();
+        candidate.vpn_url = vpn_url.to_owned();
+        assert!(
+            ValidatedSettings::validate(candidate, None, &AvailablePorts).is_ok(),
+            "valid IP-only settings were rejected: {domain}"
+        );
+    }
+
+    for (domain, panel_url, vpn_url, field) in [
+        (
+            "[fd00::1]",
+            "https://[fd00::1]:9443",
+            "https://[fd00::1]",
+            "domain",
+        ),
+        (
+            "fd00::1%eth0",
+            "https://[fd00::1%eth0]:9443",
+            "https://[fd00::1%eth0]",
+            "domain",
+        ),
+        (
+            "203.0.113.999",
+            "https://203.0.113.999:9443",
+            "https://203.0.113.999",
+            "domain",
+        ),
+        (
+            "fd00::1",
+            "https://fd00::1:9443",
+            "https://[fd00::1]",
+            "panel_url",
+        ),
+        (
+            "fd00::1",
+            "https://[fd00::2]:9443",
+            "https://[fd00::1]",
+            "panel_url",
+        ),
+        (
+            "203.0.113.7",
+            "https://203.0.113.7:9443",
+            "https://203.0.113.8",
+            "vpn_url",
+        ),
+        (
+            "203.0.113.7",
+            "https://user:pass@203.0.113.7:9443",
+            "https://203.0.113.7",
+            "panel_url",
+        ),
+    ] {
+        let mut candidate = input();
+        candidate.domain = domain.to_owned();
+        candidate.panel_url = panel_url.to_owned();
+        candidate.vpn_url = vpn_url.to_owned();
+        assert!(
+            matches!(
+                ValidatedSettings::validate(candidate, None, &AvailablePorts),
+                Err(Error::InvalidSettingsField(actual)) if actual == field
+            ),
+            "expected {field} rejection for {domain}"
+        );
+    }
+}
+
+#[test]
 fn listener_conflicts_occupied_ports_and_transport_labels_fail_closed() {
     let occupied = OccupiedPorts::default()
         .with("127.0.0.1:9443", PortProtocol::Tcp)
@@ -396,7 +479,7 @@ fn apply_persists_pending_before_render_then_commits_one_active_revision_and_aud
         states,
         vec![(1, "superseded".to_owned()), (2, "active".to_owned())]
     );
-    let audit = AuditService::new(fixture.service.db());
+    let audit = AuditService::new(Arc::new(ControlDb::open(&fixture.database_path).unwrap()));
     let events = audit.list(1, 100).unwrap();
     let event = events
         .events
@@ -405,6 +488,37 @@ fn apply_persists_pending_before_render_then_commits_one_active_revision_and_aud
         .unwrap();
     assert_eq!(event.metadata, json!({"revision": 2}));
     assert!(!event.metadata.to_string().contains("decoy"));
+}
+
+#[test]
+fn control_config_validates_and_preserves_an_optional_certificate_pin() {
+    let pin = "42".repeat(32);
+    let configured = include_str!("fixtures/control.toml").replace(
+        "\n[settings]\n",
+        &format!("\ncertificate_sha256 = \"{pin}\"\n\n[settings]\n"),
+    );
+    let parsed = ControlConfig::parse(&configured).unwrap();
+    assert_eq!(parsed.certificate_sha256().unwrap(), Some([0x42; 32]));
+    assert!(toml::to_string(&parsed)
+        .unwrap()
+        .contains(&format!("certificate_sha256 = \"{pin}\"")));
+
+    for invalid in [
+        "".to_owned(),
+        "0".repeat(63),
+        "0".repeat(65),
+        format!("{}g", "0".repeat(63)),
+        "00:11:22".to_owned(),
+    ] {
+        let candidate = include_str!("fixtures/control.toml").replace(
+            "\n[settings]\n",
+            &format!("\ncertificate_sha256 = \"{invalid}\"\n\n[settings]\n"),
+        );
+        assert!(matches!(
+            ControlConfig::parse(&candidate),
+            Err(Error::InvalidControlConfig)
+        ));
+    }
 }
 
 struct BlockingHelper {
@@ -456,8 +570,9 @@ fn concurrent_revision_conflicts_do_not_lose_updates_and_can_be_retried() {
         release: release.clone(),
         calls: Mutex::new(Vec::new()),
     });
-    let service =
-        Arc::new(SettingsService::new(db, input(), Arc::new(AvailablePorts), helper).unwrap());
+    let service = Arc::new(
+        SettingsService::new(db, input(), Arc::new(AvailablePorts), helper.clone()).unwrap(),
+    );
     let mut first = input();
     first.mtu = 1400;
     let first_service = service.clone();
@@ -472,6 +587,13 @@ fn concurrent_revision_conflicts_do_not_lose_updates_and_can_be_retried() {
     ));
     release.wait();
     assert_eq!(worker.join().unwrap().unwrap().settings.mtu, 1400);
+    let service = SettingsService::new(
+        Arc::new(ControlDb::open(&database_path).unwrap()),
+        input(),
+        Arc::new(AvailablePorts),
+        helper,
+    )
+    .unwrap();
     assert_eq!(service.current().unwrap().revision, 2);
     assert!(matches!(
         service.apply_at("admin", 1, second.clone()),

@@ -50,7 +50,7 @@ export function UserForm({ initial, submitLabel, onSubmit, onCancel }: UserFormP
     const maxSessions = Number(data.get('max_sessions'));
     let quotaBytes: number | null = null;
 
-    if (!name || name.length > 200) {
+    if (!name || Array.from(name).length > 200) {
       setError('Имя должно содержать от 1 до 200 символов.');
       const nameField = form.elements.namedItem('name');
       if (nameField instanceof HTMLElement) nameField.focus();
@@ -132,7 +132,6 @@ export function UserForm({ initial, submitLabel, onSubmit, onCancel }: UserFormP
           type="text"
           required
           minLength={1}
-          maxLength={200}
           defaultValue={initial?.name ?? ''}
           aria-describedby={`${id}-name-help`}
           autoComplete="off"

@@ -120,7 +120,7 @@ async fn authorize(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    if state.backup.restart_required() {
+    if state.backup.restart_required() || state.settings.restart_required() {
         return control_error(Error::RestartRequired);
     }
     let Some(token) = auth::cookie_value(&headers) else {
@@ -246,7 +246,7 @@ pub(crate) fn control_error(error: Error) -> Response {
         Error::InvalidName => (
             StatusCode::BAD_REQUEST,
             "invalid_name",
-            "Имя пользователя не должно быть пустым",
+            "Имя пользователя должно содержать от 1 до 200 символов",
         ),
         Error::DuplicateName => (
             StatusCode::CONFLICT,
@@ -376,7 +376,7 @@ pub(crate) fn control_error(error: Error) -> Response {
         Error::RestartRequired => (
             StatusCode::SERVICE_UNAVAILABLE,
             "restart_required",
-            "Восстановление завершено; требуется полный перезапуск узла и новый вход",
+            "Изменения сохранены; требуется полный перезапуск узла и новый вход",
         ),
         Error::BackupEncryption | Error::BackupIo(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

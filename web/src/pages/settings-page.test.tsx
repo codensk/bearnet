@@ -22,7 +22,7 @@ const baseSettings: SettingsInput = {
 };
 
 function view(revision = 1, overrides: Partial<SettingsInput> = {}): SettingsView {
-  return { revision, settings: { ...baseSettings, ...overrides } };
+  return { revision, restart_required: false, settings: { ...baseSettings, ...overrides } };
 }
 
 function json(status: number, body: unknown): Response {
@@ -43,7 +43,7 @@ describe('SettingsPage', () => {
       if (path === '/api/v1/settings' && (!init?.method || init.method === 'GET')) return json(200, view());
       if (path === '/api/v1/settings' && init?.method === 'PUT') {
         putBody = JSON.parse(String(init.body)) as Record<string, unknown>;
-        return json(200, view(2, { mtu: 1400 }));
+        return json(200, { ...view(2, { mtu: 1400 }), restart_required: true });
       }
       throw new Error(`Unexpected request ${String(path)}`);
     });
@@ -91,7 +91,8 @@ describe('SettingsPage', () => {
       method: 'PUT',
       headers: expect.objectContaining({ 'X-CSRF-Token': 'csrf-value' }),
     }));
-    expect(await screen.findByText('Настройки применены помощником.')).toBeVisible();
+    expect(await screen.findByText('Настройки сохранены. Требуется полный перезапуск; состояние Control не подтверждено.')).toBeVisible();
+    expect(screen.queryByText('Настройки применены помощником.')).not.toBeInTheDocument();
     expect(screen.getByText('Загруженная ревизия: 2')).toBeVisible();
   });
 

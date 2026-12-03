@@ -7,7 +7,7 @@ BearNet is currently a **public beta; an independent security audit has not been
 Archive format version 1 contains three length-checked entries for a control-only deployment, or four when the optional typed `server_config_path` is configured in `control.toml`:
 
 - `control.db`: a consistent snapshot produced with SQLite's online backup API, not a copy of the database plus its WAL/SHM sidecars. This includes users, public profiles, aggregate quotas, settings, audit state, and administrator security state.
-- `control.toml`: the current control configuration, including the internal service token and server identity private key.
+- `control.toml`: the current control configuration, including the internal service token, server identity private key, and optional self-signed certificate SHA-256 pin.
 - `server_identity.key`: the 32-byte server identity private key, which must match the key in `control.toml`.
 - `server.toml`: present exactly when `server_config_path` is configured. It carries the data-plane identity, Control endpoint and service token, public profiles, and queue/shard/cookie/TUN options.
 
@@ -81,6 +81,14 @@ Stale WAL/SHM sidecars are handled before replacement. Each rename and its paren
 Startup performs journal recovery **before opening the restored configuration or SQLite**, then runs normal migrations and runtime reconciliation/publication. If startup reports backup recovery required, do not delete the journal, repeatedly restore over the unknown state, or continue normal traffic. Correct the storage/permission problem and start with the same trusted config so recovery can finish.
 
 The future installer/service-manager task owns systemd supervision. It is not present in this Task 9 boundary; no automatic systemd restart or production service unit is claimed here. Restart all components using the deployment's actual controlled process supervisor or manual launch procedure.
+
+## Settings revisions and self-signed certificates
+
+A successful settings revision follows the same full-restart boundary. Only after the typed helper succeeds and the new active revision and audit event commit does Control return `restart_required: true`, fence normal database use and profile issuance, and initiate graceful listener shutdown. The old process cannot continue issuing profiles with its previous endpoint, MTU, WebSocket path, or listener configuration. Perform the external full-node restart before normal use; startup reads the active SQLite settings again. Helper render/reload and service supervision remain installer-owned operations, and an unavailable helper still leaves the prior active revision running without a restart claim.
+
+For self-signed HTTPS, trusted top-level `control.toml` configuration accepts an optional `certificate_sha256` containing exactly 64 hexadecimal characters (32 bytes). Control validates it at startup and places the decoded pin in newly issued profiles; no post-issuance file edit is required or supported. Leaving the field absent retains public-CA mode without a pin. Archive v1 preserves this configuration field through export and restore.
+
+The Caddy certificate and private key are installer/external node state and are **not** added to the archive. A same-node restore reuses the existing certificate/key pair. On another node, install the matching pair before old pinned profiles can connect, or configure the new certificate's pin and reissue profiles. Control does not generate, renew, or claim to restore that Caddy key material.
 
 ## Verification
 

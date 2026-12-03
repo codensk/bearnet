@@ -172,7 +172,7 @@ describe('App session routing', () => {
     vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
       const value = String(path);
       if (value === '/api/v1/auth/session') return json(200, session);
-      if (value === '/api/v1/settings') return json(200, { revision: 1, settings: completeSettings });
+      if (value === '/api/v1/settings') return json(200, { revision: 1, restart_required: false, settings: completeSettings });
       if (value.startsWith('/api/v1/audit')) return json(200, { events: [], total: 0, page: 1, page_size: 100 });
       if (value === '/api/v1/maintenance/status') return json(200, {
         state: 'healthy', current_version: 'beta', available_version: null,
@@ -191,6 +191,37 @@ describe('App session routing', () => {
     expect(await screen.findByText('Публичная бета; независимый аудит не завершён.')).toBeVisible();
     expect(document.title).toBe('Обслуживание | BearNet');
     expect(screen.queryByText(/редактор появится в следующей задаче/u)).not.toBeInTheDocument();
+  });
+
+  it('replaces the healthy shell state after a successful settings revision', async () => {
+    window.history.replaceState(null, '', '/settings');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path, init) => {
+      const value = String(path);
+      if (value === '/api/v1/auth/session') return json(200, session);
+      if (value === '/api/v1/settings' && init?.method === 'PUT') {
+        return json(200, {
+          revision: 2,
+          restart_required: true,
+          settings: { ...completeSettings, mtu: 1400 },
+        });
+      }
+      if (value === '/api/v1/settings') {
+        return json(200, { revision: 1, restart_required: false, settings: completeSettings });
+      }
+      throw new Error(`Unexpected API request ${value}`);
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Control подключён')).toBeVisible();
+    const mtu = await screen.findByLabelText('MTU');
+    await user.clear(mtu);
+    await user.type(mtu, '1400');
+    await user.click(screen.getByRole('button', { name: 'Сохранить настройки' }));
+    await user.click(screen.getByRole('button', { name: 'Подтвердить сохранение' }));
+
+    expect(await screen.findByText('Control перезапускается; состояние не подтверждено')).toBeVisible();
+    expect(screen.queryByText('Control подключён')).not.toBeInTheDocument();
+    expect(screen.getByText('Настройки сохранены. Требуется полный перезапуск; состояние Control не подтверждено.')).toBeVisible();
   });
 
   it('replaces the healthy shell state after restore and keeps it until a fresh login', async () => {

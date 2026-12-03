@@ -170,14 +170,14 @@ assert_http_exchange() {
     local url=$1
     local before after before_client before_server after_client after_server
     if ! before=$(bearnet_capture_counts "$RUNTIME_DIR/outer.pcap" \
-        "$CLIENT_OUTER_IPV4" "$SERVER_OUTER_IPV4" --live); then
+        "$CLIENT_OUTER_IPV4" "$SERVER_OUTER_IPV4" --live "$SERVER_PORT"); then
         return 1
     fi
     assert_http "$url" || return 1
     read -r before_client before_server <<<"$before"
     for _ in {1..20}; do
         if ! after=$(bearnet_capture_counts "$RUNTIME_DIR/outer.pcap" \
-            "$CLIENT_OUTER_IPV4" "$SERVER_OUTER_IPV4" --live); then
+            "$CLIENT_OUTER_IPV4" "$SERVER_OUTER_IPV4" --live "$SERVER_PORT"); then
             return 1
         fi
         read -r after_client after_server <<<"$after"

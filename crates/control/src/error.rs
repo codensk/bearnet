@@ -4,7 +4,7 @@ use thiserror::Error as ThisError;
 pub enum Error {
     #[error(transparent)]
     Database(#[from] rusqlite::Error),
-    #[error("user name must not be empty")]
+    #[error("user name must contain 1 to 200 Unicode scalar characters after trimming")]
     InvalidName,
     #[error("user name already exists")]
     DuplicateName,
@@ -120,7 +120,7 @@ pub enum Error {
     BackupEncryption,
     #[error("backup restore recovery is required before opening the node")]
     BackupRecoveryRequired,
-    #[error("control service restart is required after restore")]
+    #[error("control service restart is required after committed administrative changes")]
     RestartRequired,
     #[error("backup I/O failed")]
     BackupIo(#[source] std::io::Error),

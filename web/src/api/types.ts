@@ -138,6 +138,7 @@ export interface SettingsInput {
 
 export interface SettingsView {
   revision: number;
+  restart_required: boolean;
   settings: SettingsInput;
 }
 

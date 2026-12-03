@@ -90,7 +90,7 @@ export function AppShell({
   } else if (route === '/metrics') {
     content = <MetricsPage />;
   } else if (route === '/settings') {
-    content = <SettingsPage csrf={info.csrf_token} />;
+    content = <SettingsPage csrf={info.csrf_token} onRestartRequired={onRestartRequired} />;
   } else if (route === '/audit') {
     content = <AuditPage />;
   } else if (route === '/maintenance') {

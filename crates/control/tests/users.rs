@@ -162,6 +162,53 @@ fn invalid_names_session_limits_and_unrepresentable_quotas_are_rejected() {
 }
 
 #[test]
+fn legacy_over_limit_names_are_preserved_for_read_disable_delete_and_must_be_shortened_on_edit() {
+    let (_directory, db, path) = database();
+    let legacy_name = "王".repeat(201);
+    let mut connection = Connection::open(path).unwrap();
+    let transaction = connection.transaction().unwrap();
+    let mut legacy_ids = Vec::new();
+    for index in 0..2 {
+        let id = UserId(Uuid::new_v4());
+        legacy_ids.push(id);
+        transaction
+            .execute(
+                "INSERT INTO users (\
+                    id, name, normalized_name, enabled, expires_at, quota_bytes, used_bytes, max_sessions, created_at\
+                 ) VALUES (?1, ?2, ?3, 1, NULL, NULL, 0, 2, ?4)",
+                params![
+                    id.0.to_string(),
+                    legacy_name,
+                    format!("legacy-{index}"),
+                    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+                ],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    drop(connection);
+
+    assert_eq!(db.user(legacy_ids[0]).unwrap().name, legacy_name);
+    assert!(matches!(
+        db.update_user(legacy_ids[0], new_user(&legacy_name)),
+        Err(Error::InvalidName)
+    ));
+    assert_eq!(db.user(legacy_ids[0]).unwrap().name, legacy_name);
+    let shortened = "王".repeat(200);
+    let updated = db
+        .update_user(legacy_ids[0], new_user(&format!("  {shortened}  ")))
+        .unwrap();
+    assert_eq!(updated.name, shortened);
+
+    assert_eq!(db.user(legacy_ids[1]).unwrap().name, legacy_name);
+    db.disable_user(legacy_ids[1]).unwrap();
+    assert!(!db.user(legacy_ids[1]).unwrap().enabled);
+    assert_eq!(db.user(legacy_ids[1]).unwrap().name, legacy_name);
+    db.delete_user(legacy_ids[1]).unwrap();
+    assert!(matches!(db.user(legacy_ids[1]), Err(Error::UserNotFound)));
+}
+
+#[test]
 fn usage_aggregates_across_two_profiles_and_only_manual_reset_clears_it() {
     let (_directory, db, path) = database();
     let user = db.create_user(new_user("Alice")).unwrap();

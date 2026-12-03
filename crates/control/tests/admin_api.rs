@@ -163,6 +163,7 @@ impl Fixture {
             service_token: "admin-api-test-service-token".to_owned(),
             server_identity_private_key: hex::encode([0x42; 32]),
             maintenance_socket: directory.path().join("missing-helper.sock"),
+            certificate_sha256: None,
             server_config_path: None,
             settings: settings(),
         };
@@ -731,6 +732,111 @@ async fn crud_profile_secrets_runtime_revocation_and_audit_follow_the_privacy_co
 }
 
 #[tokio::test]
+async fn user_names_over_200_unicode_scalars_are_rejected_with_the_stable_contract_error() {
+    let fixture = Fixture::new();
+    let created = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::POST,
+                "/api/v1/users",
+                Some(user_body("Name target")),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let user_id = created.json()["id"].as_str().unwrap().to_owned();
+    let over_limit = "王".repeat(201);
+
+    let rejected_create = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::POST, "/api/v1/users", Some(user_body(&over_limit))),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(rejected_create.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rejected_create.json()["code"], "invalid_name");
+    assert_eq!(
+        rejected_create.json()["message"],
+        "Имя пользователя должно содержать от 1 до 200 символов"
+    );
+
+    let rejected_update = send(
+        &fixture.app,
+        fixture.auth(
+            request(
+                Method::PUT,
+                &format!("/api/v1/users/{user_id}"),
+                Some(user_body(&over_limit)),
+            ),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(rejected_update.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rejected_update.json()["code"], "invalid_name");
+    let unchanged = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::GET, &format!("/api/v1/users/{user_id}"), None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(unchanged.json()["name"], "Name target");
+}
+
+#[tokio::test]
+async fn real_api_returns_a_client_bounded_page_of_100_maximum_cjk_names() {
+    let fixture = Fixture::new();
+    for index in 0..100_u32 {
+        let name = format!(
+            "{}{}",
+            "王".repeat(199),
+            char::from_u32(0x4e00 + index).unwrap()
+        );
+        assert_eq!(name.chars().count(), 200);
+        let created = send(
+            &fixture.app,
+            fixture.auth(
+                request(Method::POST, "/api/v1/users", Some(user_body(&name))),
+                true,
+            ),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "user {index}");
+    }
+
+    let page = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::GET, "/api/v1/users?page=1&page_size=100", None),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.len() > 64 * 1024,
+        "page did not exercise the large-response path"
+    );
+    assert!(
+        page.body.len() <= 128 * 1024,
+        "valid page exceeds the shared client bound"
+    );
+    let body = page.json();
+    assert_eq!(body["users"].as_array().unwrap().len(), 100);
+    assert_eq!(body["total"], 100);
+    for user in body["users"].as_array().unwrap() {
+        assert_eq!(user["name"].as_str().unwrap().chars().count(), 200);
+    }
+}
+
+#[tokio::test]
 async fn user_and_profile_pages_are_bounded_and_searchable() {
     let fixture = Fixture::new();
     for index in 0..105 {
@@ -814,14 +920,17 @@ async fn settings_backup_maintenance_and_openapi_routes_are_honest_and_versioned
     .await;
     assert_eq!(applied.status, StatusCode::OK);
     assert_eq!(applied.json()["revision"], 2);
+    assert_eq!(applied.json()["restart_required"], true);
     assert_eq!(applied.json()["settings"]["retention_days"], 45);
     let current = send(
         &fixture.app,
         fixture.auth(request(Method::GET, "/api/v1/settings", None), false),
     )
     .await;
-    assert_eq!(current.json()["settings"]["retention_days"], 45);
+    assert_eq!(current.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(current.json()["code"], "restart_required");
 
+    let fixture = Fixture::new();
     let backup = send(
         &fixture.app,
         fixture.auth(

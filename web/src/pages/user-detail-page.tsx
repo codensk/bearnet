@@ -107,6 +107,7 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
     : action === 'disable'
       ? { title: 'Отключить пользователя?', description: 'Все профили потеряют доступ. Отдельной операции включения в API нет.', label: 'Подтвердить отключение' }
       : { title: 'Удалить пользователя?', description: 'Пользователь и его профили будут удалены. Восстановить одноразовые файлы будет невозможно.', label: 'Подтвердить удаление' };
+  const legacyName = Array.from(user.name).length > 200;
 
   return (
     <>
@@ -120,6 +121,7 @@ export function UserDetailPage({ userId, csrf }: { userId: string; csrf: string 
         <span className="status-label">{userStatus(user)}</span>
       </div>
       {error ? <div className="form-summary" role="alert">{error}</div> : null}
+      {legacyName ? <p className="section-note">Имя из прежней версии длиннее 200 символов. Сократите его при редактировании; отключение и удаление остаются доступными.</p> : null}
       {editing ? (
         <section className="raised-panel" aria-labelledby="edit-user-heading">
           <h2 id="edit-user-heading">Редактирование политики</h2>

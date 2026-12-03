@@ -176,7 +176,7 @@ function SettingsField({ name, hint, draft, errors, visibleErrors, type = 'text'
   );
 }
 
-export function SettingsPage({ csrf }: { csrf: string }) {
+export function SettingsPage({ csrf, onRestartRequired }: { csrf: string; onRestartRequired?: () => void }) {
   const [view, setView] = useState<SettingsView | null>(null);
   const [draft, setDraft] = useState<SettingsDraft | null>(null);
   const [visibleErrors, setVisibleErrors] = useState<Errors>({});
@@ -271,7 +271,10 @@ export function SettingsPage({ csrf }: { csrf: string }) {
       setVisibleErrors({});
       setConflict(false);
       setPageError('');
-      setStatus('Настройки применены помощником.');
+      onRestartRequired?.();
+      setStatus(result.restart_required
+        ? 'Настройки сохранены. Требуется полный перезапуск; состояние Control не подтверждено.'
+        : 'Служба не подтвердила обязательный перезапуск; состояние Control неизвестно.');
     } catch (cause) {
       if (identity !== operation.current) return;
       if (cause instanceof ApiError && cause.code === 'settings_conflict') {

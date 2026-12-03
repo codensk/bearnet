@@ -49,11 +49,13 @@ async fn run(config_path: PathBuf) -> Result<()> {
     let db = Arc::new(ControlDb::open(&config.database_path)?);
     db.migrate()?;
     MaintenanceJournal::new(Arc::clone(&db)).recover_interrupted()?;
-    let settings = Arc::new(SettingsService::new(
+    let shutdown = CancellationToken::new();
+    let settings = Arc::new(SettingsService::new_with_shutdown(
         Arc::clone(&db),
         config.settings.clone(),
         Arc::new(SystemPortChecker),
         Arc::new(UnavailableSettingsHelper),
+        shutdown.clone(),
     )?);
     let active = settings.current()?;
     let identity_private = hex::decode(&config.server_identity_private_key)
@@ -68,7 +70,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
     profile_config.https = Some(HttpsProfileConfig {
         endpoint: active.settings.vpn_url.clone(),
         websocket_path: active.settings.websocket_path.clone(),
-        certificate_sha256: None,
+        certificate_sha256: config.certificate_sha256()?,
     });
     profile_config.mtu = active.settings.mtu;
     profile_config.transport_mode = ProfileTransportMode::Auto;
@@ -76,7 +78,6 @@ async fn run(config_path: PathBuf) -> Result<()> {
     let auth = Arc::new(AdminAuthService::new(Arc::clone(&db))?);
     let metrics = Arc::new(MetricsService::new(Arc::clone(&db)));
     let authorization = Arc::new(AuthorizationService::new(Arc::clone(&db)));
-    let shutdown = CancellationToken::new();
     let backup = Arc::new(BackupService::new(
         Arc::clone(&db),
         Arc::clone(&auth),
@@ -111,7 +112,10 @@ async fn run(config_path: PathBuf) -> Result<()> {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = server_shutdown.cancelled() => {}
+        }
         server_shutdown.cancel();
     })
     .await

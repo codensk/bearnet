@@ -169,6 +169,31 @@ describe('UserDetailPage', () => {
     expect(screen.queryByRole('heading', { name: 'Старое сохранение', level: 1 })).not.toBeInTheDocument();
   });
 
+  it('preserves a legacy over-limit name while requiring an explicit shorten-on-edit', async () => {
+    const legacyName = '王'.repeat(201);
+    let current = { ...baseUser, name: legacyName };
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (_path, init) => {
+      if (init?.method === 'PUT') current = { ...current, ...JSON.parse(String(init.body)) };
+      return json(200, current);
+    }));
+    const user = userEvent.setup();
+    renderDetail();
+
+    expect(await screen.findByRole('heading', { name: legacyName, level: 1 })).toBeVisible();
+    expect(screen.getByText('Имя из прежней версии длиннее 200 символов. Сократите его при редактировании; отключение и удаление остаются доступными.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Отключить пользователя' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Удалить пользователя' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Редактировать пользователя' }));
+    expect(screen.getByLabelText('Имя', { exact: true })).toHaveValue(legacyName);
+    const shortened = '王'.repeat(200);
+    await user.clear(screen.getByLabelText('Имя', { exact: true }));
+    await user.paste(shortened);
+    await user.click(screen.getByRole('button', { name: 'Сохранить изменения' }));
+
+    expect(await screen.findByRole('heading', { name: shortened, level: 1 })).toBeVisible();
+    expect(current.name).toBe(shortened);
+  });
+
   it('ignores a deferred edit completion after the user route changes', async () => {
     const secondId = '00000000-0000-4000-8000-000000000002';
     const secondUser = { ...baseUser, id: secondId, name: 'Второй оператор' };

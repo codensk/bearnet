@@ -5,7 +5,7 @@ use bearnet_control::{
     AdminAuthService, AdminReauth, AgeEncryptedArchive, AuditService, AvailablePorts,
     BackupService, BootstrapConfirmRequest, ControlConfig, ControlDb, Error, HttpsProfileConfig,
     IssuedProfile, MaintenanceService, NewUser, ProfileService, ProfileServiceConfig, RestoreFault,
-    RestoreReport, RuntimeSnapshot, SettingsService, ValidatedSettings,
+    RestoreReport, RuntimeSnapshot, SettingsHelper, SettingsService, ValidatedSettings,
 };
 use bearnet_gateway::{run_gateway, GatewayConfig, MAX_FRAME_BYTES};
 use bearnet_protocol::{ClientHandshake, IdentityKeyPair, PublicKey, ServerHello, Session};
@@ -554,6 +554,135 @@ fn full_node_archive_restores_dependent_identity_token_options_and_public_profil
     assert_eq!(parsed.profile_count(), 1);
     let (_, profiles, _) = public_state(&fixture.database_path);
     assert_eq!(profiles.len(), 1);
+}
+
+struct SuccessfulSettingsHelper;
+
+impl SettingsHelper for SuccessfulSettingsHelper {
+    fn render_config(
+        &self,
+        _revision: u64,
+        _settings: &ValidatedSettings,
+    ) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+
+    fn reload(&self, _revision: u64) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+
+    fn rollback(&self, _revision: u64) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn successful_settings_revision_fences_old_profiles_and_restart_uses_active_settings() {
+    let fixture = Fixture::new_full_node();
+    let user_id = fixture.db.list_users().unwrap()[0].id;
+    let control = ControlConfig::load(&fixture.config_path).unwrap();
+    let settings = SettingsService::new(
+        Arc::clone(&fixture.db),
+        control.settings.clone(),
+        Arc::new(AvailablePorts),
+        Arc::new(SuccessfulSettingsHelper),
+    )
+    .unwrap();
+    let mut changed = control.settings.clone();
+    changed.admin_port = ACTIVE_ADMIN_PORT;
+    changed.panel_url = format!("https://vpn.example:{ACTIVE_ADMIN_PORT}");
+    changed.vpn_url = "https://vpn.example:444".to_owned();
+    changed.direct_udp_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, ACTIVE_UDP_PORT));
+    changed.public_udp_endpoint = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 20), ACTIVE_UDP_PORT));
+    changed.mtu = 1360;
+    changed.websocket_path = "/restarted-private-relay".to_owned();
+
+    let applied = settings.apply(changed).unwrap();
+
+    assert!(matches!(
+        fixture.profiles.create(user_id),
+        Err(Error::RestartRequired)
+    ));
+    assert!(matches!(
+        fixture.db.list_users(),
+        Err(Error::RestartRequired)
+    ));
+    assert_eq!(
+        serde_json::to_value(&applied).unwrap()["restart_required"],
+        true
+    );
+
+    let restarted_db = Arc::new(ControlDb::open(&fixture.database_path).unwrap());
+    let restarted_settings = SettingsService::new(
+        Arc::clone(&restarted_db),
+        control.settings.clone(),
+        Arc::new(AvailablePorts),
+        Arc::new(bearnet_control::UnavailableSettingsHelper),
+    )
+    .unwrap();
+    let active = restarted_settings.current().unwrap().settings;
+    assert_eq!(active.admin_port, ACTIVE_ADMIN_PORT as u16);
+    assert_eq!(active.direct_udp_listen.port(), ACTIVE_UDP_PORT);
+    let identity = IdentityKeyPair::from_private(SERVER_PRIVATE.to_vec()).unwrap();
+    let mut profile_config = ProfileServiceConfig::new(
+        identity.public_key(),
+        active.public_udp_endpoint.to_string(),
+        fixture.runtime_path.clone(),
+    );
+    profile_config.https = Some(HttpsProfileConfig {
+        endpoint: active.vpn_url.clone(),
+        websocket_path: active.websocket_path.clone(),
+        certificate_sha256: None,
+    });
+    profile_config.mtu = active.mtu;
+    profile_config.transport_mode = bearnet_control::ProfileTransportMode::Auto;
+    let restarted_profiles = ProfileService::new(restarted_db.clone(), profile_config).unwrap();
+    let issued = restarted_profiles.create(user_id).unwrap();
+    let download: Value = serde_json::from_str(&issued.download.contents).unwrap();
+    assert_eq!(download["udp_endpoint"], "192.0.2.20:52820");
+    assert_eq!(download["https_endpoint"], "https://vpn.example:444");
+    assert_eq!(download["websocket_path"], "/restarted-private-relay");
+    assert_eq!(download["mtu"], 1360);
+
+    fixture.write_server_config_with_listeners(
+        SERVER_PRIVATE,
+        "backup-test-service-token-at-least-32-bytes",
+        ACTIVE_ADMIN_PORT as u16,
+        ACTIVE_UDP_PORT,
+    );
+    let restarted_auth = AdminAuthService::new(restarted_db.clone()).unwrap();
+    let restarted_backup = BackupService::new(
+        restarted_db,
+        Arc::new(restarted_auth),
+        &fixture.config_path,
+        &control,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    fixture.permit_another_test_step();
+    restarted_backup
+        .export(fixture.reauth(), PASSPHRASE)
+        .unwrap();
+}
+
+#[test]
+fn certificate_pin_survives_encrypted_backup_and_restore() {
+    let fixture = Fixture::new();
+    let pin = "42".repeat(32);
+    let configured = std::fs::read_to_string(&fixture.config_path)
+        .unwrap()
+        .replace(
+            "\n[settings]\n",
+            &format!("\ncertificate_sha256 = \"{pin}\"\n\n[settings]\n"),
+        );
+    std::fs::write(&fixture.config_path, configured).unwrap();
+
+    let archive = fixture.export();
+    fixture.restore(archive, PASSPHRASE).unwrap();
+
+    let restored = std::fs::read_to_string(&fixture.config_path).unwrap();
+    assert!(restored.contains(&format!("certificate_sha256 = \"{pin}\"")));
+    ControlConfig::parse(&restored).unwrap();
 }
 
 #[test]

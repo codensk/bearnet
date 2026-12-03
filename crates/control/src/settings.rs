@@ -6,8 +6,10 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use url::Url;
+use tokio_util::sync::CancellationToken;
+use url::{Host, Url};
 
 const MIN_MTU: u32 = 1280;
 const MAX_MTU: u32 = 65517;
@@ -203,7 +205,13 @@ impl ValidatedSettings {
 }
 
 fn validate_domain(domain: &str) -> Result<()> {
-    if domain.len() > 253
+    if domain.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if domain
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        || domain.len() > 253
         || !domain.is_ascii()
         || domain != domain.to_ascii_lowercase()
         || domain.split('.').count() < 2
@@ -236,12 +244,21 @@ fn validate_url(
         || url.password().is_some()
         || url.fragment().is_some()
         || (field != "decoy_url" && (url.query().is_some() || !matches!(url.path(), "" | "/")))
-        || expected_domain.is_some_and(|domain| url.host_str() != Some(domain))
+        || expected_domain.is_some_and(|domain| !url_host_matches(&url, domain))
         || expected_port.is_some_and(|port| url.port_or_known_default() != Some(port))
     {
         return Err(Error::InvalidSettingsField(field));
     }
     Ok(())
+}
+
+fn url_host_matches(url: &Url, expected: &str) -> bool {
+    match (url.host(), expected.parse::<IpAddr>()) {
+        (Some(Host::Ipv4(actual)), Ok(IpAddr::V4(expected))) => actual == expected,
+        (Some(Host::Ipv6(actual)), Ok(IpAddr::V6(expected))) => actual == expected,
+        (Some(Host::Domain(actual)), Err(_)) => actual == expected,
+        _ => false,
+    }
 }
 
 pub trait SettingsHelper: Send + Sync + 'static {
@@ -270,6 +287,7 @@ impl SettingsHelper for UnavailableSettingsHelper {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SettingsView {
     pub revision: u64,
+    pub restart_required: bool,
     pub settings: ValidatedSettings,
 }
 
@@ -277,6 +295,8 @@ pub struct SettingsService {
     db: Arc<ControlDb>,
     checker: Arc<dyn PortChecker>,
     helper: Arc<dyn SettingsHelper>,
+    restart_required: AtomicBool,
+    shutdown: CancellationToken,
 }
 
 impl SettingsService {
@@ -286,10 +306,22 @@ impl SettingsService {
         checker: Arc<dyn PortChecker>,
         helper: Arc<dyn SettingsHelper>,
     ) -> Result<Self> {
+        Self::new_with_shutdown(db, initial, checker, helper, CancellationToken::new())
+    }
+
+    pub fn new_with_shutdown(
+        db: Arc<ControlDb>,
+        initial: SettingsInput,
+        checker: Arc<dyn PortChecker>,
+        helper: Arc<dyn SettingsHelper>,
+        shutdown: CancellationToken,
+    ) -> Result<Self> {
         let service = Self {
             db,
             checker,
             helper,
+            restart_required: AtomicBool::new(false),
+            shutdown,
         };
         if let Some((revision, _)) = service.pending()? {
             service.recover_pending(revision, "system")?;
@@ -316,6 +348,10 @@ impl SettingsService {
 
     pub fn db(&self) -> Arc<ControlDb> {
         Arc::clone(&self.db)
+    }
+
+    pub fn restart_required(&self) -> bool {
+        self.restart_required.load(Ordering::Acquire)
     }
 
     pub fn current(&self) -> Result<SettingsView> {
@@ -452,7 +488,15 @@ impl SettingsService {
             AuditMetadata::Revision(revision),
         )?;
         transaction.commit()?;
-        Ok(SettingsView { revision, settings })
+        self.db.retire();
+        self.restart_required.store(true, Ordering::Release);
+        self.shutdown.cancel();
+        drop(connection);
+        Ok(SettingsView {
+            revision,
+            restart_required: true,
+            settings,
+        })
     }
 
     fn mark_failed(&self, revision: u64, actor: &str) -> Result<()> {
@@ -492,6 +536,7 @@ pub(crate) fn active_settings(connection: &Connection) -> Result<Option<Settings
         .map(|(revision, settings)| {
             decode_settings(revision, &settings).map(|settings| SettingsView {
                 revision: settings.0,
+                restart_required: false,
                 settings: settings.1,
             })
         })
@@ -543,6 +588,8 @@ pub struct ControlConfig {
     pub service_token: String,
     pub server_identity_private_key: String,
     pub maintenance_socket: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_sha256: Option<String>,
     #[serde(default)]
     pub server_config_path: Option<PathBuf>,
     pub settings: SettingsInput,
@@ -555,7 +602,21 @@ impl ControlConfig {
         {
             return Err(Error::InvalidControlConfig);
         }
+        config.certificate_sha256()?;
         Ok(config)
+    }
+
+    pub fn certificate_sha256(&self) -> Result<Option<[u8; 32]>> {
+        self.certificate_sha256
+            .as_deref()
+            .map(|value| {
+                if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(Error::InvalidControlConfig);
+                }
+                let decoded = hex::decode(value).map_err(|_| Error::InvalidControlConfig)?;
+                <[u8; 32]>::try_from(decoded.as_slice()).map_err(|_| Error::InvalidControlConfig)
+            })
+            .transpose()
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {

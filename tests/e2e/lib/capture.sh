@@ -227,17 +227,19 @@ bearnet_capture_counts() {
     local client_address=$2
     local server_address=$3
     local live=${4:-}
+    local server_port=${5:-51820}
     if [[ ! -r $pcap_file ]]; then
         netns_error "cannot read BearNet frame capture: $pcap_file"
         return 1
     fi
-    if ! python3 - "$pcap_file" "$client_address" "$server_address" "$live" <<'PY'
+    if ! python3 - "$pcap_file" "$client_address" "$server_address" "$live" "$server_port" <<'PY'
 import ipaddress
 import struct
 import sys
 
 path, client, server = sys.argv[1:4]
 live = len(sys.argv) > 4 and sys.argv[4] == "--live"
+server_port = int(sys.argv[5]) if len(sys.argv) > 5 else 51820
 data = open(path, "rb").read()
 if len(data) < 24:
     raise SystemExit("truncated pcap header")
@@ -284,7 +286,7 @@ while offset < len(data):
     destination = str(ipaddress.ip_address(packet[30:34]))
     udp = packet[14 + ihl:]
     source_port, destination_port, udp_length = struct.unpack("!HHH", udp[:6])
-    if source_port != 51820 and destination_port != 51820:
+    if source_port != server_port and destination_port != server_port:
         continue
     if udp_length < 8 or udp_length > len(udp):
         raise SystemExit("invalid outer UDP length")
