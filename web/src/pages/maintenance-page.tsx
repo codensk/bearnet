@@ -22,13 +22,22 @@ function maintenanceError(cause: unknown): string {
   return errorMessage(cause);
 }
 
-export function MaintenancePage({ csrf }: { csrf: string }) {
+export function MaintenancePage({
+  csrf,
+  restartRequired: sharedRestartRequired = false,
+  onRestartRequired = () => {},
+}: {
+  csrf: string;
+  restartRequired?: boolean;
+  onRestartRequired?: () => void;
+}) {
   const [data, setData] = useState<MaintenanceApiStatus | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState('');
   const [confirmation, setConfirmation] = useState<MaintenanceOperationKind | null>(null);
-  const [restartRequired, setRestartRequired] = useState(false);
+  const [localRestartRequired, setLocalRestartRequired] = useState(false);
+  const restartRequired = localRestartRequired || sharedRestartRequired;
   const operation = useRef(0);
 
   useEffect(() => {
@@ -136,7 +145,13 @@ export function MaintenancePage({ csrf }: { csrf: string }) {
         </section>
       ) : null}
 
-      <BackupPanel csrf={csrf} onRestartRequired={() => setRestartRequired(true)} />
+      <BackupPanel
+        csrf={csrf}
+        onRestartRequired={() => {
+          setLocalRestartRequired(true);
+          onRestartRequired();
+        }}
+      />
       {confirmation === 'apply_update' ? (
         <ConfirmDialog
           title="Применить обновление?"

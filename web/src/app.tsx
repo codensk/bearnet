@@ -103,7 +103,12 @@ function SessionRoutes() {
   }
 
   if (publicRoute) return <StatusPage label="Открытие панели" />;
-  return <AppShell info={session.state.info} onLogout={session.logout} />;
+  return <AppShell
+    info={session.state.info}
+    onLogout={session.logout}
+    restartRequired={session.restartRequired}
+    onRestartRequired={session.markRestartRequired}
+  />;
 }
 
 export function App() {

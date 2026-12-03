@@ -12,6 +12,8 @@ export type SessionState =
 
 interface SessionValue {
   state: SessionState;
+  restartRequired: boolean;
+  markRestartRequired: () => void;
   authenticate: (request: LoginRequest) => Promise<SessionInfo>;
   setAuthenticated: (info: SessionInfo) => void;
   setBootstrapPending: (username: string) => void;
@@ -23,6 +25,7 @@ const SessionContext = createContext<SessionValue | null>(null);
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<SessionState>({ status: 'loading', controlReachable: false });
+  const [restartRequired, setRestartRequired] = useState(false);
   const stateRef = useRef(state);
   stateRef.current = state;
   const { navigate } = useRouter();
@@ -60,8 +63,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setAuthenticated = useCallback((info: SessionInfo) => {
+    setRestartRequired(false);
     setState({ status: 'authenticated', info, controlReachable: true });
   }, []);
+
+  const markRestartRequired = useCallback(() => setRestartRequired(true), []);
 
   const setBootstrapPending = useCallback((username: string) => {
     setState({ status: 'pending_bootstrap', username, controlReachable: true });
@@ -87,8 +93,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [navigate, state]);
 
   const value = useMemo(
-    () => ({ state, authenticate, setAuthenticated, setBootstrapPending, clearBootstrap, logout }),
-    [state, authenticate, setAuthenticated, setBootstrapPending, clearBootstrap, logout],
+    () => ({ state, restartRequired, markRestartRequired, authenticate, setAuthenticated, setBootstrapPending, clearBootstrap, logout }),
+    [state, restartRequired, markRestartRequired, authenticate, setAuthenticated, setBootstrapPending, clearBootstrap, logout],
   );
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

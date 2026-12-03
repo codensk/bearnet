@@ -193,6 +193,52 @@ describe('App session routing', () => {
     expect(screen.queryByText(/редактор появится в следующей задаче/u)).not.toBeInTheDocument();
   });
 
+  it('replaces the healthy shell state after restore and keeps it until a fresh login', async () => {
+    window.history.replaceState(null, '', '/maintenance');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
+      const value = String(path);
+      if (value === '/api/v1/auth/session') return json(200, session);
+      if (value === '/api/v1/auth/login') return json(200, session);
+      if (value === '/api/v1/auth/logout') return new Response(null, { status: 204 });
+      if (value === '/api/v1/maintenance/status') return json(200, {
+        state: 'healthy', current_version: 'beta', available_version: null,
+        recovery: { required: false, operations: [] },
+      });
+      if (value === '/api/v1/backup/restore') {
+        return json(200, { restart_required: true, users: 1, profiles: 1 });
+      }
+      if (value.startsWith('/api/v1/metrics/')) throw new Error('later network failure');
+      throw new Error(`Unexpected API request ${value}`);
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Control подключён')).toBeVisible();
+    await user.upload(
+      screen.getByLabelText('Файл age-архива'),
+      new File(['archive'], 'node.age', { type: 'application/age' }),
+    );
+    await user.type(screen.getByLabelText('Пароль администратора для восстановления'), 'password');
+    await user.type(screen.getByLabelText('Свежий TOTP для восстановления'), '123456');
+    await user.type(screen.getByLabelText('Парольная фраза для восстановления'), 'unique phrase');
+    await user.click(screen.getByRole('button', { name: 'Восстановить узел' }));
+    await user.click(screen.getByRole('button', { name: 'Подтвердить восстановление' }));
+
+    expect(await screen.findByText('Control перезапускается; состояние не подтверждено')).toBeVisible();
+    expect(screen.queryByText('Control подключён')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('link', { name: 'Обзор' }));
+    expect(screen.queryByText('Control подключён')).not.toBeInTheDocument();
+    expect(screen.getByText('Control перезапускается; состояние не подтверждено')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Выйти' }));
+    expect(await screen.findByRole('heading', { name: 'Вход в панель', level: 1 })).toBeVisible();
+    await user.type(screen.getByLabelText('Имя пользователя', { exact: false }), 'Admin');
+    await user.type(screen.getByLabelText('Пароль', { exact: false }), 'password');
+    await user.type(screen.getByLabelText('Код из приложения', { exact: false }), '654321');
+    await user.click(screen.getByRole('button', { name: 'Войти' }));
+    expect(await screen.findByText('Control подключён')).toBeVisible();
+    expect(screen.queryByText('Control перезапускается; состояние не подтверждено')).not.toBeInTheDocument();
+  });
+
   it('keeps focus on the confirmation heading when bootstrap becomes pending', async () => {
     window.history.replaceState(null, '', '/bootstrap');
     const fetchMock = vi.fn<typeof fetch>(async (path, init) => {

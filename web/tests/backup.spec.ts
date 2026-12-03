@@ -190,6 +190,8 @@ test('real age export, replay/wrong-passphrase/tamper rejection, restore restart
     await expect(page.getByLabel('Файл age-архива')).toHaveValue('');
     await screenshot(page, 'backup-restart-required-390.png');
     await page.setViewportSize({ width: 1440, height: 960 });
+    await expect(page.getByText('Control подключён', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: 'Control перезапускается; состояние не подтверждено' })).toBeVisible();
     await page.evaluate(() => { document.documentElement.style.fontSize = '32px'; });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await screenshot(page, 'backup-restart-required-text200.png');
@@ -210,6 +212,8 @@ test('real age export, replay/wrong-passphrase/tamper rejection, restore restart
     await page.getByLabel('Код из приложения', { exact: false }).fill(fresh.code);
     await page.getByRole('button', { name: 'Войти', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Выйти', exact: true })).toBeVisible();
+    await expect(page.getByText('Control подключён', { exact: true })).toBeVisible();
+    await expect(page.getByText('Control перезапускается; состояние не подтверждено', { exact: true })).toHaveCount(0);
 
     const restoredUser = await adminApi<User>(page, `/api/v1/users/${user.id}`);
     expect(restoredUser.used_bytes).toBe(1000);

@@ -33,7 +33,17 @@ export function titleForPath(path: string): string {
   return 'Страница не найдена';
 }
 
-export function AppShell({ info, onLogout }: { info: SessionInfo; onLogout: () => Promise<void> }) {
+export function AppShell({
+  info,
+  onLogout,
+  restartRequired,
+  onRestartRequired,
+}: {
+  info: SessionInfo;
+  onLogout: () => Promise<void>;
+  restartRequired: boolean;
+  onRestartRequired: () => void;
+}) {
   const { location } = useRouter();
   const route = pathname(location.path);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -84,7 +94,11 @@ export function AppShell({ info, onLogout }: { info: SessionInfo; onLogout: () =
   } else if (route === '/audit') {
     content = <AuditPage />;
   } else if (route === '/maintenance') {
-    content = <MaintenancePage csrf={info.csrf_token} />;
+    content = <MaintenancePage
+      csrf={info.csrf_token}
+      restartRequired={restartRequired}
+      onRestartRequired={onRestartRequired}
+    />;
   } else {
     content = (
       <>
@@ -124,9 +138,13 @@ export function AppShell({ info, onLogout }: { info: SessionInfo; onLogout: () =
             ))}
           </ul>
         </nav>
-        <div className="sidebar-state">
+        <div
+          className="sidebar-state"
+          data-restart-required={restartRequired}
+          role={restartRequired ? 'alert' : undefined}
+        >
           <span className="state-dot" aria-hidden="true" />
-          <span>Control подключён</span>
+          <span>{restartRequired ? 'Control перезапускается; состояние не подтверждено' : 'Control подключён'}</span>
         </div>
       </aside>
       <div className="shell-workspace">

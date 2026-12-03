@@ -191,7 +191,7 @@ export function BackupPanel({ csrf, onRestartRequired }: BackupPanelProps) {
   return (
     <section className="backup-section" aria-label="Резервное копирование и восстановление">
       <h2>Резервное копирование и восстановление</h2>
-      <p className="section-note">В архив входят согласованный SQLite snapshot, конфигурация, service token и приватный ключ сервера. Приватные ключи профилей и выданные bearer credentials там отсутствуют: сервер их не хранит.</p>
+      <p className="section-note">В архив входят согласованный SQLite snapshot, конфигурация, service token и приватный ключ сервера. При настроенном server_config_path добавляется server.toml с параметрами data-plane. Приватные ключи профилей и выданные bearer credentials там отсутствуют: сервер их не хранит.</p>
       {restartRequired ? (
         <div className="secret-warning" role="status">
           <strong>Состояние узла не подтверждено.</strong>
