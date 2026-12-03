@@ -524,9 +524,13 @@ wait_for_accounting_to_settle
 log "exporting and independently verifying the age archive"
 export_archive
 ARCHIVED_SERVER_SHA256=$(sha256sum "$SERVER_CONFIG" | awk '{print $1}')
-python3 - "$SERVER_CONFIG" "$SERVER_PRIVATE" "$SERVICE_TOKEN" <<'PY'
-import sys
-path, private, token = sys.argv[1:]
+python3 - "$SERVER_CONFIG" <<'PY'
+import sys, tomllib
+path = sys.argv[1]
+with open(path, "rb") as handle:
+    config = tomllib.load(handle)
+private = config["server"]["identity_private_key"]
+token = config["control"]["service_token"]
 with open(path, encoding="utf-8") as handle:
     text = handle.read()
 text = text.replace(f'identity_private_key = "{private}"', f'identity_private_key = "{"24" * 32}"')
