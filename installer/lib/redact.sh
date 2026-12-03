@@ -3,6 +3,7 @@
 redact_structured_stream() {
     sed -E \
         -e '/-----BEGIN .*PRIVATE KEY-----/,/-----END .*PRIVATE KEY-----/c\[REDACTED PRIVATE KEY]' \
+        -e 's/("Authorization"[[:space:]]*:[[:space:]]*"(Bearer[[:space:]]+)?)[^"]*"/\1[REDACTED]"/Ig' \
         -e 's/(Authorization[[:space:]]*:[[:space:]]*)(Bearer[[:space:]]+)?.*/\1\2[REDACTED]/Ig' \
         -e 's/((password|passwd|passphrase|totp[_-]?secret|totp|private[_-]?key|api[_-]?key|token|secret)"?[[:space:]]*[:=][[:space:]]*)("(\\.|[^"\\])*")/\1[REDACTED]/Ig' \
         -e "s/((password|passwd|passphrase|totp[_-]?secret|totp|private[_-]?key|api[_-]?key|token|secret)'?[[:space:]]*[:=][[:space:]]*)'[^']*'/\\1[REDACTED]/Ig" \
@@ -30,6 +31,10 @@ redact_stream() {
                 content=${content//"$secret"/[REDACTED]}
             fi
         done
+        if [[ -n $secret ]]; then
+            printf 'Ошибка: последнее секретное значение должно заканчиваться NUL.\n' >&2
+            return 2
+        fi
     fi
     printf '%s' "$content"
 }

@@ -202,6 +202,42 @@ SCRIPT
     [ "$(<"$BATS_TEST_TMPDIR/retry-state")" = "completed" ]
 }
 
+@test "run_stage conditional if returns failure without recording completion" {
+    make_script <<'SCRIPT'
+log_init
+stage_conditional_if() {
+    return 42
+}
+if run_stage "conditional_if"; then
+    printf 'success\n' > "$BATS_TEST_TMPDIR/conditional-result"
+else
+    printf 'failure:%s\n' "$?" > "$BATS_TEST_TMPDIR/conditional-result"
+fi
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+    [ "$(<"$BATS_TEST_TMPDIR/conditional-result")" = "failure:42" ]
+    [ ! -e "$BEARNET_STATE_ROOT/state/stage.conditional_if" ]
+    assert_file_not_contains "$BEARNET_LOG_ROOT/installer.log" "Этап завершён"
+}
+
+@test "run_stage conditional OR returns failure without recording completion" {
+    make_script <<'SCRIPT'
+log_init
+stage_conditional_or() {
+    return 42
+}
+result=0
+run_stage "conditional_or" || result=$?
+printf '%s\n' "$result" > "$BATS_TEST_TMPDIR/conditional-result"
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+    [ "$(<"$BATS_TEST_TMPDIR/conditional-result")" = "42" ]
+    [ ! -e "$BEARNET_STATE_ROOT/state/stage.conditional_or" ]
+    assert_file_not_contains "$BEARNET_LOG_ROOT/installer.log" "Этап завершён"
+}
+
 @test "run_stage rejects unsafe names without executing a command" {
     make_script <<'SCRIPT'
 log_init

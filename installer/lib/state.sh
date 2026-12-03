@@ -64,7 +64,11 @@ run_stage() {
         fi
     fi
     log_info "[stage=$name] Этап начат."
-    "$function_name"
+    local stage_status=0
+    "$function_name" || stage_status=$?
+    if [[ $stage_status -ne 0 ]]; then
+        return "$stage_status"
+    fi
     state_set "stage.$name" completed
     log_info "[stage=$name] Этап завершён."
 }

@@ -62,6 +62,20 @@ SCRIPT
     assert_file_contains "$BEARNET_LOG_ROOT/installer.log" "[REDACTED]"
 }
 
+@test "logging redacts compact JSON Authorization credentials" {
+    local auth='JSON_AUTHORIZATION_CANARY_64bd20'
+    make_script <<'SCRIPT'
+log_init
+log_info '{"Authorization":"Bearer JSON_AUTHORIZATION_CANARY_64bd20","public":"visible"}'
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+    [[ $output != *"$auth"* ]]
+    assert_file_not_contains "$BEARNET_LOG_ROOT/installer.log" "$auth"
+    assert_file_contains "$BEARNET_LOG_ROOT/installer.log" '"Authorization":"Bearer [REDACTED]'
+    assert_file_contains "$BEARNET_LOG_ROOT/installer.log" '"public":"visible"'
+}
+
 @test "multiline PEM blocks are removed from terminal output and saved logs" {
     local key_one='PRIVATE_KEY_LINE_ONE_CANARY_9a0c'
     local key_two='PRIVATE_KEY_LINE_TWO_CANARY_81bd'
@@ -106,6 +120,24 @@ SCRIPT
     assert_file_contains "$BATS_TEST_TMPDIR/redacted" "public-after"
     assert_file_contains "$BATS_TEST_TMPDIR/redacted" "[REDACTED]"
     [ ! -e "$BATS_TEST_TMPDIR/redact-pwned" ]
+}
+
+@test "redact_stream fails closed on an unterminated final FD secret" {
+    local secret='UNTERMINATED_FD_SECRET_CANARY_42ce91'
+    printf '%s' "$secret" > "$BATS_TEST_TMPDIR/secrets"
+    {
+        printf 'public-before\n'
+        printf '%s' "$secret"
+        printf '\npublic-after\n'
+    } > "$BATS_TEST_TMPDIR/payload"
+    make_script <<'SCRIPT'
+redact_stream 3 < "$BATS_TEST_TMPDIR/payload" 3< "$BATS_TEST_TMPDIR/secrets" > "$BATS_TEST_TMPDIR/redacted"
+SCRIPT
+    run_script
+    [ "$status" -eq 2 ]
+    [ ! -s "$BATS_TEST_TMPDIR/redacted" ]
+    [[ $output != *"$secret"* ]]
+    assert_file_not_contains "$BEARNET_LOG_ROOT/installer.log" "$secret"
 }
 
 @test "log messages containing newlines substitutions and globs remain inert data" {

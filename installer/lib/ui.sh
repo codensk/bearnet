@@ -81,11 +81,11 @@ ask_yes_no() {
     elif [[ -z $answer && $has_default -eq 1 ]]; then
         answer=$default_value
     fi
-    case ${answer,,} in
-        д|да|y|yes)
+    case $answer in
+        д|Д|да|Да|дА|ДА|[yY]|[yY][eE][sS])
             return 0
             ;;
-        н|нет|n|no)
+        н|Н|нет|Нет|нЕт|неТ|НЕт|НеТ|нЕТ|НЕТ|[nN]|[nN][oO])
             return 1
             ;;
         *)

@@ -9,10 +9,12 @@ setup() {
     export TEST_SCRIPT="$BATS_TEST_TMPDIR/script.sh"
     export SECRET_INPUT="$BATS_TEST_TMPDIR/secret-input"
     export PTY_OUTPUT="$BATS_TEST_TMPDIR/pty-output"
+    TERMINAL_OUTPUT_INDEX=0
     umask 077
 }
 
 make_script() {
+    # shellcheck disable=SC2016
     {
         printf '%s\n' \
             '#!/usr/bin/env bash' \
@@ -27,6 +29,9 @@ make_script() {
 
 run_script() {
     run bash "$TEST_SCRIPT"
+    TERMINAL_OUTPUT_INDEX=$((TERMINAL_OUTPUT_INDEX + 1))
+    # shellcheck disable=SC2154
+    printf '%s' "$output" > "$BATS_TEST_TMPDIR/terminal-output.$TERMINAL_OUTPUT_INDEX"
 }
 
 assert_file_equals() {
