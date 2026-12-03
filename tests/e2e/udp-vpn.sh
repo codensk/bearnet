@@ -214,6 +214,10 @@ run_iperf() {
         -t "$IPERF_DURATION" "$@" >"$output" 2>&1
 }
 
+if [[ ${BEARNET_E2E_SOURCE_ONLY:-0} == 1 ]]; then
+    return 0
+fi
+
 preflight
 for binary in "$CLI_BIN" "$SERVER_BIN"; do
     if [[ ! -x $binary ]]; then

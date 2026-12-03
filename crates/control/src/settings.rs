@@ -534,7 +534,7 @@ fn decode_settings(revision: i64, serialized: &str) -> Result<(u64, ValidatedSet
     Ok((revision, settings))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlConfig {
     pub version: u32,

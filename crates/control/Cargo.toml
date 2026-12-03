@@ -5,8 +5,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+age = { version = "0.13.0", default-features = false }
 argon2 = "0.5"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "multipart", "query", "tokio"] }
 base64 = "0.22"
 bearnet-protocol = { path = "../protocol" }
 bearnet-control-client = { path = "../control-client" }
@@ -16,7 +17,7 @@ getrandom = "0.3"
 hmac = "0.12"
 http = "1"
 hex = "0.4"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["backup", "bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"

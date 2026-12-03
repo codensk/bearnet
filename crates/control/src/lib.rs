@@ -1,6 +1,7 @@
 mod audit;
 mod auth;
 mod authorization;
+mod backup;
 mod db;
 mod error;
 mod ipam;
@@ -25,10 +26,11 @@ pub use audit::{
     AuditEvent, AuditPage, AuditService, MaintenanceJournal, MaintenanceRecoveryMetadata,
 };
 pub use auth::{
-    AdminAuthService, AdminSession, BootstrapBegin, BootstrapBeginRequest, BootstrapConfirmRequest,
-    LoginRequest, SessionInfo,
+    AdminAuthService, AdminReauth, AdminSession, BootstrapBegin, BootstrapBeginRequest,
+    BootstrapConfirmRequest, LoginRequest, SessionInfo,
 };
 pub use authorization::AuthorizationService;
+pub use backup::{AgeEncryptedArchive, BackupService, RestoreFault, RestoreReport};
 pub use bearnet_control_client::{
     AuthorizationDecision, ControlSessionId, DataPlaneEventCounters, DenyReason, Heartbeat,
     OpenSession, SessionTransport, UserId,

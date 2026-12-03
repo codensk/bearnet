@@ -11,8 +11,8 @@ pub mod users;
 pub use auth::{router, router_with_mode, AdminHttpMode};
 
 use crate::{
-    AdminAuthService, AuditService, AuthorizationService, ControlDb, Error, MaintenanceService,
-    MetricsService, ProfileService, SettingsService,
+    AdminAuthService, AuditService, AuthorizationService, BackupService, ControlDb, Error,
+    MaintenanceService, MetricsService, ProfileService, SettingsService,
 };
 use axum::{
     body::Body,
@@ -36,6 +36,7 @@ pub struct AdminServices {
     pub settings: Arc<SettingsService>,
     pub audit: Arc<AuditService>,
     pub maintenance: Arc<MaintenanceService>,
+    pub backup: Arc<BackupService>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +120,9 @@ async fn authorize(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
+    if state.backup.restart_required() {
+        return control_error(Error::RestartRequired);
+    }
     let Some(token) = auth::cookie_value(&headers) else {
         return api_error(
             StatusCode::UNAUTHORIZED,
@@ -159,7 +163,7 @@ async fn authorize(
             )
         }
     };
-    if !read && !valid_content_type(&headers) {
+    if !read && !valid_content_type(&headers, request.uri().path()) {
         return api_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",
@@ -172,7 +176,7 @@ async fn authorize(
     next.run(request).await
 }
 
-fn valid_content_type(headers: &HeaderMap) -> bool {
+fn valid_content_type(headers: &HeaderMap, path: &str) -> bool {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let Some(value) = values.next() else {
         return true;
@@ -180,11 +184,18 @@ fn valid_content_type(headers: &HeaderMap) -> bool {
     if values.next().is_some() {
         return false;
     }
+    let expected_multipart = path == "/api/v1/backup/restore";
     value
         .to_str()
         .ok()
         .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        .is_some_and(|value| {
+            if expected_multipart {
+                value.trim().eq_ignore_ascii_case("multipart/form-data")
+            } else {
+                value.trim().eq_ignore_ascii_case("application/json")
+            }
+        })
 }
 
 pub(crate) fn json_rejection(rejection: axum::extract::rejection::JsonRejection) -> Response {
@@ -337,10 +348,45 @@ pub(crate) fn control_error(error: Error) -> Response {
             "maintenance_unavailable",
             "Операция обслуживания не выполнена или служба недоступна",
         ),
-        Error::BackupUnavailable => (
-            StatusCode::NOT_IMPLEMENTED,
-            "backup_unavailable",
-            "Резервное копирование и восстановление будут реализованы в отдельном компоненте",
+        Error::BackupAuthentication => (
+            StatusCode::BAD_REQUEST,
+            "backup_authentication_failed",
+            "Неверная парольная фраза или повреждённый архив; активные данные не заменялись",
+        ),
+        Error::BackupValidation => (
+            StatusCode::BAD_REQUEST,
+            "backup_invalid",
+            "Архив, база данных или конфигурация не прошли проверку; активные данные не заменялись",
+        ),
+        Error::BackupTooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Размер архива превышает допустимый предел",
+        ),
+        Error::BackupInvalidRequest => (
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_request",
+            "Укажите пароль, свежий TOTP, отдельную парольную фразу и корректный архив",
+        ),
+        Error::BackupRecoveryRequired => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup_recovery_required",
+            "Восстановление прервано; не используйте узел до завершения восстановления журнала при запуске",
+        ),
+        Error::RestartRequired => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "restart_required",
+            "Восстановление завершено; требуется полный перезапуск узла и новый вход",
+        ),
+        Error::BackupEncryption | Error::BackupIo(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup_failed",
+            "Операция резервного копирования не выполнена; секретные данные не сохранены",
+        ),
+        Error::InvalidCredentials => (
+            StatusCode::UNAUTHORIZED,
+            "invalid_reauthentication",
+            "Повторная проверка пароля и свежего TOTP не пройдена; получите новый код",
         ),
         Error::Unauthorized => (
             StatusCode::UNAUTHORIZED,

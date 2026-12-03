@@ -5,7 +5,7 @@ import { totp } from './totp';
 
 const screenshots = process.env.BEARNET_E2E_SCREENSHOTS ?? path.resolve('test-results/task8-screenshots');
 
-export async function bootstrapAndLogin(page: Page): Promise<void> {
+export async function bootstrapAndLogin(page: Page): Promise<{ username: string; password: string; totpSecret: string }> {
   const beginResponse = await page.request.post('/api/v1/auth/bootstrap/begin', { data: { username: 'Admin' } });
   expect(beginResponse.status()).toBe(201);
   const begin = await beginResponse.json() as {
@@ -28,6 +28,7 @@ export async function bootstrapAndLogin(page: Page): Promise<void> {
     data: { username: 'Admin', password: 'task8-real-test-password', totp: totp(begin.totp_secret) },
   });
   expect(login.status()).toBe(200);
+  return { username: 'Admin', password: 'task8-real-test-password', totpSecret: begin.totp_secret };
 }
 
 export async function adminApi<T>(page: Page, route: string, method = 'GET', body?: unknown): Promise<T> {

@@ -1,8 +1,8 @@
 use bearnet_control::{
     http::AdminServices, production_router, spawn_schedulers, AdminAuthService, AuditService,
-    AuthorizationService, ControlConfig, ControlDb, Error, HttpsProfileConfig, MaintenanceJournal,
-    MaintenanceService, MetricsService, ProfileService, ProfileServiceConfig, ProfileTransportMode,
-    Result, SettingsService, SystemPortChecker, UnavailableSettingsHelper,
+    AuthorizationService, BackupService, ControlConfig, ControlDb, Error, HttpsProfileConfig,
+    MaintenanceJournal, MaintenanceService, MetricsService, ProfileService, ProfileServiceConfig,
+    ProfileTransportMode, Result, SettingsService, SystemPortChecker, UnavailableSettingsHelper,
 };
 use bearnet_protocol::IdentityKeyPair;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -42,7 +42,8 @@ fn config_argument() -> Option<PathBuf> {
 }
 
 async fn run(config_path: PathBuf) -> Result<()> {
-    let config = ControlConfig::load(config_path)?;
+    BackupService::recover_interrupted(&config_path)?;
+    let config = ControlConfig::load(&config_path)?;
     prepare_parent(&config.database_path)?;
     prepare_parent(&config.runtime_path)?;
     let db = Arc::new(ControlDb::open(&config.database_path)?);
@@ -50,7 +51,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
     MaintenanceJournal::new(Arc::clone(&db)).recover_interrupted()?;
     let settings = Arc::new(SettingsService::new(
         Arc::clone(&db),
-        config.settings,
+        config.settings.clone(),
         Arc::new(SystemPortChecker),
         Arc::new(UnavailableSettingsHelper),
     )?);
@@ -62,7 +63,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
     let mut profile_config = ProfileServiceConfig::new(
         identity.public_key(),
         active.settings.public_udp_endpoint.to_string(),
-        config.runtime_path,
+        config.runtime_path.clone(),
     );
     profile_config.https = Some(HttpsProfileConfig {
         endpoint: active.settings.vpn_url.clone(),
@@ -75,6 +76,14 @@ async fn run(config_path: PathBuf) -> Result<()> {
     let auth = Arc::new(AdminAuthService::new(Arc::clone(&db))?);
     let metrics = Arc::new(MetricsService::new(Arc::clone(&db)));
     let authorization = Arc::new(AuthorizationService::new(Arc::clone(&db)));
+    let shutdown = CancellationToken::new();
+    let backup = Arc::new(BackupService::new(
+        Arc::clone(&db),
+        Arc::clone(&auth),
+        &config_path,
+        &config,
+        shutdown.clone(),
+    )?);
     let admin = AdminServices {
         db: Arc::clone(&db),
         auth: Arc::clone(&auth),
@@ -82,6 +91,7 @@ async fn run(config_path: PathBuf) -> Result<()> {
         settings: Arc::clone(&settings),
         audit: Arc::new(AuditService::new(Arc::clone(&db))),
         maintenance: Arc::new(MaintenanceService::new(&config.maintenance_socket)),
+        backup,
     };
     let app = production_router(
         admin,
@@ -93,7 +103,6 @@ async fn run(config_path: PathBuf) -> Result<()> {
     let listener = TcpListener::bind(address)
         .await
         .map_err(Error::ControlServerIo)?;
-    let shutdown = CancellationToken::new();
     let handles = spawn_schedulers(metrics, settings, shutdown.clone());
     let server_shutdown = shutdown.clone();
     tracing::info!(%address, "BearNet control service listening on loopback");

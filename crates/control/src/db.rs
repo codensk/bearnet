@@ -7,6 +7,7 @@ use rusqlite::{
     TransactionBehavior,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use uuid::Uuid;
@@ -28,6 +29,7 @@ const SELECT_USER: &str = "SELECT id, name, enabled, expires_at, quota_bytes, us
 
 pub struct ControlDb {
     connection: Mutex<Connection>,
+    retired: AtomicBool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,6 +56,7 @@ impl ControlDb {
         )?;
         Ok(Self {
             connection: Mutex::new(connection),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -251,9 +254,28 @@ impl ControlDb {
     }
 
     pub(crate) fn lock_connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(Error::RestartRequired);
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| Error::ConnectionPoisoned)?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(Error::RestartRequired);
+        }
+        Ok(connection)
+    }
+
+    pub(crate) fn retire_and_lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.retired.store(true, Ordering::Release);
         self.connection
             .lock()
             .map_err(|_| Error::ConnectionPoisoned)
+    }
+
+    pub(crate) fn resume(&self) {
+        self.retired.store(false, Ordering::Release);
     }
 }
 

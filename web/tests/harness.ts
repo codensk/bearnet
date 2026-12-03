@@ -16,6 +16,7 @@ export interface E2EHarness {
   heartbeat: (sessionId: string, incoming: number, outgoing: number) => Promise<void>;
   closeSession: (sessionId: string, incoming?: number, outgoing?: number) => Promise<void>;
   readRuntime: () => Promise<RuntimeSnapshot>;
+  bumpSettingsRevision: () => Promise<number>;
   restartBackend: () => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -244,6 +245,23 @@ https://127.0.0.1:${httpsPort} {
         });
       },
       readRuntime: async () => JSON.parse(await readFile(runtimePath, 'utf8')) as RuntimeSnapshot,
+      bumpSettingsRevision: async () => {
+        const script = [
+          'import sqlite3, sys',
+          'db = sqlite3.connect(sys.argv[1])',
+          'with db:',
+          '  current = db.execute("SELECT revision, settings_json FROM settings_revisions WHERE state = \'active\'").fetchone()',
+          '  if current is None: raise RuntimeError("no active settings revision")',
+          '  revision, settings_json = current',
+          '  db.execute("UPDATE settings_revisions SET state = \'superseded\' WHERE revision = ?", (revision,))',
+          '  next_revision = db.execute("SELECT max(revision) + 1 FROM settings_revisions").fetchone()[0]',
+          '  db.execute("INSERT INTO settings_revisions (revision, state, settings_json, created_at) VALUES (?, \'active\', ?, ?)", (next_revision, settings_json, "2026-01-01T00:00:00Z"))',
+          '  print(next_revision)',
+        ].join('\n');
+        const result = spawnSync('python3', ['-c', script, path.join(directory, 'control.db')], { stdio: 'pipe' });
+        if (result.status !== 0) throw new Error(`Unable to create an isolated settings revision conflict: ${result.stderr.toString('utf8')}`);
+        return Number(result.stdout.toString('utf8').trim());
+      },
       restartBackend: async () => {
         await terminate(backend);
         await launchBackend();

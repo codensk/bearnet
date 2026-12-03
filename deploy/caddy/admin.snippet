@@ -7,7 +7,6 @@
 			lb_retries 0
 			header_up -Proxy-Authorization
 			header_up X-Forwarded-Proto https
-			header_up -X-BearNet-Client-IP
 			header_up X-BearNet-Client-IP {remote_host}
 			header_down Cache-Control no-store
 			header_down Pragma no-cache

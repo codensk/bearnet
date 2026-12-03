@@ -108,8 +108,22 @@ pub enum Error {
     MaintenanceProtocol,
     #[error("maintenance helper timed out")]
     MaintenanceTimeout,
-    #[error("backup and restore are not implemented in this boundary")]
-    BackupUnavailable,
+    #[error("backup authentication failed")]
+    BackupAuthentication,
+    #[error("backup archive or restored configuration is invalid")]
+    BackupValidation,
+    #[error("backup archive exceeds its configured bound")]
+    BackupTooLarge,
+    #[error("backup request is invalid")]
+    BackupInvalidRequest,
+    #[error("backup encryption failed")]
+    BackupEncryption,
+    #[error("backup restore recovery is required before opening the node")]
+    BackupRecoveryRequired,
+    #[error("control service restart is required after restore")]
+    RestartRequired,
+    #[error("backup I/O failed")]
+    BackupIo(#[source] std::io::Error),
     #[error("control server I/O failed")]
     ControlServerIo(#[source] std::io::Error),
 }

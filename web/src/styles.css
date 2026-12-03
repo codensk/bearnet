@@ -1738,3 +1738,218 @@ h3 {
     fill: CanvasText;
   }
 }
+
+.settings-form {
+  display: grid;
+  max-inline-size: 880px;
+  gap: 24px;
+}
+
+.settings-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.settings-group legend {
+  padding-inline: 4px;
+  font-weight: 600;
+}
+
+.settings-group > .field-help {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.settings-group > .field {
+  min-inline-size: 0;
+}
+
+.settings-form > .primary-button {
+  justify-self: start;
+}
+
+.operation-status {
+  padding-block: 12px;
+  border-block: 1px solid var(--line);
+  color: var(--signal);
+}
+
+.recovery-actions {
+  margin-block-end: 24px;
+}
+
+.release-status {
+  margin-block-end: 24px;
+  padding: 16px;
+  border-inline-start: 3px solid var(--warning);
+  background: rgba(224, 183, 106, 0.06);
+}
+
+.release-status strong {
+  color: var(--warning);
+}
+
+.release-status p {
+  margin-block: 8px 0;
+  color: var(--ink-secondary);
+}
+
+.maintenance-status,
+.backup-section {
+  margin-block-start: 32px;
+  padding-block-start: 24px;
+  border-block-start: 1px solid var(--line);
+}
+
+.maintenance-facts {
+  display: grid;
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.maintenance-facts > div {
+  display: grid;
+  grid-template-columns: minmax(140px, 0.35fr) minmax(0, 1fr);
+  gap: 16px;
+  padding-block-end: 12px;
+  border-block-end: 1px solid var(--line);
+}
+
+.maintenance-facts dt {
+  color: var(--ink-muted);
+}
+
+.maintenance-facts dd {
+  min-inline-size: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.receipt-ledger {
+  margin-block: 20px;
+  padding-block: 16px;
+  border-block: 1px solid var(--line);
+}
+
+.receipt-ledger p {
+  margin-block-end: 8px;
+}
+
+.recovery-list {
+  display: grid;
+  gap: 12px;
+  margin: 20px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recovery-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+.recovery-list li > span {
+  min-inline-size: 0;
+}
+
+.operation-progress {
+  display: block;
+  inline-size: 100%;
+  block-size: 10px;
+  margin-block: 16px;
+  accent-color: var(--signal);
+}
+
+.backup-grid {
+  display: grid;
+  gap: 32px;
+  margin-block-start: 24px;
+}
+
+.backup-operation {
+  min-inline-size: 0;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--chassis);
+}
+
+.backup-operation h3 {
+  margin-block-end: 16px;
+}
+
+.backup-form fieldset {
+  display: grid;
+  gap: 16px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.backup-form .primary-button,
+.backup-form .danger-button {
+  justify-self: start;
+}
+
+.download-ready {
+  margin-block-start: 20px;
+  padding-block-start: 16px;
+  border-block-start: 1px solid var(--line);
+}
+
+@media (max-width: 720px) {
+  .settings-group {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px;
+  }
+
+  .settings-group > .field-help {
+    grid-column: auto;
+  }
+
+  .settings-form > .primary-button,
+  .backup-form .primary-button,
+  .backup-form .danger-button {
+    inline-size: 100%;
+  }
+
+  .backup-operation {
+    padding: 16px;
+  }
+
+  .maintenance-facts > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .recovery-list li > .secondary-button {
+    inline-size: 100%;
+  }
+}
+
+@media (pointer: coarse) {
+  .backup-form .primary-button,
+  .backup-form .danger-button,
+  .backup-form input,
+  .operation-progress + .secondary-button {
+    min-block-size: 52px;
+  }
+}
+
+@media (forced-colors: active) {
+  .settings-group,
+  .backup-operation {
+    border: 1px solid CanvasText;
+  }
+}

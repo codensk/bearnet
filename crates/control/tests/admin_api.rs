@@ -1,10 +1,10 @@
 use axum::body::Body;
 use bearnet_control::http::{admin_router, admin_router_with_mode, AdminHttpMode, AdminServices};
 use bearnet_control::{
-    AdminAuthService, AuditService, AvailablePorts, BootstrapConfirmRequest, ControlDb,
-    HttpsProfileConfig, LoginRequest, MaintenanceService, NewUser, ProfileService,
-    ProfileServiceConfig, RuntimeSnapshot, SettingsHelper, SettingsInput, SettingsService,
-    ValidatedSettings,
+    AdminAuthService, AuditService, AvailablePorts, BackupService, BootstrapConfirmRequest,
+    ControlConfig, ControlDb, HttpsProfileConfig, LoginRequest, MaintenanceService, NewUser,
+    ProfileService, ProfileServiceConfig, RuntimeSnapshot, SettingsHelper, SettingsInput,
+    SettingsService, ValidatedSettings,
 };
 use bearnet_protocol::IdentityKeyPair;
 use chrono::{DateTime, Utc};
@@ -20,6 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -154,6 +155,27 @@ impl Fixture {
         let maintenance = Arc::new(MaintenanceService::new(
             directory.path().join("missing-helper.sock"),
         ));
+        let config_path = directory.path().join("control.toml");
+        let control_config = ControlConfig {
+            version: 1,
+            database_path: database_path.clone(),
+            runtime_path: runtime_path.clone(),
+            service_token: "admin-api-test-service-token".to_owned(),
+            server_identity_private_key: hex::encode([0x42; 32]),
+            maintenance_socket: directory.path().join("missing-helper.sock"),
+            settings: settings(),
+        };
+        std::fs::write(&config_path, toml::to_string(&control_config).unwrap()).unwrap();
+        let backup = Arc::new(
+            BackupService::new(
+                Arc::clone(&db),
+                Arc::clone(&auth),
+                &config_path,
+                &control_config,
+                CancellationToken::new(),
+            )
+            .unwrap(),
+        );
         let services = AdminServices {
             db: Arc::clone(&db),
             auth,
@@ -161,6 +183,7 @@ impl Fixture {
             settings: settings_service,
             audit,
             maintenance,
+            backup,
         };
         let app = admin_router_with_mode(services.clone(), AdminHttpMode::LoopbackTest);
         Self {
@@ -798,16 +821,26 @@ async fn settings_backup_maintenance_and_openapi_routes_are_honest_and_versioned
     .await;
     assert_eq!(current.json()["settings"]["retention_days"], 45);
 
-    for uri in ["/api/v1/backup", "/api/v1/backup/restore"] {
-        let response = send(
-            &fixture.app,
-            fixture.auth(request(Method::POST, uri, Some(json!({}))), true),
-        )
-        .await;
-        assert_eq!(response.status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(response.json()["code"], "backup_unavailable");
-        assert!(!response.text().contains("success"));
-    }
+    let backup = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::POST, "/api/v1/backup", Some(json!({}))),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::BAD_REQUEST);
+    assert_eq!(backup.json()["code"], "invalid_request");
+    let restore = send(
+        &fixture.app,
+        fixture.auth(
+            request(Method::POST, "/api/v1/backup/restore", Some(json!({}))),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(restore.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(restore.json()["code"], "unsupported_media_type");
     for (method, uri) in [
         (Method::GET, "/api/v1/maintenance/status"),
         (Method::GET, "/api/v1/maintenance/check-update"),
@@ -817,7 +850,12 @@ async fn settings_backup_maintenance_and_openapi_routes_are_honest_and_versioned
         let body = (method == Method::POST).then(|| json!({}));
         let response = send(&fixture.app, fixture.auth(request(method, uri, body), true)).await;
         assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
-        assert_eq!(response.json()["code"], "maintenance_unavailable");
+        let expected = if cfg!(target_os = "linux") {
+            "maintenance_unavailable"
+        } else {
+            "maintenance_unsupported_platform"
+        };
+        assert_eq!(response.json()["code"], expected);
     }
 
     let schema = send(
@@ -864,7 +902,17 @@ async fn settings_backup_maintenance_and_openapi_routes_are_honest_and_versioned
     );
     assert!(schema["paths"]["/api/v1/backup"]["post"]["responses"]
         .get("501")
-        .is_some());
+        .is_none());
+    assert_eq!(
+        schema["paths"]["/api/v1/backup"]["post"]["responses"]["200"]["content"]["application/age"]
+            ["schema"]["format"],
+        "binary"
+    );
+    assert_eq!(
+        schema["paths"]["/api/v1/backup/restore"]["post"]["requestBody"]["content"]
+            ["multipart/form-data"]["schema"]["$ref"],
+        "#/components/schemas/BackupRestoreRequest"
+    );
     assert!(
         schema["paths"]["/api/v1/maintenance/status"]["get"]["responses"]
             .get("503")
@@ -1353,7 +1401,15 @@ async fn openapi_contract_matches_live_create_no_content_and_unavailable_respons
         ),
     )
     .await;
-    assert_documented_response(&document, "/api/v1/backup", "post", backup.status);
+    assert_eq!(backup.status, StatusCode::BAD_REQUEST);
+    assert!(document["paths"]["/api/v1/backup"]["post"]["responses"]
+        .get(backup.status.as_str())
+        .is_some());
+    assert_eq!(
+        document["paths"]["/api/v1/backup"]["post"]["responses"]["200"]["content"]
+            ["application/age"]["schema"]["format"],
+        "binary"
+    );
 
     let disabled = send(
         &fixture.app,

@@ -9,6 +9,23 @@ const session = {
   expires_at: '2026-12-02T20:00:00Z',
 };
 
+const completeSettings = {
+  admin_port: 9443,
+  domain: 'vpn.example',
+  panel_url: 'https://vpn.example:9443',
+  vpn_url: 'https://vpn.example',
+  decoy_url: 'https://decoy.example/news',
+  public_udp_endpoint: '192.0.2.20:51820',
+  direct_udp_listen: '0.0.0.0:51820',
+  relay_listen: '127.0.0.1:51821',
+  gateway_listen: '127.0.0.1:8443',
+  gateway_upstream: '127.0.0.1:51821',
+  dns_servers: ['1.1.1.1'],
+  mtu: 1420,
+  retention_days: 30,
+  websocket_path: '/private-relay',
+};
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
@@ -148,6 +165,32 @@ describe('App session routing', () => {
     expect(window.location.pathname).toBe('/login');
     expect(window.history.state).toMatchObject({ from: '/users?status=active' });
     expect(document.title).toBe('Вход | BearNet');
+  });
+
+  it('routes settings, audit, and maintenance to real Task 9 pages with unique titles', async () => {
+    window.history.replaceState(null, '', '/settings');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (path) => {
+      const value = String(path);
+      if (value === '/api/v1/auth/session') return json(200, session);
+      if (value === '/api/v1/settings') return json(200, { revision: 1, settings: completeSettings });
+      if (value.startsWith('/api/v1/audit')) return json(200, { events: [], total: 0, page: 1, page_size: 100 });
+      if (value === '/api/v1/maintenance/status') return json(200, {
+        state: 'healthy', current_version: 'beta', available_version: null,
+        recovery: { required: false, operations: [] },
+      });
+      throw new Error(`Unexpected API request ${value}`);
+    }));
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByLabelText('Домен')).toHaveValue('vpn.example');
+    expect(document.title).toBe('Настройки | BearNet');
+    await user.click(screen.getByRole('link', { name: 'Аудит' }));
+    expect(await screen.findByText('Событий аудита пока нет')).toBeVisible();
+    expect(document.title).toBe('Аудит | BearNet');
+    await user.click(screen.getByRole('link', { name: 'Обслуживание' }));
+    expect(await screen.findByText('Публичная бета; независимый аудит не завершён.')).toBeVisible();
+    expect(document.title).toBe('Обслуживание | BearNet');
+    expect(screen.queryByText(/редактор появится в следующей задаче/u)).not.toBeInTheDocument();
   });
 
   it('keeps focus on the confirmation heading when bootstrap becomes pending', async () => {

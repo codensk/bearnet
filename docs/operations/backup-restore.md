@@ -1,0 +1,108 @@
+# Encrypted node backup and restore
+
+BearNet is currently a **public beta; an independent security audit has not been completed**. A stable or independently audited release is not claimed by this document or by the panel.
+
+## Scope and confidentiality
+
+Archive format version 1 contains exactly three length-checked entries:
+
+- `control.db`: a consistent snapshot produced with SQLite's online backup API, not a copy of the database plus its WAL/SHM sidecars. This includes users, public profiles, aggregate quotas, settings, audit state, and administrator security state.
+- `control.toml`: the current control configuration, including the internal service token and server identity private key.
+- `server_identity.key`: the 32-byte server identity private key, which must match the key in `control.toml`.
+
+These are node secrets. Protect the archive and any exported test copies as carefully as the live configuration. `runtime.json` is not archived; startup constructs and publishes a fresh runtime snapshot from the restored database.
+
+Profile private keys and issued profile bearer credentials are **not** in the archive. BearNet returns those values once at issuance and never stores them. They cannot be recovered from a backup, a restored public profile, or `GET /api/v1/profiles/{id}/download` (which remains 410). Retain the original `.bearnet` files securely if clients need to reconnect after restore.
+
+The binary age envelope and all temporary staging files are bounded:
+
+| Item | Bound |
+| --- | ---: |
+| Encrypted archive | 256 MiB (268,435,456 bytes) |
+| SQLite snapshot | 192 MiB (201,326,592 bytes) |
+| Configuration text | 1 MiB (1,048,576 bytes) |
+| Decrypted payload including bounded entry overhead | 202,441,728 bytes |
+| Restore multipart body, including bounded overhead | 268,500,992 bytes |
+| Export JSON body | 2,048 bytes |
+| Archive entry count | Exactly 3 |
+
+Export uses the maintained `age` crate's scrypt recipient with work factor 2^18. Restore accepts no larger work factor, which bounds malicious KDF cost and makes archives portable across devices. No project-specific AEAD, password KDF, or archive path handling is used. Unknown magic/version, duplicate or missing entries, excess lengths, and trailing data are rejected.
+
+## Passphrase and reauthentication
+
+Use a long, unique passphrase generated for this archive. Do not reuse the administrator password or another node's archive passphrase. BearNet does not retain the passphrase and cannot recover it. Losing it makes the archive unusable.
+
+Every export and every restore attempt requires all of the following:
+
+- the authenticated admin cookie and its CSRF token;
+- the current administrator password for that same identity;
+- a fresh, currently valid six-digit TOTP.
+
+A successful reauthentication transaction advances the existing `last_totp_step` replay boundary and writes a secret-free `auth.reauth` audit event. Concurrent or repeated use of the same step has only one possible winner. **Each attempt consumes the reauthentication, including a wrong archive passphrase, tampered archive, or rejected restore.** Obtain a fresh TOTP for every retry; the panel does not silently reuse it.
+
+Restore also writes `max(current, restored)` for `last_totp_step` into the staged database. Restoring older data cannot reopen a TOTP replay window. Administrator sessions are deleted, open control sessions are closed, and a new login is required after restart.
+
+Passwords, TOTP values, and archive passphrases travel only in HTTPS request bodies. They are not accepted in URLs, query strings, custom headers, OpenAPI examples, audit metadata, or logs. The service token is never a Settings field.
+
+## Export
+
+1. Open **Maintenance → Export backup** over the trusted admin HTTPS origin.
+2. Enter the current admin password, a fresh TOTP, and the distinct archive passphrase.
+3. Download the generated `bearnet-node-<UTC>.age` file and store it securely.
+
+Export first creates a mode-0600 SQLite snapshot with the online backup API, validates it, and encrypts the bounded archive in memory. The plaintext staging snapshot is deleted. The panel uses a bounded streaming reader, generates its own safe filename, and revokes the download object URL. Credentials are cleared after settlement; archive bytes are not put in Web Storage, browser history, analytics, or console output.
+
+The `backup.export` audit event is written after the snapshot. Consequently, a later restore replaces that post-snapshot event with the earlier archived audit state. The staged `backup.restore` event and the reauthentication that authorized it are present in the restored database.
+
+## Restore and mandatory restart
+
+Restore is destructive. Read the final confirmation and understand that the current admin session will be revoked.
+
+1. Stop using the node for normal traffic and administration.
+2. In **Maintenance → Restore backup**, select the age archive and enter the admin password, a fresh TOTP, and the archive passphrase.
+3. Confirm replacement. A successful response has `restart_required: true`; it is not a claim that the node is healthy.
+4. Perform a controlled **full control-plane and node restart after the response**. The existing in-process `Arc<ControlDb>` services are not hot-swapped. The retiring process fences normal service use and initiates its own shutdown, but an external operator must start the complete deployment again.
+5. Probe the restarted API, then log in with a fresh TOTP. Do not continue using the pre-restore page or assume a late network response proves success.
+
+Before any destination mutation, restore validates age authentication, archive structure and bounds, SQLite header/integrity/foreign keys/migrations, configuration parsing and settings, server-key validity, and config/key equality. Wrong passphrases, tampering, partial SQLite, missing or mismatched keys, and unknown formats leave live application data, configuration, and runtime files unchanged. Reauthentication bookkeeping and its allowlisted audit events may still change, because every attempt consumed a TOTP.
+
+Archive-supplied paths are never destinations. The restored `database_path`, `runtime_path`, and `maintenance_socket` are replaced with the active deployment's trusted paths. The database is staged in the live database filesystem and configuration in the live config filesystem, with restrictive permissions and file/directory synchronization.
+
+### Replacement journal and rollback
+
+Replacement uses a durable `.bearnet-control-restore-v1.json` journal next to the active configuration:
+
+- `prepared`: an incomplete replacement must roll back to the prior active DB/config on startup.
+- `committed`: both replacements are durable; startup removes old rollback/staging files and retains the restored pair.
+
+Stale WAL/SHM sidecars are handled before replacement. Each rename and its parent directory are synchronized. A replacement fault rolls back both files. If rollback itself is interrupted or fails, the service stays fenced for recovery instead of silently continuing with mixed state.
+
+Startup performs journal recovery **before opening the restored configuration or SQLite**, then runs normal migrations and runtime reconciliation/publication. If startup reports backup recovery required, do not delete the journal, repeatedly restore over the unknown state, or continue normal traffic. Correct the storage/permission problem and start with the same trusted config so recovery can finish.
+
+The future installer/service-manager task owns systemd supervision. It is not present in this Task 9 boundary; no automatic systemd restart or production service unit is claimed here. Restart all components using the deployment's actual controlled process supervisor or manual launch procedure.
+
+## Verification
+
+At minimum:
+
+- The pre-restore session returns 401 and the restore-step TOTP cannot log in again.
+- A fresh login succeeds after a subsequent TOTP step.
+- Users, public profile IDs/keys, aggregate `used_bytes`, and server identity match the pre-backup values.
+- An original client `.bearnet` file completes Noise handshakes and passes IP traffic over direct UDP and the WebSocket relay after the full restart.
+- `backup.restore` and `auth.reauth` appear in audit with allowlisted metadata only.
+- Public profiles, runtime snapshots, audit, and session history contain no profile private key, bearer credential, source IP/port, destination, DNS query, or payload.
+- The original profile private download remains unavailable (410).
+
+The isolated real browser journey is:
+
+```bash
+npm --prefix web run test:e2e -- backup.spec.ts
+```
+
+The full Linux/network-namespace proof is:
+
+```bash
+sudo -n tests/e2e/control-panel.sh
+```
+
+The root/Linux-only script reuses the existing UDP/HTTPS namespace and capture harnesses. It creates only `bn9-*` namespaces and a unique temporary directory, traps cleanup, verifies real direct-UDP and WebSocket traffic before and after restore, checks aggregate quota and server identity, independently decrypts the age archive in the isolated harness, and removes archives, profiles, credentials, processes, and namespaces. It does not use or modify unrelated `passmanager` resources and does not print secrets.

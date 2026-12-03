@@ -402,7 +402,7 @@ EOF
 }
 
 start_server() {
-    ip netns exec "$SERVER_NS" "$SERVER_BIN" run --config "$SERVER_CONFIG" \
+    setsid ip netns exec "$SERVER_NS" "$SERVER_BIN" run --config "$SERVER_CONFIG" \
         >"$SCENARIO_DIR/server.log" 2>&1 &
     SERVER_PID=$!
     PIDS+=("$SERVER_PID")
@@ -416,7 +416,7 @@ start_server() {
 
 start_client() {
     local mode=$1
-    ip netns exec "$CLIENT_NS" "$CLI_BIN" connect --profile "$CLIENT_PROFILE" \
+    setsid ip netns exec "$CLIENT_NS" "$CLI_BIN" connect --profile "$CLIENT_PROFILE" \
         --tun "$CLIENT_TUN" --mode "$mode" >"$SCENARIO_DIR/client.log" 2>&1 &
     CLIENT_PID=$!
     PIDS+=("$CLIENT_PID")
@@ -445,6 +445,97 @@ assert_process_logs_redacted() {
             return 1
         fi
     done
+}
+
+setup_topology() {
+    log "creating isolated $mode client, frontend/server, and Internet namespaces"
+    ip netns add "$CLIENT_NS"
+    ip netns add "$SERVER_NS"
+    ip netns add "$INTERNET_NS"
+    local namespace
+    for namespace in "$CLIENT_NS" "$SERVER_NS" "$INTERNET_NS"; do
+        in_ns "$namespace" ip link set dev lo up
+    done
+    ip link add "$CLIENT_OUTER" type veth peer name "$SERVER_OUTER"
+    ip link set "$CLIENT_OUTER" netns "$CLIENT_NS"
+    ip link set "$SERVER_OUTER" netns "$SERVER_NS"
+    ip link add "$SERVER_INNER" type veth peer name "$INTERNET_INNER"
+    ip link set "$SERVER_INNER" netns "$SERVER_NS"
+    ip link set "$INTERNET_INNER" netns "$INTERNET_NS"
+
+    in_ns "$CLIENT_NS" ip addr add "$CLIENT_OUTER_IPV4/30" dev "$CLIENT_OUTER"
+    in_ns "$CLIENT_NS" ip -6 addr add fd00:100::1/64 dev "$CLIENT_OUTER" nodad
+    in_ns "$CLIENT_NS" ip link set dev "$CLIENT_OUTER" up
+    in_ns "$SERVER_NS" ip addr add "$SERVER_OUTER_IPV4/30" dev "$SERVER_OUTER"
+    in_ns "$SERVER_NS" ip -6 addr add fd00:100::2/64 dev "$SERVER_OUTER" nodad
+    in_ns "$SERVER_NS" ip addr add "$SERVER_INNER_IPV4/30" dev "$SERVER_INNER"
+    in_ns "$SERVER_NS" ip -6 addr add fd00:200::1/64 dev "$SERVER_INNER" nodad
+    in_ns "$SERVER_NS" ip link set dev "$SERVER_OUTER" up
+    in_ns "$SERVER_NS" ip link set dev "$SERVER_INNER" up
+    in_ns "$SERVER_NS" sysctl -qw net.ipv4.ip_forward=1
+    in_ns "$SERVER_NS" sysctl -qw net.ipv6.conf.all.forwarding=1
+    in_ns "$SERVER_NS" iptables -P FORWARD DROP
+    in_ns "$SERVER_NS" iptables -A FORWARD -o "$SERVER_INNER" -d "$INTERNET_IPV4" -j ACCEPT
+    in_ns "$SERVER_NS" iptables -A FORWARD -i "$SERVER_INNER" -s "$INTERNET_IPV4" -j ACCEPT
+    in_ns "$SERVER_NS" iptables -t nat -A POSTROUTING -o "$SERVER_INNER" -j MASQUERADE
+    in_ns "$SERVER_NS" ip6tables -P FORWARD DROP
+    in_ns "$SERVER_NS" ip6tables -A FORWARD -o "$SERVER_INNER" -d "$INTERNET_IPV6" -j ACCEPT
+    in_ns "$SERVER_NS" ip6tables -A FORWARD -i "$SERVER_INNER" -s "$INTERNET_IPV6" -j ACCEPT
+    in_ns "$SERVER_NS" ip6tables -t nat -A POSTROUTING -o "$SERVER_INNER" -j MASQUERADE
+    in_ns "$INTERNET_NS" ip addr add "$INTERNET_IPV4/30" dev "$INTERNET_INNER"
+    in_ns "$INTERNET_NS" ip -6 addr add fd00:200::2/64 dev "$INTERNET_INNER" nodad
+    in_ns "$INTERNET_NS" ip link set dev "$INTERNET_INNER" up
+
+    ip netns exec "$INTERNET_NS" python3 -m http.server "$HTTP_PORT" --bind :: \
+        --directory "$SCENARIO_DIR/http" >"$SCENARIO_DIR/http.log" 2>&1 &
+    PIDS+=("$!")
+    ip netns exec "$INTERNET_NS" iperf3 -s --bind "$INTERNET_IPV4" \
+        >"$SCENARIO_DIR/iperf3-server.log" 2>&1 &
+    PIDS+=("$!")
+    wait_for_http
+    wait_for_iperf
+    printf 'BEARNET_TEST_ENDPOINT=%s\n' "$INTERNET_IPV4" >"$RUNTIME_DIR/env"
+    chmod 0644 "$RUNTIME_DIR/env"
+}
+
+start_frontend() {
+    log "starting real gateway, TLS decoy, and Caddy for $mode"
+    setsid ip netns exec "$SERVER_NS" env \
+        BEARNET_FIXTURE_DECOY_LISTEN="127.0.0.1:$DECOY_PORT" \
+        BEARNET_FIXTURE_PLAIN_LISTEN="127.0.0.1:$PLAIN_PORT" \
+        BEARNET_FIXTURE_GATEWAY_LISTEN="127.0.0.1:$GATEWAY_PORT" \
+        BEARNET_FIXTURE_TUNNEL_UPSTREAM="$SERVER_OUTER_IPV4:$SERVER_PORT" \
+        BEARNET_FIXTURE_PATH="$PRIVATE_PATH" \
+        BEARNET_FIXTURE_CREDENTIAL="$TOKEN" \
+        BEARNET_FIXTURE_CERTIFICATE_OUTPUT="$DECOY_CERT" \
+        "$FIXTURE_BIN" >"$SCENARIO_DIR/fixture.log" 2>&1 &
+    FIXTURE_PID=$!
+    PIDS+=("$FIXTURE_PID")
+    wait_for_tcp "$SERVER_NS" "$GATEWAY_PORT"
+    for _ in {1..100}; do
+        if in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 1 \
+            --cacert "$DECOY_CERT" "https://localhost:$DECOY_PORT/" 2>/dev/null | \
+            grep -q '^decoy-ok$'; then
+            break
+        fi
+        sleep 0.05
+    done
+    in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 2 \
+        --cacert "$DECOY_CERT" "https://localhost:$DECOY_PORT/" >/dev/null
+    setsid ip netns exec "$SERVER_NS" env SSL_CERT_FILE="$DECOY_CERT" caddy run \
+        --config "$SCENARIO_DIR/frontend/Caddyfile" >"$SCENARIO_DIR/caddy.log" 2>&1 &
+    CADDY_PID=$!
+    PIDS+=("$CADDY_PID")
+    for _ in {1..100}; do
+        if in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 1 \
+            --cacert "$FRONTEND_CERT" "https://localhost:$HTTPS_PORT/" 2>/dev/null | \
+            grep -q '^decoy-ok$'; then
+            break
+        fi
+        sleep 0.05
+    done
+    in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 2 \
+        --cacert "$FRONTEND_CERT" "https://localhost:$HTTPS_PORT/" >/dev/null
 }
 
 run_scenario() {
@@ -587,42 +678,7 @@ run_scenario() {
         '}' >"$CLIENT_PROFILE"
     unset SERVER_PRIVATE SERVER_PUBLIC CLIENT_PRIVATE CLIENT_PUBLIC CERTIFICATE_PIN
 
-    log "starting real gateway, TLS decoy, and Caddy for $mode"
-    ip netns exec "$SERVER_NS" env \
-        BEARNET_FIXTURE_DECOY_LISTEN="127.0.0.1:$DECOY_PORT" \
-        BEARNET_FIXTURE_PLAIN_LISTEN="127.0.0.1:$PLAIN_PORT" \
-        BEARNET_FIXTURE_GATEWAY_LISTEN="127.0.0.1:$GATEWAY_PORT" \
-        BEARNET_FIXTURE_TUNNEL_UPSTREAM="$SERVER_OUTER_IPV4:$SERVER_PORT" \
-        BEARNET_FIXTURE_PATH="$PRIVATE_PATH" \
-        BEARNET_FIXTURE_CREDENTIAL="$TOKEN" \
-        BEARNET_FIXTURE_CERTIFICATE_OUTPUT="$DECOY_CERT" \
-        "$FIXTURE_BIN" >"$SCENARIO_DIR/fixture.log" 2>&1 &
-    FIXTURE_PID=$!
-    PIDS+=("$FIXTURE_PID")
-    wait_for_tcp "$SERVER_NS" "$GATEWAY_PORT"
-    for _ in {1..100}; do
-        if in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 1 \
-            --cacert "$DECOY_CERT" "https://localhost:$DECOY_PORT/" 2>/dev/null | \
-            grep -q '^decoy-ok$'; then
-            break
-        fi
-        sleep 0.05
-    done
-    in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 2 \
-        --cacert "$DECOY_CERT" "https://localhost:$DECOY_PORT/" >/dev/null
-    ip netns exec "$SERVER_NS" env SSL_CERT_FILE="$DECOY_CERT" caddy run \
-        --config "$SCENARIO_DIR/frontend/Caddyfile" >"$SCENARIO_DIR/caddy.log" 2>&1 &
-    PIDS+=("$!")
-    for _ in {1..100}; do
-        if in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 1 \
-            --cacert "$FRONTEND_CERT" "https://localhost:$HTTPS_PORT/" 2>/dev/null | \
-            grep -q '^decoy-ok$'; then
-            break
-        fi
-        sleep 0.05
-    done
-    in_ns "$SERVER_NS" curl -q --noproxy '*' --fail --silent --max-time 2 \
-        --cacert "$FRONTEND_CERT" "https://localhost:$HTTPS_PORT/" >/dev/null
+    start_frontend
 
     ensure_tun_name_available "$SERVER_TUN" "$SERVER_NS"
     ensure_tun_name_available "$CLIENT_TUN" "$CLIENT_NS"
@@ -736,6 +792,10 @@ run_scenario() {
         log "$mode failure check passed with zero direct leak packets"
     fi
 }
+
+if [[ ${BEARNET_E2E_SOURCE_ONLY:-0} == 1 ]]; then
+    return 0
+fi
 
 preflight
 for command_name in caddy cargo cmp grep; do

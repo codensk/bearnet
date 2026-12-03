@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 const BOOTSTRAP_TTL: Duration = Duration::minutes(10);
 const SESSION_TTL: Duration = Duration::hours(8);
@@ -53,6 +54,43 @@ pub struct LoginRequest {
     pub username: String,
     pub password: String,
     pub totp: String,
+}
+
+pub struct AdminReauth {
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) totp: String,
+}
+
+impl AdminReauth {
+    pub fn new(username: impl Into<String>, password: String, totp: String) -> Self {
+        Self {
+            username: username.into(),
+            password,
+            totp,
+        }
+    }
+}
+
+impl std::fmt::Debug for AdminReauth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdminReauth")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AdminReauth {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+        self.totp.zeroize();
+    }
+}
+
+pub(crate) struct ReauthReceipt {
+    pub(crate) username: String,
+    pub(crate) totp_step: i64,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -215,6 +253,68 @@ impl AdminAuthService {
             source_ip,
             now,
         )
+    }
+
+    pub(crate) fn reauthenticate(&self, request: &AdminReauth) -> Result<ReauthReceipt> {
+        let _permit = self.try_acquire_login()?;
+        let now = Utc::now();
+        let (_, normalized) =
+            normalize_username(&request.username).map_err(|_| Error::InvalidCredentials)?;
+        let attempted = {
+            let connection = self.db.lock_connection()?;
+            repository::admin_by_name(&connection, &normalized)?
+        };
+        let password_hash = attempted
+            .as_ref()
+            .map_or(&self.dummy_password_hash, |admin| &admin.password_hash);
+        if !password::verify(password_hash, &request.password) {
+            self.record_reauth_failure(&normalized, now)?;
+            return Err(Error::InvalidCredentials);
+        }
+
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = repository::admin_by_name(&transaction, &normalized)?
+            .ok_or(Error::InvalidCredentials)?;
+        let step = totp::verify(
+            &current.totp_secret,
+            &request.totp,
+            now,
+            current.last_totp_step,
+        );
+        if current.totp_pending
+            || current.password_hash != *password_hash
+            || account_locked_at(&current, now)
+            || step.is_none()
+        {
+            repository::record_failure(&transaction, &current, now)?;
+            transaction.commit()?;
+            return Err(Error::InvalidCredentials);
+        }
+        let totp_step = step.expect("validated reauthentication has a step");
+        repository::record_success(&transaction, totp_step, now)?;
+        insert_event(
+            &transaction,
+            &current.username,
+            AuditAction::AuthReauth,
+            None,
+            AuditMetadata::None,
+        )?;
+        transaction.commit()?;
+        Ok(ReauthReceipt {
+            username: current.username,
+            totp_step,
+        })
+    }
+
+    fn record_reauth_failure(&self, normalized_username: &str, now: DateTime<Utc>) -> Result<()> {
+        let mut connection = self.db.lock_connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(admin) = repository::admin_by_name(&transaction, normalized_username)? {
+            repository::record_failure(&transaction, &admin, now)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     fn complete_login(

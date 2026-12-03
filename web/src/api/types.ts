@@ -118,3 +118,74 @@ export interface SessionHistory {
   sessions: SessionRecord[];
   total: number;
 }
+
+export interface SettingsInput {
+  admin_port: number;
+  domain: string;
+  panel_url: string;
+  vpn_url: string;
+  decoy_url: string;
+  public_udp_endpoint: string;
+  direct_udp_listen: string;
+  relay_listen: string;
+  gateway_listen: string;
+  gateway_upstream: string;
+  dns_servers: string[];
+  mtu: number;
+  retention_days: number;
+  websocket_path: string;
+}
+
+export interface SettingsView {
+  revision: number;
+  settings: SettingsInput;
+}
+
+export interface AuditEvent {
+  id: number;
+  created_at: string;
+  actor: string;
+  action: string;
+  entity_id: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface AuditPage {
+  events: AuditEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export type MaintenanceState = 'healthy' | 'update_available' | 'applying' | 'failed';
+export type MaintenanceOperationKind = 'apply_update' | 'rollback';
+export type MaintenanceReceiptOutcome = 'accepted' | 'completed' | 'failed' | 'not_received';
+
+export interface MaintenanceOperationReceipt {
+  operation_id: string;
+  operation: MaintenanceOperationKind;
+  outcome: MaintenanceReceiptOutcome;
+}
+
+export interface MaintenanceRecoveryOperation {
+  operation_id: string;
+  operation: MaintenanceOperationKind;
+  state: 'pending' | 'recovery_required';
+}
+
+export interface MaintenanceApiStatus {
+  state: MaintenanceState;
+  current_version: string | null;
+  available_version: string | null;
+  receipt?: MaintenanceOperationReceipt;
+  recovery: {
+    required: boolean;
+    operations: MaintenanceRecoveryOperation[];
+  };
+}
+
+export interface RestoreReport {
+  restart_required: true;
+  users: number;
+  profiles: number;
+}

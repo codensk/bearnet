@@ -89,11 +89,17 @@ process_alive() {
 stop_process() {
     local pid=$1
     local signal=${2:-TERM}
+    local target=$pid
+    local session_id
+    session_id=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+    if [[ $session_id == "$pid" ]]; then
+        target="-$pid"
+    fi
     if ! process_alive "$pid"; then
         wait "$pid" 2>/dev/null || true
         return 0
     fi
-    if ! kill "-$signal" "$pid" 2>/dev/null; then
+    if ! kill "-$signal" "$target" 2>/dev/null; then
         netns_error "cannot send $signal to process $pid"
         return 1
     fi
@@ -104,7 +110,7 @@ stop_process() {
         fi
         sleep 0.1
     done
-    kill -KILL "$pid" 2>/dev/null || true
+    kill -KILL "$target" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     if process_alive "$pid"; then
         netns_error "process $pid survived TERM deadline and KILL"

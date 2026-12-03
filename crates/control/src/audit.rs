@@ -13,6 +13,7 @@ pub(crate) enum AuditAction {
     AuthBootstrapBegin,
     AuthBootstrapConfirm,
     AuthLogin,
+    AuthReauth,
     UserCreate,
     UserUpdate,
     UserDisable,
@@ -33,6 +34,10 @@ pub(crate) enum AuditAction {
     MaintenanceRollbackUncertain,
     MaintenanceApplyUpdateNotReceived,
     MaintenanceRollbackNotReceived,
+    BackupExport,
+    BackupExportFailed,
+    BackupRestore,
+    BackupRestoreFailed,
 }
 
 impl AuditAction {
@@ -41,6 +46,7 @@ impl AuditAction {
             Self::AuthBootstrapBegin => "auth.bootstrap_begin",
             Self::AuthBootstrapConfirm => "auth.bootstrap_confirm",
             Self::AuthLogin => "auth.login",
+            Self::AuthReauth => "auth.reauth",
             Self::UserCreate => "user.create",
             Self::UserUpdate => "user.update",
             Self::UserDisable => "user.disable",
@@ -61,6 +67,10 @@ impl AuditAction {
             Self::MaintenanceRollbackUncertain => "maintenance.rollback_uncertain",
             Self::MaintenanceApplyUpdateNotReceived => "maintenance.apply_update_not_received",
             Self::MaintenanceRollbackNotReceived => "maintenance.rollback_not_received",
+            Self::BackupExport => "backup.export",
+            Self::BackupExportFailed => "backup.export_failed",
+            Self::BackupRestore => "backup.restore",
+            Self::BackupRestoreFailed => "backup.restore_failed",
         }
     }
 }

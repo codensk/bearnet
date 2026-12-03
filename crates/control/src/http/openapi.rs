@@ -1,4 +1,6 @@
+use super::backup::{MAX_EXPORT_BODY_BYTES, MAX_MULTIPART_BODY_BYTES};
 use super::{json_ok, AdminServices};
+use crate::backup::MAX_ARCHIVE_BYTES;
 use axum::{http::StatusCode, response::Response, routing::get, Router};
 use serde_json::{json, Map, Value};
 
@@ -31,7 +33,8 @@ struct OperationSpec {
 fn openapi() -> Value {
     let mut paths = Map::new();
     for spec in operation_specs() {
-        let operation = operation(&spec);
+        let mut operation = operation(&spec);
+        customize_backup_operation(&spec, &mut operation);
         paths
             .entry(spec.path.to_owned())
             .or_insert_with(|| Value::Object(Map::new()))
@@ -227,20 +230,20 @@ fn operation_specs() -> Vec<OperationSpec> {
         OperationSpec {
             path: "/api/v1/backup",
             method: "post",
-            success: None,
+            success: Some("200"),
             response_schema: None,
-            request_schema: Some("EmptyObject"),
+            request_schema: Some("BackupExportRequest"),
             access: Mutation,
-            errors: &["501"],
+            errors: &["400", "413", "500"],
         },
         OperationSpec {
             path: "/api/v1/backup/restore",
             method: "post",
-            success: None,
-            response_schema: None,
-            request_schema: Some("EmptyObject"),
+            success: Some("200"),
+            response_schema: Some("RestoreReport"),
+            request_schema: Some("BackupRestoreRequest"),
             access: Mutation,
-            errors: &["501"],
+            errors: &["400", "413", "500", "503"],
         },
         OperationSpec {
             path: "/api/v1/maintenance/status",
@@ -413,6 +416,26 @@ fn operation(spec: &OperationSpec) -> Value {
     operation
 }
 
+fn customize_backup_operation(spec: &OperationSpec, operation: &mut Value) {
+    if spec.path == "/api/v1/backup" {
+        operation["x-max-body-bytes"] = json!(MAX_EXPORT_BODY_BYTES);
+        operation["responses"]["200"] = json!({
+            "description": "Authenticated age-encrypted node archive",
+            "headers": {"Cache-Control": {"schema": {"type": "string"}, "example": "no-store"}},
+            "content": {"application/age": {"schema": {"type": "string", "format": "binary"}, "x-max-content-bytes": MAX_ARCHIVE_BYTES}}
+        });
+    } else if spec.path == "/api/v1/backup/restore" {
+        operation["x-max-body-bytes"] = json!(MAX_MULTIPART_BODY_BYTES);
+        operation["requestBody"] = json!({
+            "required": true,
+            "content": {"multipart/form-data": {
+                "schema": {"$ref": "#/components/schemas/BackupRestoreRequest"},
+                "encoding": {"archive": {"contentType": "application/age"}}
+            }}
+        });
+    }
+}
+
 fn response(description: &str, schema: Option<&str>, _error_schema: &str) -> Value {
     let mut response = json!({"description": description});
     if let Some(schema) = schema {
@@ -550,7 +573,10 @@ fn components() -> Value {
         "MaintenanceRecoveryMetadata": {"type":"object","required":["operation_id","operation","state"],"properties":{"operation_id":{"type":"string","format":"uuid"},"operation":{"type":"string","enum":["apply_update","rollback"]},"state":{"type":"string","enum":["pending","recovery_required"]}}},
         "MaintenanceRecovery": {"type":"object","required":["required","operations"],"properties":{"required":{"type":"boolean"},"operations":{"type":"array","items":{"$ref":"#/components/schemas/MaintenanceRecoveryMetadata"}}}},
         "MaintenanceApiStatus": {"type":"object","required":["state","current_version","available_version","recovery"],"properties":{"state":{"type":"string","enum":["healthy","update_available","applying","failed"]},"current_version":{"type":"string","nullable":true},"available_version":{"type":"string","nullable":true},"receipt":{"$ref":"#/components/schemas/MaintenanceOperationReceipt"},"recovery":{"$ref":"#/components/schemas/MaintenanceRecovery"}}},
-        "MaintenanceReconcileRequest": {"type":"object","additionalProperties":false,"properties":{"operation_id":{"type":"string","format":"uuid"}},"description":"Empty object selects the sole unresolved operation; otherwise supply its UUID. Panel-supplied outcomes are not accepted."}
+        "MaintenanceReconcileRequest": {"type":"object","additionalProperties":false,"properties":{"operation_id":{"type":"string","format":"uuid"}},"description":"Empty object selects the sole unresolved operation; otherwise supply its UUID. Panel-supplied outcomes are not accepted."},
+        "BackupExportRequest": {"type":"object","additionalProperties":false,"required":["password","totp","passphrase"],"properties":{"password":{"type":"string","format":"password","maxLength":128},"totp":{"type":"string","pattern":"^[0-9]{6}$"},"passphrase":{"type":"string","format":"password","minLength":1,"maxLength":1024}}},
+        "BackupRestoreRequest": {"type":"object","additionalProperties":false,"required":["password","totp","passphrase","archive"],"properties":{"password":{"type":"string","format":"password","maxLength":128},"totp":{"type":"string","pattern":"^[0-9]{6}$"},"passphrase":{"type":"string","format":"password","minLength":1,"maxLength":1024},"archive":{"type":"string","format":"binary","description":"Age archive bytes; maximum 268435456 bytes before bounded multipart overhead"}}},
+        "RestoreReport": {"type":"object","additionalProperties":false,"required":["restart_required","users","profiles"],"properties":{"restart_required":{"type":"boolean","enum":[true]},"users":{"type":"integer","minimum":0},"profiles":{"type":"integer","minimum":0}}}
     });
     schemas
         .as_object_mut()

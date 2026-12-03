@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { SessionInfo } from '../api/types';
 import { DashboardPage } from '../pages/dashboard-page';
+import { AuditPage } from '../pages/audit-page';
+import { MaintenancePage } from '../pages/maintenance-page';
+import { SettingsPage } from '../pages/settings-page';
 import { MetricsPage } from '../pages/metrics-page';
 import { ProfilesPage } from '../pages/profiles-page';
 import { UserDetailPage } from '../pages/user-detail-page';
@@ -17,12 +20,6 @@ const navigation = [
   ['/maintenance', 'Обслуживание'],
 ] as const;
 
-const placeholders: Record<string, { title: string; text: string }> = {
-  '/settings': { title: 'Настройки', text: 'Настройки не загружены и не изменялись; редактор появится в следующей задаче.' },
-  '/audit': { title: 'Аудит', text: 'События не загружены; журнал аудита будет реализован в следующей задаче.' },
-  '/maintenance': { title: 'Обслуживание', text: 'Операции не запрашивались и не выполнялись; экран обслуживания появится в следующей задаче.' },
-};
-
 export function titleForPath(path: string): string {
   const route = pathname(path);
   if (route === '/') return 'Обзор';
@@ -30,7 +27,10 @@ export function titleForPath(path: string): string {
   if (/^\/users\/[0-9a-f-]{36}$/iu.test(route)) return 'Пользователь';
   if (route === '/profiles') return 'Профили';
   if (route === '/metrics') return 'Метрики';
-  return placeholders[route]?.title ?? 'Страница не найдена';
+  if (route === '/settings') return 'Настройки';
+  if (route === '/audit') return 'Аудит';
+  if (route === '/maintenance') return 'Обслуживание';
+  return 'Страница не найдена';
 }
 
 export function AppShell({ info, onLogout }: { info: SessionInfo; onLogout: () => Promise<void> }) {
@@ -79,18 +79,12 @@ export function AppShell({ info, onLogout }: { info: SessionInfo; onLogout: () =
     content = <ProfilesPage csrf={info.csrf_token} initialUserId={new URLSearchParams(query).get('user_id') ?? ''} />;
   } else if (route === '/metrics') {
     content = <MetricsPage />;
-  } else if (placeholders[route]) {
-    const placeholder = placeholders[route];
-    content = (
-      <>
-        <p className="page-kicker">BearNet Control</p>
-        <h1 id="content" tabIndex={-1}>{placeholder.title}</h1>
-        <section className="honest-placeholder" aria-label="Состояние раздела">
-          <p>{placeholder.text}</p>
-          <span>Никакие данные не изменялись.</span>
-        </section>
-      </>
-    );
+  } else if (route === '/settings') {
+    content = <SettingsPage csrf={info.csrf_token} />;
+  } else if (route === '/audit') {
+    content = <AuditPage />;
+  } else if (route === '/maintenance') {
+    content = <MaintenancePage csrf={info.csrf_token} />;
   } else {
     content = (
       <>
