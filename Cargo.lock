@@ -347,6 +347,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bearnet-helper"
+version = "0.1.0"
+dependencies = [
+ "bearnet-control",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "bearnet-load"
 version = "0.1.0"
 dependencies = [
