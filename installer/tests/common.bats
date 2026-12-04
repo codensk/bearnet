@@ -202,6 +202,24 @@ SCRIPT
     [ "$(<"$BATS_TEST_TMPDIR/retry-state")" = "completed" ]
 }
 
+@test "run_stage direct stops on an intermediate failing command" {
+    make_script <<'SCRIPT'
+log_init
+stage_intermediate_failure() {
+    false
+    touch "$BATS_TEST_TMPDIR/intermediate-marker"
+}
+run_stage "intermediate_failure"
+SCRIPT
+    run_script
+    [ "$status" -eq 1 ]
+    [ ! -e "$BATS_TEST_TMPDIR/intermediate-marker" ]
+    [ ! -e "$BEARNET_STATE_ROOT/state/stage.intermediate_failure" ]
+    assert_file_contains "$BEARNET_LOG_ROOT/installer.log" "[stage=intermediate_failure] Этап начат."
+    assert_file_contains "$BEARNET_LOG_ROOT/installer.log" "Ошибка установки (код 1)"
+    assert_file_not_contains "$BEARNET_LOG_ROOT/installer.log" "Этап завершён"
+}
+
 @test "run_stage conditional if returns failure without recording completion" {
     make_script <<'SCRIPT'
 log_init

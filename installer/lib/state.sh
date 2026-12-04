@@ -65,7 +65,8 @@ run_stage() {
     fi
     log_info "[stage=$name] Этап начат."
     local stage_status=0
-    "$function_name" || stage_status=$?
+    "$function_name"
+    stage_status=$?
     if [[ $stage_status -ne 0 ]]; then
         return "$stage_status"
     fi
