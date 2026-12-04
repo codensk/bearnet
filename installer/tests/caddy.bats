@@ -138,6 +138,68 @@ assert_previous_configuration() {
     assert_previous_configuration
 }
 
+assert_issued_chain() {
+    local domain=$1
+    shopt -s nullglob
+    local certificates=("$BATS_TEST_TMPDIR/caddy-data/caddy/certificates/"*/"$domain/$domain.crt")
+    [ "${#certificates[@]}" -eq 1 ]
+    [ "$(grep -c 'BEGIN CERTIFICATE' "${certificates[0]}")" -eq 2 ]
+    run openssl verify -purpose sslserver -verify_hostname "$domain" \
+        -CAfile "$PEBBLE_ISSUANCE_ROOT" -untrusted "$PEBBLE_INTERMEDIATE" \
+        "${certificates[0]}"
+    [ "$status" -eq 0 ]
+}
+
+@test "local ACME transaction accepts a real leaf and intermediate chain" {
+    start_acme_fixture ipv4
+    TEST_DOMAIN=vpn.test
+    TEST_HTTPS_PORT="$(free_port)"
+    TEST_ADMIN_HTTPS_PORT="$(free_port)"
+    TEST_BIND_ADDRESSES=0.0.0.0
+    TEST_ACME_CA="$BEARNET_ACME_CA"
+    TEST_ACME_CA_ROOT="$BEARNET_ACME_CA_ROOT"
+    TEST_ACME_TIMEOUT=8
+    run_caddy_transaction "$BATS_TEST_TMPDIR/acme-success/Caddyfile"
+    [ "$status" -eq 0 ]
+    assert_issued_chain vpn.test
+    validate_fixture "$BATS_TEST_TMPDIR/acme-success/Caddyfile"
+    [ "$status" -eq 0 ]
+}
+
+@test "IPv6-only domain transaction uses a real local ACME chain and IPv6 TLS probe" {
+    start_acme_fixture ipv6
+    TEST_DOMAIN=vpn6.test
+    TEST_HTTPS_PORT="$(free_port ipv6)"
+    TEST_ADMIN_HTTPS_PORT="$(free_port ipv6)"
+    TEST_BIND_ADDRESSES=::
+    TEST_ACME_CA="$BEARNET_ACME_CA"
+    TEST_ACME_CA_ROOT="$BEARNET_ACME_CA_ROOT"
+    TEST_ACME_TIMEOUT=8
+    run_caddy_transaction "$BATS_TEST_TMPDIR/acme-success6/Caddyfile"
+    [ "$status" -eq 0 ]
+    assert_issued_chain vpn6.test
+    validate_fixture "$BATS_TEST_TMPDIR/acme-success6/Caddyfile"
+    [ "$status" -eq 0 ]
+}
+
+@test "TLS probe uses IPv6 loopback for an IPv6-only rendered listener" {
+    TEST_DOMAIN=
+    TEST_HTTPS_PORT="$(free_port ipv6)"
+    TEST_ADMIN_HTTPS_PORT=
+    TEST_BIND_ADDRESSES=::
+    TEST_ACME_CA_ROOT=
+    render_fixture_environment "$BATS_TEST_TMPDIR/probe6/Caddyfile"
+    [ "$status" -eq 0 ]
+    make_task4_script <<'SCRIPT'
+caddy_attempt_acme "$BATS_TEST_TMPDIR/probe6/Caddyfile" localhost \
+    "$TEST_HTTPS_PORT" "$BATS_TEST_TMPDIR/probe6.log"
+SCRIPT
+    run env TEST_HTTPS_PORT="$TEST_HTTPS_PORT" BEARNET_DOMAIN= BEARNET_BIND_ADDRESSES=:: \
+        BEARNET_ADMIN_PORT=18444 BEARNET_ACME_CA_ROOT="$BATS_TEST_TMPDIR/probe6/bearnet-self-signed.pem" \
+        BEARNET_ACME_TIMEOUT=2 bash "$TEST_SCRIPT"
+    [ "$status" -eq 0 ]
+}
+
 @test "IPv4 IPv6 and dual-stack bind selections all pass real caddy validate" {
     local binding
     for binding in '0.0.0.0' '::' '0.0.0.0 ::'; do

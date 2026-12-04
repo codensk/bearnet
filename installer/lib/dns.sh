@@ -22,7 +22,7 @@ try:
     address = ipaddress.ip_address(sys.argv[1])
     if int(sys.argv[2]) != address.version:
         raise ValueError("address family mismatch")
-    if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_link_local:
+    if not address.is_global or address.is_unspecified or address.is_loopback or address.is_multicast or address.is_link_local:
         raise ValueError("not a public endpoint")
     print(address.compressed)
 except ValueError:

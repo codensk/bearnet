@@ -129,10 +129,13 @@ PY
             local family=${BASH_REMATCH[3]}
             if [[ $label == ADMIN ]]; then
                 printf 'Ошибка: TCP-порт панели %s занят для %s. Освободите порт или выберите другой.\n' "$port" "$family" >&2
+                return 12
             elif [[ $label == HTTPS ]]; then
                 printf 'Ошибка: HTTPS TCP-порт %s занят для %s. Освободите порт или выберите другой.\n' "$port" "$family" >&2
+                return 11
             else
                 printf 'Ошибка: UDP-порт %s занят для %s. Освободите порт или выберите другой.\n' "$port" "$family" >&2
+                return 10
             fi
         else
             printf 'Ошибка: не удалось проверить доступность портов.\n' >&2

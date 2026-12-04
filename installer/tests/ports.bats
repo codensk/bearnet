@@ -11,7 +11,7 @@ SCRIPT
 }
 
 @test "free UDP HTTPS and admin ports pass on the selected IPv4 family" {
-    check_ports_fixture 51820 18443 19443 192.0.2.10 ''
+    check_ports_fixture 51820 18443 19443 1.1.1.10 ''
     [ "$status" -eq 0 ]
 }
 
@@ -19,7 +19,7 @@ SCRIPT
     local udp https admin
     for ports in '0 18443 19443' '51820 65536 19443' '51820 18443 18443' 'x 18443 19443' '51820 -1 19443'; do
         read -r udp https admin <<<"$ports"
-        check_ports_fixture "$udp" "$https" "$admin" 192.0.2.10 ''
+        check_ports_fixture "$udp" "$https" "$admin" 1.1.1.10 ''
         [ "$status" -ne 0 ]
         [[ $output =~ [А-Яа-я] ]]
     done
@@ -51,56 +51,56 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
         pass
 PY
     wait "$server_pid"
-    check_ports_fixture 51820 "$port" 19443 192.0.2.10 ''
+    check_ports_fixture 51820 "$port" 19443 1.1.1.10 ''
     [ "$status" -eq 0 ]
 }
 
 @test "occupied UDP port fails only the real UDP probe" {
     start_socket_holder ipv4 udp
-    check_ports_fixture "$HELD_PORT" 18443 19443 192.0.2.10 ''
+    check_ports_fixture "$HELD_PORT" 18443 19443 1.1.1.10 ''
     [ "$status" -ne 0 ]
     [[ $output == *"UDP"* ]]
 }
 
 @test "occupied HTTPS and admin TCP ports are both detected" {
     start_socket_holder ipv4 tcp
-    check_ports_fixture 51820 "$HELD_PORT" 19443 192.0.2.10 ''
+    check_ports_fixture 51820 "$HELD_PORT" 19443 1.1.1.10 ''
     [ "$status" -ne 0 ]
     [[ $output == *"HTTPS"* ]]
 
     start_socket_holder ipv4 tcp
-    check_ports_fixture 51820 18443 "$HELD_PORT" 192.0.2.10 ''
+    check_ports_fixture 51820 18443 "$HELD_PORT" 1.1.1.10 ''
     [ "$status" -ne 0 ]
     [[ $output == *"панел"* || $output == *"admin"* || $output == *"ADMIN"* ]]
 }
 
 @test "an active listener with SO_REUSEPORT is still occupied" {
     start_socket_holder ipv4 tcp 0 reuse
-    check_ports_fixture 51820 "$HELD_PORT" 19443 192.0.2.10 ''
+    check_ports_fixture 51820 "$HELD_PORT" 19443 1.1.1.10 ''
     [ "$status" -ne 0 ]
     [[ $output == *"HTTPS"* ]]
 }
 
 @test "IPv6-only checks probe real AAAA-family bindings" {
     start_socket_holder ipv6 tcp
-    check_ports_fixture 51820 18443 "$HELD_PORT" '' 2001:db8::10
+    check_ports_fixture 51820 18443 "$HELD_PORT" '' 2606:4700:4700::10
     [ "$status" -ne 0 ]
 
-    check_ports_fixture 51820 18443 19443 '' 2001:db8::10
+    check_ports_fixture 51820 18443 19443 '' 2606:4700:4700::10
     [ "$status" -eq 0 ]
 }
 
 @test "an IPv4 occupant does not block an IPv6-only configuration" {
     start_socket_holder ipv4 tcp
-    check_ports_fixture 51820 "$HELD_PORT" 19443 '' 2001:db8::10
+    check_ports_fixture 51820 "$HELD_PORT" 19443 '' 2606:4700:4700::10
     [ "$status" -eq 0 ]
 }
 
 @test "UDP and TCP may share a number but shell input is never executed" {
-    check_ports_fixture 18443 18443 19443 192.0.2.10 ''
+    check_ports_fixture 18443 18443 19443 1.1.1.10 ''
     [ "$status" -eq 0 ]
 
-    check_ports_fixture "51820;touch $BATS_TEST_TMPDIR/port-pwned" 18443 19443 192.0.2.10 ''
+    check_ports_fixture "51820;touch $BATS_TEST_TMPDIR/port-pwned" 18443 19443 1.1.1.10 ''
     [ "$status" -ne 0 ]
     [ ! -e "$BATS_TEST_TMPDIR/port-pwned" ]
 }

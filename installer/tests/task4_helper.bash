@@ -91,6 +91,94 @@ start_plaintext_fixture() {
     export PLAINTEXT_PORT="$(<"$PLAINTEXT_PORT_FILE")"
 }
 
+start_acme_fixture() {
+    local family=${1:-ipv4}
+    local default_ipv4=127.0.0.1
+    local default_ipv6=::1
+    if [[ $family == ipv4 ]]; then
+        default_ipv6=
+    else
+        default_ipv4=
+    fi
+    export ACME_DNS_PORT="$(free_port)"
+    env pebble-challtestsrv -dnsserver "127.0.0.1:$ACME_DNS_PORT" \
+        -defaultIPv4 "$default_ipv4" -defaultIPv6 "$default_ipv6" \
+        -http01 '' -https01 '' -tlsalpn01 '' -management '' \
+        >"$BATS_TEST_TMPDIR/challenge-dns.log" 2>&1 &
+    TASK4_PIDS+=("$!")
+    python3 - "$ACME_DNS_PORT" <<'PY'
+import socket
+import sys
+import time
+for _ in range(100):
+    try:
+        with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.1):
+            raise SystemExit(0)
+    except OSError:
+        time.sleep(0.05)
+raise SystemExit(1)
+PY
+    export PEBBLE_PORT="$(free_port)"
+    export PEBBLE_MANAGEMENT_PORT="$(free_port)"
+    export PEBBLE_CONFIG="$BATS_TEST_TMPDIR/pebble-config.json"
+    python3 - "$PEBBLE_CONFIG" "$PEBBLE_PORT" "$PEBBLE_MANAGEMENT_PORT" <<'PY'
+import json
+import sys
+config = {
+    "pebble": {
+        "listenAddress": f"127.0.0.1:{sys.argv[2]}",
+        "managementListenAddress": f"127.0.0.1:{sys.argv[3]}",
+        "certificate": "/opt/pebble/test/certs/localhost/cert.pem",
+        "privateKey": "/opt/pebble/test/certs/localhost/key.pem",
+        "httpPort": 80,
+        "tlsPort": 443,
+        "ocspResponderURL": "",
+        "externalAccountBindingRequired": False,
+        "domainBlocklist": [],
+        "retryAfter": {"authz": 1, "order": 1},
+        "keyAlgorithm": "ecdsa",
+        "profiles": {"default": {"description": "local test", "validityPeriod": 7776000}},
+    }
+}
+with open(sys.argv[1], "w", encoding="utf-8") as config_file:
+    json.dump(config, config_file)
+PY
+    env PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 PEBBLE_AUTHZREUSE=0 \
+        PEBBLE_CHAIN_LENGTH=1 pebble -config "$PEBBLE_CONFIG" \
+        -dnsserver "127.0.0.1:$ACME_DNS_PORT" -strict=false \
+        >"$BATS_TEST_TMPDIR/pebble.log" 2>&1 &
+    TASK4_PIDS+=("$!")
+    local attempt
+    for attempt in {1..100}; do
+        if curl -q --noproxy '*' --silent --fail \
+            --cacert /opt/pebble/test/certs/pebble.minica.pem \
+            --resolve "localhost:$PEBBLE_PORT:127.0.0.1" \
+            --output "$BATS_TEST_TMPDIR/pebble-directory.json" \
+            "https://localhost:$PEBBLE_PORT/dir" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    [[ -s $BATS_TEST_TMPDIR/pebble-directory.json ]]
+    export PEBBLE_ISSUANCE_ROOT="$BATS_TEST_TMPDIR/pebble-root.pem"
+    export PEBBLE_INTERMEDIATE="$BATS_TEST_TMPDIR/pebble-intermediate.pem"
+    curl -q --noproxy '*' --silent --show-error --fail \
+        --cacert /opt/pebble/test/certs/pebble.minica.pem \
+        --resolve "localhost:$PEBBLE_MANAGEMENT_PORT:127.0.0.1" \
+        --output "$PEBBLE_ISSUANCE_ROOT" \
+        "https://localhost:$PEBBLE_MANAGEMENT_PORT/roots/0"
+    curl -q --noproxy '*' --silent --show-error --fail \
+        --cacert /opt/pebble/test/certs/pebble.minica.pem \
+        --resolve "localhost:$PEBBLE_MANAGEMENT_PORT:127.0.0.1" \
+        --output "$PEBBLE_INTERMEDIATE" \
+        "https://localhost:$PEBBLE_MANAGEMENT_PORT/intermediates/0"
+    export BEARNET_ACME_CA="https://localhost:$PEBBLE_PORT/dir"
+    export BEARNET_ACME_CA_ROOT="$BATS_TEST_TMPDIR/pebble-roots.pem"
+    cp /opt/pebble/test/certs/pebble.minica.pem "$BEARNET_ACME_CA_ROOT"
+    printf '\n' >>"$BEARNET_ACME_CA_ROOT"
+    cat "$PEBBLE_ISSUANCE_ROOT" >>"$BEARNET_ACME_CA_ROOT"
+}
+
 free_port() {
     local family=${1:-ipv4}
     python3 - "$family" <<'PY'

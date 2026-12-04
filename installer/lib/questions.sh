@@ -2,7 +2,7 @@
 
 collect_configuration() {
     declare -gA InstallAnswers=()
-    local udp https admin ipv4 ipv6 domain decoy normalized
+    local udp https admin ipv4 ipv6 domain decoy normalized port_status
 
     while ! udp=$(ask_port 'UDP-порт BearNet [51820]: ' '51820'); do
         printf 'Повторите ввод UDP-порта.\n' >&2
@@ -51,11 +51,49 @@ collect_configuration() {
         return 2
     fi
 
-    while ! check_ports "$udp" "$https" "$admin" "$ipv4" "$ipv6"; do
-        printf 'Проверка затрагивает только этап портов. Освободите занятый порт.\n' >&2
-        if ! ask_yes_no 'Повторить проверку портов? [да/нет]: '; then
-            return 1
+    while true; do
+        if check_ports "$udp" "$https" "$admin" "$ipv4" "$ipv6"; then
+            break
+        else
+            port_status=$?
         fi
+        case $port_status in
+            10)
+                printf 'Введите другое значение для UDP; IP-адреса и остальные ответы сохранены.\n' >&2
+                while ! udp=$(ask_port 'UDP-порт BearNet [51820]: ' '51820'); do
+                    printf 'Повторите ввод UDP-порта.\n' >&2
+                done
+                ;;
+            11)
+                printf 'Введите другой HTTPS-порт; IP-адреса и остальные ответы сохранены.\n' >&2
+                while true; do
+                    while ! https=$(ask_port 'Публичный HTTPS-порт [443]: ' '443'); do
+                        printf 'Повторите ввод HTTPS-порта.\n' >&2
+                    done
+                    if ((10#$https == 10#$admin)); then
+                        printf 'Ошибка: HTTPS-порт и порт панели должны различаться.\n' >&2
+                        continue
+                    fi
+                    break
+                done
+                ;;
+            12)
+                printf 'Введите другой порт панели; IP-адреса и остальные ответы сохранены.\n' >&2
+                while true; do
+                    while ! admin=$(ask_port 'HTTPS-порт панели администратора [9443]: ' '9443'); do
+                        printf 'Повторите ввод порта панели.\n' >&2
+                    done
+                    if ((10#$https == 10#$admin)); then
+                        printf 'Ошибка: HTTPS-порт и порт панели должны различаться.\n' >&2
+                        continue
+                    fi
+                    break
+                done
+                ;;
+            *)
+                return "$port_status"
+                ;;
+        esac
     done
     InstallAnswers[udp_port]=$((10#$udp))
     InstallAnswers[https_port]=$((10#$https))

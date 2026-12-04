@@ -12,6 +12,14 @@ caddy_attempt_acme() {
         return 2
     fi
     local admin_port=${BEARNET_ADMIN_PORT:-8443}
+    local loopback=127.0.0.1
+    if [[ ${BEARNET_BIND_ADDRESSES:-} == :: ]]; then
+        loopback='[::1]'
+    fi
+    local -a trust_args=()
+    if [[ -n ${BEARNET_ACME_CA_ROOT:-} ]]; then
+        trust_args=(-CAfile "$BEARNET_ACME_CA_ROOT")
+    fi
     BEARNET_ADMIN_PORT="$admin_port" timeout --signal=TERM "${timeout}s" \
         "$caddy" run --config "$config" >"$log_file" 2>&1 &
     local pid=$!
@@ -22,16 +30,10 @@ caddy_attempt_acme() {
         if ! kill -0 "$pid" 2>/dev/null; then
             break
         fi
-        if openssl s_client -connect "127.0.0.1:$https_port" -servername "$domain" \
-            -showcerts </dev/null 2>/dev/null | openssl x509 -outform PEM >"$probe" 2>/dev/null; then
-            if [[ -n ${BEARNET_ACME_CA_ROOT:-} ]]; then
-                if openssl verify -purpose sslserver -verify_hostname "$domain" \
-                    -CAfile "$BEARNET_ACME_CA_ROOT" "$probe" >/dev/null 2>&1; then
-                    verified=0
-                    break
-                fi
-            elif openssl verify -purpose sslserver -verify_hostname "$domain" \
-                "$probe" >/dev/null 2>&1; then
+        if openssl s_client -connect "$loopback:$https_port" -servername "$domain" \
+            -showcerts -verify_return_error -verify_hostname "$domain" \
+            "${trust_args[@]}" </dev/null >"$probe" 2>/dev/null; then
+            if openssl x509 -in "$probe" -outform PEM >/dev/null 2>&1; then
                 verified=0
                 break
             fi
