@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,123 @@ pub const VERIFIED_UPDATE_FILE: &str = "/var/lib/bearnet/verified-update.json";
 pub const OPERATION_ID_ENV: &str = "BEARNET_OPERATION_ID";
 
 static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static ARTIFACT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn set_artifact_test_hook(hook: impl Fn() + 'static) {
+    ARTIFACT_TEST_HOOK.with(|current| *current.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn clear_artifact_test_hook() {
+    ARTIFACT_TEST_HOOK.with(|current| *current.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn run_artifact_test_hook() {
+    ARTIFACT_TEST_HOOK.with(|current| {
+        if let Some(hook) = current.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_artifact_test_hook() {}
+
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_SYNC_OBSERVER: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn set_directory_sync_observer(observer: impl Fn(&Path) + 'static) {
+    DIRECTORY_SYNC_OBSERVER.with(|current| *current.borrow_mut() = Some(Box::new(observer)));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn clear_directory_sync_observer() {
+    DIRECTORY_SYNC_OBSERVER.with(|current| *current.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn observe_directory_sync(path: &Path) {
+    DIRECTORY_SYNC_OBSERVER.with(|current| {
+        if let Some(observer) = current.borrow().as_ref() {
+            observer(path);
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn observe_directory_sync(_path: &Path) {}
+
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
+    fs::File::open(path)?.sync_all()?;
+    observe_directory_sync(path);
+    Ok(())
+}
+
+pub(crate) fn create_directory_durable(path: &Path, mode: u32) -> std::io::Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut missing = Vec::new();
+    let mut cursor = absolute.as_path();
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "maintenance directory ancestor is not a directory",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cursor.to_path_buf());
+                cursor = cursor.parent().ok_or_else(|| {
+                    std::io::Error::other("maintenance directory has no existing ancestor")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    for directory in missing.into_iter().rev() {
+        let parent = directory.parent().ok_or_else(|| {
+            std::io::Error::other("new maintenance directory has no parent")
+        })?;
+        match fs::DirBuilder::new()
+            .recursive(false)
+            .mode(mode)
+            .create(&directory)
+        {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&directory)?.is_dir() {
+                    return Err(std::io::Error::other(
+                        "concurrently created maintenance path is not a directory",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        sync_directory(parent)?;
+        sync_directory(&directory)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct ActionError(String);
@@ -47,7 +164,12 @@ impl From<serde_json::Error> for ActionError {
 pub trait ActionExecutor: Send + Sync + 'static {
     fn current_version(&self) -> Result<String, ActionError>;
     fn available_version(&self) -> Result<Option<String>, ActionError>;
-    fn execute(&self, operation: OperationKind, operation_id: Uuid) -> Result<(), ActionError>;
+    fn execute(
+        &self,
+        operation: OperationKind,
+        operation_id: Uuid,
+        execution_lock: &ExecutionLock,
+    ) -> Result<(), ActionError>;
 }
 
 pub struct ActionService<E> {
@@ -66,10 +188,7 @@ impl<E: ActionExecutor> ActionService<E> {
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&state_directory)?;
+                create_directory_durable(&state_directory, 0o700)?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -161,7 +280,7 @@ impl<E: ActionExecutor> ActionService<E> {
     }
 
     pub fn execute(&self, operation: OperationKind, operation_id: Uuid) -> MaintenanceStatus {
-        let execution_lock = match FileLock::lock(&self.lock_path("execution")) {
+        let execution_lock = match ExecutionLock::lock(&self.lock_path("execution")) {
             Ok(lock) => lock,
             Err(_) => return failed_status(),
         };
@@ -207,7 +326,10 @@ impl<E: ActionExecutor> ActionService<E> {
             drop(state_lock);
             accepted
         };
-        let outcome = match self.executor.execute(operation, operation_id) {
+        let outcome = match self
+            .executor
+            .execute(operation, operation_id, &execution_lock)
+        {
             Ok(()) => MaintenanceReceiptOutcome::Completed,
             Err(_) => MaintenanceReceiptOutcome::Failed,
         };
@@ -252,7 +374,7 @@ impl<E: ActionExecutor> ActionService<E> {
     }
 
     fn reconcile_interrupted(&self) -> Result<(), ActionError> {
-        let Some(_execution_lock) = FileLock::try_lock(&self.lock_path("execution"))? else {
+        let Some(_execution_lock) = ExecutionLock::try_lock(&self.lock_path("execution"))? else {
             return Ok(());
         };
         let _state_lock = FileLock::lock(&self.lock_path("state"))?;
@@ -369,6 +491,28 @@ impl FileLock {
     }
 }
 
+pub struct ExecutionLock {
+    file: fs::File,
+}
+
+impl ExecutionLock {
+    fn lock(path: &Path) -> Result<Self, ActionError> {
+        let lock = FileLock::lock(path)?;
+        Ok(Self { file: lock._file })
+    }
+
+    fn try_lock(path: &Path) -> Result<Option<Self>, ActionError> {
+        let lock = FileLock::try_lock(path)?;
+        Ok(lock.map(|lock| Self { file: lock._file }))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn for_test(path: impl AsRef<Path>) -> Result<Self, ActionError> {
+        Self::lock(path.as_ref())
+    }
+}
+
 #[derive(Clone)]
 pub struct SystemActionExecutor {
     update_program: PathBuf,
@@ -438,16 +582,34 @@ impl ActionExecutor for SystemActionExecutor {
         Ok(Some(validate_version(update.version)?))
     }
 
-    fn execute(&self, operation: OperationKind, operation_id: Uuid) -> Result<(), ActionError> {
-        let program = self.program(operation);
-        validate_executable(program)?;
-        let status = Command::new(program)
+    fn execute(
+        &self,
+        operation: OperationKind,
+        operation_id: Uuid,
+        execution_lock: &ExecutionLock,
+    ) -> Result<(), ActionError> {
+        use std::os::unix::process::CommandExt;
+        let program_file = open_root_owned_artifact(self.program(operation), true)?;
+        let program_fd = program_file.as_raw_fd();
+        let execution_fd = execution_lock.file.as_raw_fd();
+        let mut command = Command::new(format!("/proc/self/fd/{program_fd}"));
+        command
             .env_clear()
             .env(OPERATION_ID_ENV, operation_id.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
+            .stderr(std::process::Stdio::null());
+        unsafe {
+            command.pre_exec(move || {
+                for fd in [program_fd, execution_fd] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let status = command.status()?;
         if status.success() {
             Ok(())
         } else {
@@ -457,34 +619,103 @@ impl ActionExecutor for SystemActionExecutor {
 }
 
 fn read_root_owned_file(path: &Path) -> Result<Vec<u8>, ActionError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ActionError("not found".to_owned()));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mode = metadata.permissions().mode();
-    if !metadata.is_file() || metadata.uid() != 0 || mode & 0o022 != 0 || metadata.len() > 4096 {
-        return Err(ActionError("unsafe BearNet metadata file".to_owned()));
+    use std::io::Read;
+    let file = open_root_owned_artifact(path, false)?;
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(ActionError("BearNet metadata file is too large".to_owned()));
     }
-    Ok(fs::read(path)?)
+    Ok(bytes)
 }
 
-fn validate_executable(path: &Path) -> Result<(), ActionError> {
-    let metadata = fs::symlink_metadata(path)?;
-    let mode = metadata.permissions().mode();
-    if !metadata.is_file()
-        || metadata.uid() != 0
-        || mode & 0o100 == 0
-        || mode & 0o022 != 0
-        || mode & 0o6000 != 0
-    {
-        return Err(ActionError(
-            "unsafe BearNet maintenance executable".to_owned(),
-        ));
+fn open_root_owned_artifact(path: &Path, executable: bool) -> Result<fs::File, ActionError> {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    use std::path::Component;
+
+    fn open_at(directory: RawFd, name: &OsStr, directory_required: bool) -> std::io::Result<OwnedFd> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        if directory_required {
+            flags |= libc::O_DIRECTORY;
+        }
+        let descriptor = unsafe { libc::openat(directory, name.as_ptr(), flags) };
+        if descriptor == -1 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+        }
     }
-    Ok(())
+
+    fn fstat(descriptor: RawFd) -> Result<libc::stat, ActionError> {
+        let mut metadata = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(descriptor, &mut metadata) } == -1 {
+            Err(std::io::Error::last_os_error().into())
+        } else {
+            Ok(metadata)
+        }
+    }
+
+    fn open_error(error: std::io::Error) -> ActionError {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ActionError("not found".to_owned())
+        } else {
+            error.into()
+        }
+    }
+
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(ActionError("BearNet artifact path is not absolute".to_owned()));
+    }
+    let mut names = Vec::new();
+    for component in components {
+        match component {
+            Component::Normal(name) => names.push(name),
+            _ => return Err(ActionError("unsafe BearNet artifact path".to_owned())),
+        }
+    }
+    let Some((file_name, ancestors)) = names.split_last() else {
+        return Err(ActionError("BearNet artifact path has no file".to_owned()));
+    };
+
+    let mut directory = open_at(libc::AT_FDCWD, OsStr::new("/"), true).map_err(open_error)?;
+    for ancestor in ancestors {
+        let metadata = fstat(directory.as_raw_fd())?;
+        if metadata.st_uid != 0
+            || metadata.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || metadata.st_mode & 0o022 != 0
+        {
+            return Err(ActionError("unsafe BearNet artifact ancestor".to_owned()));
+        }
+        directory = open_at(directory.as_raw_fd(), ancestor, true).map_err(open_error)?;
+    }
+    let metadata = fstat(directory.as_raw_fd())?;
+    if metadata.st_uid != 0
+        || metadata.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || metadata.st_mode & 0o022 != 0
+    {
+        return Err(ActionError("unsafe BearNet artifact ancestor".to_owned()));
+    }
+    let file = open_at(directory.as_raw_fd(), file_name, false).map_err(open_error)?;
+    let metadata = fstat(file.as_raw_fd())?;
+    let invalid_executable = executable
+        && (metadata.st_mode & 0o100 == 0
+            || metadata.st_mode & 0o022 != 0
+            || metadata.st_mode & 0o6000 != 0);
+    if metadata.st_uid != 0
+        || metadata.st_mode & libc::S_IFMT != libc::S_IFREG
+        || metadata.st_mode & 0o022 != 0
+        || (!executable && metadata.st_size > 4096)
+        || invalid_executable
+    {
+        return Err(ActionError("unsafe BearNet artifact file".to_owned()));
+    }
+    run_artifact_test_hook();
+    Ok(fs::File::from(file))
 }
 
 fn validate_version(version: String) -> Result<String, ActionError> {

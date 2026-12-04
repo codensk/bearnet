@@ -7,7 +7,7 @@ mod actions;
 #[path = "../src/protocol.rs"]
 mod protocol;
 
-use actions::{ActionError, ActionExecutor, ActionService};
+use actions::{ActionError, ActionExecutor, ActionService, ExecutionLock};
 use protocol::{
     decode_request, encode_response, read_request, serve_connection, validate_root_peer,
     validate_root_socket, MaintenanceReceiptOutcome, MaintenanceState, MaintenanceStatus,
@@ -250,7 +250,12 @@ impl ActionExecutor for FakeExecutor {
         Ok(Some("1.1.0".to_owned()))
     }
 
-    fn execute(&self, _operation: OperationKind, _id: Uuid) -> Result<(), ActionError> {
+    fn execute(
+        &self,
+        _operation: OperationKind,
+        _id: Uuid,
+        _execution_lock: &ExecutionLock,
+    ) -> Result<(), ActionError> {
         let mut state = self.state.0.lock().unwrap();
         state.calls += 1;
         state.started = true;

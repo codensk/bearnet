@@ -7,7 +7,11 @@ mod actions;
 #[path = "../src/protocol.rs"]
 mod protocol;
 
-use actions::{ActionError, ActionExecutor, ActionService, SystemActionExecutor};
+use actions::{
+    ActionError, ActionExecutor, ActionService, ExecutionLock, SystemActionExecutor,
+    clear_artifact_test_hook, clear_directory_sync_observer, set_artifact_test_hook,
+    set_directory_sync_observer,
+};
 use protocol::{MaintenanceReceiptOutcome, MaintenanceState, OperationKind};
 use std::collections::HashSet;
 use std::fs;
@@ -96,7 +100,12 @@ impl ActionExecutor for FakeExecutor {
         Ok(self.state.0.lock().unwrap().available_version.clone())
     }
 
-    fn execute(&self, operation: OperationKind, id: Uuid) -> Result<(), ActionError> {
+    fn execute(
+        &self,
+        operation: OperationKind,
+        id: Uuid,
+        _execution_lock: &ExecutionLock,
+    ) -> Result<(), ActionError> {
         let mut state = self.state.0.lock().unwrap();
         state.calls.push((operation, id));
         self.state.1.notify_all();
@@ -340,12 +349,16 @@ fn write_file(path: &Path, contents: &str, mode: u32) {
     file.write_all(contents.as_bytes()).unwrap();
 }
 
+fn root_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/artifacts").unwrap()
+}
+
 #[test]
 fn system_executor_uses_only_fixed_programs_no_arguments_and_only_uuid_environment() {
     if unsafe { libc::geteuid() } != 0 {
         return;
     }
-    let directory = tempdir().unwrap();
+    let directory = root_tempdir();
     let update_log = directory.path().join("update.log");
     let rollback_log = directory.path().join("rollback.log");
     let update = directory.path().join("bearnet-update");
@@ -363,6 +376,8 @@ fn system_executor_uses_only_fixed_programs_no_arguments_and_only_uuid_environme
     write_file(&version, "1.0.0\n", 0o600);
     write_file(&metadata, r#"{"version":"1.1.0"}"#, 0o600);
     let executor = SystemActionExecutor::with_paths(&update, &rollback, &version, &metadata);
+    let execution_lock =
+        ExecutionLock::for_test(directory.path().join("direct-execution.lock")).unwrap();
 
     assert_eq!(executor.current_version().unwrap(), "1.0.0");
     assert_eq!(
@@ -383,7 +398,7 @@ fn system_executor_uses_only_fixed_programs_no_arguments_and_only_uuid_environme
             "rollback",
         ),
     ] {
-        executor.execute(kind, id).unwrap();
+        executor.execute(kind, id, &execution_lock).unwrap();
         let output = fs::read_to_string(log).unwrap();
         assert!(output.contains(&format!("program={name}\n")));
         assert!(output.contains("argc=0\n"));
@@ -410,7 +425,7 @@ fn system_executor_rejects_unsafe_executables_and_missing_artifacts() {
     if unsafe { libc::geteuid() } != 0 {
         return;
     }
-    let directory = tempdir().unwrap();
+    let directory = root_tempdir();
     let update = directory.path().join("bearnet-update");
     let rollback = directory.path().join("bearnet-rollback");
     let version = directory.path().join("VERSION");
@@ -418,20 +433,30 @@ fn system_executor_rejects_unsafe_executables_and_missing_artifacts() {
     write_file(&update, "#!/bin/sh\nexit 0\n", 0o700);
     write_file(&rollback, "#!/bin/sh\nexit 0\n", 0o700);
     let executor = SystemActionExecutor::with_paths(&update, &rollback, &version, &metadata);
+    let execution_lock =
+        ExecutionLock::for_test(directory.path().join("direct-execution.lock")).unwrap();
     let id = Uuid::new_v4();
 
     assert!(executor.current_version().is_err());
     assert_eq!(executor.available_version().unwrap(), None);
     fs::remove_file(&update).unwrap();
-    assert!(executor.execute(OperationKind::ApplyUpdate, id).is_err());
+    assert!(executor
+            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+            .is_err());
     write_file(&update, "#!/bin/sh\nexit 0\n", 0o600);
-    assert!(executor.execute(OperationKind::ApplyUpdate, id).is_err());
+    assert!(executor
+            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+            .is_err());
     fs::set_permissions(&update, fs::Permissions::from_mode(0o775)).unwrap();
-    assert!(executor.execute(OperationKind::ApplyUpdate, id).is_err());
+    assert!(executor
+            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+            .is_err());
     fs::set_permissions(&update, fs::Permissions::from_mode(0o700)).unwrap();
     std::os::unix::fs::chown(&update, Some(65534), Some(65534)).unwrap();
     assert_eq!(fs::metadata(&update).unwrap().uid(), 65534);
-    assert!(executor.execute(OperationKind::ApplyUpdate, id).is_err());
+    assert!(executor
+            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+            .is_err());
 
     write_file(&version, "1.0.0\n", 0o600);
     write_file(
@@ -475,7 +500,12 @@ impl ActionExecutor for ChildExecutor {
         Ok(None)
     }
 
-    fn execute(&self, kind: OperationKind, id: Uuid) -> Result<(), ActionError> {
+    fn execute(
+        &self,
+        kind: OperationKind,
+        id: Uuid,
+        _execution_lock: &ExecutionLock,
+    ) -> Result<(), ActionError> {
         Self::append_execution(kind, id);
         if let Some(started) = std::env::var_os("BEARNET_TEST_STARTED") {
             fs::write(started, b"started").unwrap();
@@ -678,6 +708,368 @@ fn restart_reconciles_killed_accepted_operation_to_failed_without_retry() {
     let fresh = restarted.execute(OperationKind::ApplyUpdate, Uuid::new_v4());
     assert_eq!(
         receipt(&fresh).outcome,
+        MaintenanceReceiptOutcome::Completed
+    );
+    assert_eq!(executor.calls().len(), 1);
+}
+
+
+struct ReleaseGuard {
+    path: PathBuf,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.path, b"release");
+    }
+}
+
+#[test]
+#[ignore]
+fn surviving_system_action_child() {
+    let state = PathBuf::from(std::env::var_os("BEARNET_TEST_STATE").unwrap());
+    let executor = SystemActionExecutor::with_paths(
+        PathBuf::from(std::env::var_os("BEARNET_TEST_UPDATE").unwrap()),
+        PathBuf::from(std::env::var_os("BEARNET_TEST_ROLLBACK").unwrap()),
+        PathBuf::from(std::env::var_os("BEARNET_TEST_VERSION").unwrap()),
+        PathBuf::from(std::env::var_os("BEARNET_TEST_METADATA").unwrap()),
+    );
+    let service = ActionService::new(state, executor).unwrap();
+    let (id, kind) = child_ids();
+    write_child_status(service.execute(kind, id));
+}
+
+fn spawn_surviving_system_action(
+    state: &Path,
+    id: Uuid,
+    kind: OperationKind,
+    update: &Path,
+    rollback: &Path,
+    version: &Path,
+    metadata: &Path,
+) -> (Child, PathBuf) {
+    let result = state.join(format!("system-result-{}-{id}.json", Uuid::new_v4()));
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "surviving_system_action_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BEARNET_TEST_STATE", state)
+        .env("BEARNET_TEST_ID", id.to_string())
+        .env(
+            "BEARNET_TEST_KIND",
+            match kind {
+                OperationKind::ApplyUpdate => "apply_update",
+                OperationKind::Rollback => "rollback",
+            },
+        )
+        .env("BEARNET_TEST_RESULT", &result)
+        .env("BEARNET_TEST_UPDATE", update)
+        .env("BEARNET_TEST_ROLLBACK", rollback)
+        .env("BEARNET_TEST_VERSION", version)
+        .env("BEARNET_TEST_METADATA", metadata)
+        .spawn()
+        .unwrap();
+    (child, result)
+}
+
+#[test]
+fn surviving_action_retains_exclusion_until_the_real_child_exits_after_restart() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let directory = root_tempdir();
+    let state = directory.path().join("state");
+    let update = directory.path().join("bearnet-update");
+    let rollback = directory.path().join("bearnet-rollback");
+    let version = directory.path().join("VERSION");
+    let metadata = directory.path().join("verified-update.json");
+    let started = directory.path().join("first.started");
+    let finished = directory.path().join("first.finished");
+    let release = directory.path().join("release");
+    let second_started = directory.path().join("second.started");
+    let release_guard = ReleaseGuard {
+        path: release.clone(),
+    };
+    write_file(
+        &update,
+        &format!(
+            "#!/bin/sh\n/bin/touch {}\nwhile [ ! -f {} ]; do /bin/sleep 0.05; done\n/bin/touch {}\n",
+            started.display(),
+            release.display(),
+            finished.display()
+        ),
+        0o700,
+    );
+    write_file(
+        &rollback,
+        &format!("#!/bin/sh\n/bin/touch {}\n", second_started.display()),
+        0o700,
+    );
+    write_file(&version, "1.0.0\n", 0o600);
+
+    let first_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let (mut first_helper, _) = spawn_surviving_system_action(
+        &state,
+        first_id,
+        OperationKind::ApplyUpdate,
+        &update,
+        &rollback,
+        &version,
+        &metadata,
+    );
+    wait_for_path(&started);
+    first_helper.kill().unwrap();
+    first_helper.wait().unwrap();
+    assert!(!finished.exists(), "blocking action did not survive helper kill");
+
+    let (mut second_helper, second_result) = spawn_surviving_system_action(
+        &state,
+        second_id,
+        OperationKind::Rollback,
+        &update,
+        &rollback,
+        &version,
+        &metadata,
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !second_started.exists(),
+        "a post-restart action overlapped the surviving first action"
+    );
+
+    fs::write(&release, b"release").unwrap();
+    wait_for_path(&finished);
+    wait_child(&mut second_helper);
+    let second = read_child_status(&second_result);
+    assert_eq!(
+        receipt(&second).outcome,
+        MaintenanceReceiptOutcome::Completed
+    );
+    drop(release_guard);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reconciled = service(&state, FakeExecutor::default());
+        let first = reconciled.status_for(first_id, OperationKind::ApplyUpdate);
+        if receipt(&first).outcome == MaintenanceReceiptOutcome::Failed {
+            break;
+        }
+        assert_ne!(
+            receipt(&first).outcome,
+            MaintenanceReceiptOutcome::Completed,
+            "killed helper fabricated a completed receipt"
+        );
+        assert!(Instant::now() < deadline, "old receipt was not reconciled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+
+#[test]
+fn metadata_read_survives_directory_substitution_between_validation_and_use() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let directory = root_tempdir();
+    let original = directory.path().join("original");
+    let replacement = directory.path().join("replacement");
+    let retired = directory.path().join("retired");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    write_file(&original.join("VERSION"), "1.0.0\n", 0o600);
+    write_file(&replacement.join("VERSION"), "9.9.9\n", 0o600);
+    let version = original.join("VERSION");
+    let executor = SystemActionExecutor::with_paths(
+        directory.path().join("bearnet-update"),
+        directory.path().join("bearnet-rollback"),
+        &version,
+        directory.path().join("verified-update.json"),
+    );
+    set_artifact_test_hook(move || {
+        fs::rename(&original, &retired).unwrap();
+        fs::rename(&replacement, &original).unwrap();
+    });
+    let result = executor.current_version();
+    clear_artifact_test_hook();
+    assert_eq!(result.unwrap(), "1.0.0");
+}
+
+#[test]
+fn script_execution_survives_file_substitution_between_validation_and_use() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let directory = root_tempdir();
+    let update = directory.path().join("bearnet-update");
+    let replacement = directory.path().join("replacement");
+    let log = directory.path().join("action.log");
+    let version = directory.path().join("VERSION");
+    write_file(
+        &update,
+        &format!("#!/bin/sh\n/bin/echo original:$BEARNET_OPERATION_ID > {}\n", log.display()),
+        0o700,
+    );
+    write_file(
+        &replacement,
+        &format!("#!/bin/sh\n/bin/echo substituted:$BEARNET_OPERATION_ID > {}\n", log.display()),
+        0o700,
+    );
+    write_file(&version, "1.0.0\n", 0o600);
+    let executor = SystemActionExecutor::with_paths(
+        &update,
+        directory.path().join("bearnet-rollback"),
+        &version,
+        directory.path().join("verified-update.json"),
+    );
+    let execution_lock =
+        ExecutionLock::for_test(directory.path().join("direct-execution.lock")).unwrap();
+    let id = Uuid::new_v4();
+    let replaced = update.clone();
+    set_artifact_test_hook(move || {
+        fs::rename(&replacement, &replaced).unwrap();
+    });
+    let result = executor.execute(OperationKind::ApplyUpdate, id, &execution_lock);
+    clear_artifact_test_hook();
+    result.unwrap();
+    assert_eq!(fs::read_to_string(log).unwrap(), format!("original:{id}\n"));
+}
+
+#[test]
+fn system_executor_rejects_group_writable_and_non_root_ancestors() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let directory = root_tempdir();
+    let writable = directory.path().join("writable");
+    let non_root = directory.path().join("non-root");
+    fs::create_dir(&writable).unwrap();
+    fs::create_dir(&non_root).unwrap();
+    write_file(&writable.join("VERSION"), "1.0.0\n", 0o600);
+    write_file(&non_root.join("VERSION"), "1.0.0\n", 0o600);
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+    std::os::unix::fs::chown(&non_root, Some(10001), Some(10001)).unwrap();
+
+    for path in [writable.join("VERSION"), non_root.join("VERSION")] {
+        let executor = SystemActionExecutor::with_paths(
+            directory.path().join("bearnet-update"),
+            directory.path().join("bearnet-rollback"),
+            path,
+            directory.path().join("verified-update.json"),
+        );
+        assert!(executor.current_version().is_err());
+    }
+}
+
+
+#[derive(Clone)]
+struct ObservedExecutor {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl ActionExecutor for ObservedExecutor {
+    fn current_version(&self) -> Result<String, ActionError> {
+        Ok("1.0.0".to_owned())
+    }
+
+    fn available_version(&self) -> Result<Option<String>, ActionError> {
+        Ok(None)
+    }
+
+    fn execute(
+        &self,
+        _operation: OperationKind,
+        _id: Uuid,
+        _execution_lock: &ExecutionLock,
+    ) -> Result<(), ActionError> {
+        self.events.lock().unwrap().push("execute".to_owned());
+        Ok(())
+    }
+}
+
+#[test]
+fn nested_state_creation_fsyncs_each_new_parent_before_execution() {
+    let directory = tempdir().unwrap();
+    let first = directory.path().join("first");
+    let second = first.join("second");
+    let state = second.join("state");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    set_directory_sync_observer(move |path| {
+        observed
+            .lock()
+            .unwrap()
+            .push(format!("sync:{}", path.display()));
+    });
+    let service = ActionService::new(
+        &state,
+        ObservedExecutor {
+            events: events.clone(),
+        },
+    )
+    .unwrap();
+    let result = service.execute(OperationKind::ApplyUpdate, Uuid::new_v4());
+    clear_directory_sync_observer();
+    assert_eq!(
+        receipt(&result).outcome,
+        MaintenanceReceiptOutcome::Completed
+    );
+
+    let events = events.lock().unwrap();
+    let execute = events.iter().position(|event| event == "execute").unwrap();
+    for parent in [directory.path(), &first, &second] {
+        let expected = format!("sync:{}", parent.display());
+        let synced = events
+            .iter()
+            .position(|event| event == &expected)
+            .unwrap_or_else(|| panic!("missing parent fsync: {expected}; events={events:?}"));
+        assert!(synced < execute, "parent fsync followed execution: {events:?}");
+    }
+}
+
+#[test]
+#[ignore]
+fn nested_state_abrupt_exit_child() {
+    let state = PathBuf::from(std::env::var_os("BEARNET_TEST_STATE").unwrap());
+    let _service = ActionService::new(state, ChildExecutor).unwrap();
+    unsafe { libc::_exit(0) }
+}
+
+#[test]
+fn nested_state_creation_survives_abrupt_exit_and_restart() {
+    let directory = tempdir().unwrap();
+    let state = directory.path().join("one/two/state");
+    let mut creator = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "nested_state_abrupt_exit_child",
+            "--test-threads=1",
+        ])
+        .env("BEARNET_TEST_STATE", &state)
+        .spawn()
+        .unwrap();
+    wait_child(&mut creator);
+    assert!(state.is_dir());
+
+    let executor = FakeExecutor::default();
+    let id = Uuid::new_v4();
+    {
+        let restarted = service(&state, executor.clone());
+        let completed = restarted.execute(OperationKind::ApplyUpdate, id);
+        assert_eq!(
+            receipt(&completed).outcome,
+            MaintenanceReceiptOutcome::Completed
+        );
+    }
+    let restarted = service(&state, executor.clone());
+    let duplicate = restarted.execute(OperationKind::ApplyUpdate, id);
+    assert_eq!(
+        receipt(&duplicate).outcome,
         MaintenanceReceiptOutcome::Completed
     );
     assert_eq!(executor.calls().len(), 1);

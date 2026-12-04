@@ -35,7 +35,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     fn root_directory(path: &Path, mode: u32) -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         match std::fs::symlink_metadata(path) {
             Ok(metadata) => {
                 if !metadata.is_dir()
@@ -46,14 +46,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .recursive(false)
-                    .mode(mode)
-                    .create(path)?;
+                actions::create_directory_durable(path, mode)?;
             }
             Err(error) => return Err(error),
         }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        actions::sync_directory(path)
     }
 
     root_directory(Path::new("/run/bearnet"), 0o755)?;
