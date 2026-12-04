@@ -97,7 +97,12 @@ pub(crate) fn create_directory_durable(path: &Path, mode: u32) -> std::io::Resul
     let mut cursor = absolute.as_path();
     loop {
         match fs::symlink_metadata(cursor) {
-            Ok(metadata) if metadata.is_dir() => break,
+            Ok(metadata) if metadata.is_dir() => {
+                if let Some(parent) = cursor.parent() {
+                    sync_directory(parent)?;
+                }
+                break;
+            }
             Ok(_) => {
                 return Err(std::io::Error::other(
                     "maintenance directory ancestor is not a directory",
@@ -186,7 +191,7 @@ impl<E: ActionExecutor> ActionService<E> {
                     "maintenance state path is not a directory".to_owned(),
                 ));
             }
-            Ok(_) => {}
+            Ok(_) => create_directory_durable(&state_directory, 0o700)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 create_directory_durable(&state_directory, 0o700)?;
             }

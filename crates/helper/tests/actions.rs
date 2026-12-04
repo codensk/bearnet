@@ -1074,3 +1074,81 @@ fn nested_state_creation_survives_abrupt_exit_and_restart() {
     );
     assert_eq!(executor.calls().len(), 1);
 }
+
+
+#[test]
+fn existing_state_after_mkdir_crash_window_syncs_parent_before_execution() {
+    let directory = tempdir().unwrap();
+    let state = directory.path().join("existing-state");
+    fs::create_dir(&state).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    set_directory_sync_observer(move |path| {
+        observed
+            .lock()
+            .unwrap()
+            .push(format!("sync:{}", path.display()));
+    });
+    let service = ActionService::new(
+        &state,
+        ObservedExecutor {
+            events: events.clone(),
+        },
+    )
+    .unwrap();
+    let result = service.execute(OperationKind::ApplyUpdate, Uuid::new_v4());
+    clear_directory_sync_observer();
+    assert_eq!(
+        receipt(&result).outcome,
+        MaintenanceReceiptOutcome::Completed
+    );
+
+    let events = events.lock().unwrap();
+    let execute = events.iter().position(|event| event == "execute").unwrap();
+    let expected = format!("sync:{}", directory.path().display());
+    let synced = events
+        .iter()
+        .position(|event| event == &expected)
+        .unwrap_or_else(|| panic!("existing state parent was not synced: {events:?}"));
+    assert!(synced < execute, "parent sync followed execution: {events:?}");
+}
+
+#[test]
+fn deepest_existing_ancestor_crash_window_syncs_its_parent_before_nested_execution() {
+    let directory = tempdir().unwrap();
+    let existing = directory.path().join("existing-after-mkdir");
+    let state = existing.join("new-child/state");
+    fs::create_dir(&existing).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    set_directory_sync_observer(move |path| {
+        observed
+            .lock()
+            .unwrap()
+            .push(format!("sync:{}", path.display()));
+    });
+    let service = ActionService::new(
+        &state,
+        ObservedExecutor {
+            events: events.clone(),
+        },
+    )
+    .unwrap();
+    let result = service.execute(OperationKind::ApplyUpdate, Uuid::new_v4());
+    clear_directory_sync_observer();
+    assert_eq!(
+        receipt(&result).outcome,
+        MaintenanceReceiptOutcome::Completed
+    );
+
+    let events = events.lock().unwrap();
+    let execute = events.iter().position(|event| event == "execute").unwrap();
+    let expected = format!("sync:{}", directory.path().display());
+    let synced = events
+        .iter()
+        .position(|event| event == &expected)
+        .unwrap_or_else(|| {
+            panic!("deepest existing ancestor's parent was not synced: {events:?}")
+        });
+    assert!(synced < execute, "ancestor parent sync followed execution: {events:?}");
+}

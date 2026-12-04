@@ -18,6 +18,31 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+fn root_directory(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_dir()
+                || metadata.uid() != 0
+                || metadata.permissions().mode() & 0o022 != 0
+            {
+                return Err(std::io::Error::other("unsafe BearNet directory"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            actions::create_directory_durable(path, mode)?;
+        }
+        Err(error) => return Err(error),
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    actions::sync_directory(path)?;
+    if let Some(parent) = path.parent() {
+        actions::sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use actions::{ActionService, SystemActionExecutor};
     use protocol::{serve_connection, validate_root_peer, validate_root_socket};
@@ -32,26 +57,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if unsafe { libc::geteuid() } != 0 {
         return Err("bearnet-helper must run as root".into());
-    }
-
-    fn root_directory(path: &Path, mode: u32) -> std::io::Result<()> {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if !metadata.is_dir()
-                    || metadata.uid() != 0
-                    || metadata.permissions().mode() & 0o022 != 0
-                {
-                    return Err(std::io::Error::other("unsafe BearNet directory"));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                actions::create_directory_durable(path, mode)?;
-            }
-            Err(error) => return Err(error),
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-        actions::sync_directory(path)
     }
 
     root_directory(Path::new("/run/bearnet"), 0o755)?;
@@ -87,5 +92,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 service.handle(request)
             });
         });
+    }
+}
+
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::root_directory;
+    use crate::actions::{clear_directory_sync_observer, set_directory_sync_observer};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn existing_root_directory_syncs_its_parent_not_only_itself() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing-root-directory");
+        std::fs::create_dir(&path).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        set_directory_sync_observer(move |path| {
+            observed.lock().unwrap().push(path.to_path_buf());
+        });
+        root_directory(&path, 0o700).unwrap();
+        clear_directory_sync_observer();
+
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|synced| synced == &path));
+        assert!(
+            events
+                .iter()
+                .any(|synced| synced == directory.path()),
+            "production existing-directory sync omitted its parent: {events:?}"
+        );
     }
 }
