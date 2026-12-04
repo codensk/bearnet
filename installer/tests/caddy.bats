@@ -1,0 +1,211 @@
+#!/usr/bin/env bats
+
+TASK4_WITH_TLS=1
+load task4_helper
+
+validate_fixture() {
+    mkdir -p "$BATS_TEST_TMPDIR/caddy-home" "$BATS_TEST_TMPDIR/caddy-data"
+    run env HOME="$BATS_TEST_TMPDIR/caddy-home" \
+        XDG_DATA_HOME="$BATS_TEST_TMPDIR/caddy-data" \
+        BEARNET_ADMIN_PORT="${TEST_CONTROL_PORT:-18444}" \
+        caddy validate --config "$1"
+}
+
+run_caddy_transaction() {
+    local destination=$1
+    make_task4_script <<'SCRIPT'
+render_and_validate_caddy "$CADDY_OUTPUT"
+SCRIPT
+    mkdir -p "$BATS_TEST_TMPDIR/caddy-home" "$BATS_TEST_TMPDIR/caddy-data"
+    run env CADDY_OUTPUT="$destination" HOME="$BATS_TEST_TMPDIR/caddy-home" \
+        XDG_DATA_HOME="$BATS_TEST_TMPDIR/caddy-data" \
+        BEARNET_DOMAIN="${TEST_DOMAIN:-}" \
+        BEARNET_HTTPS_PORT="${TEST_HTTPS_PORT:-18443}" \
+        BEARNET_ADMIN_HTTPS_PORT="${TEST_ADMIN_HTTPS_PORT:-19443}" \
+        BEARNET_GATEWAY_ADDR="${TEST_GATEWAY_ADDR:-http://127.0.0.1:18081}" \
+        BEARNET_WEBSOCKET_PATH="${TEST_WEBSOCKET_PATH:-/private-relay}" \
+        BEARNET_DECOY_URL="${TEST_DECOY_URL:-$FIXTURE_URL}" \
+        BEARNET_ADMIN_PORT="${TEST_CONTROL_PORT:-18444}" \
+        BEARNET_BIND_ADDRESSES="${TEST_BIND_ADDRESSES:-0.0.0.0}" \
+        BEARNET_ACME_CA="${TEST_ACME_CA:-}" \
+        BEARNET_ACME_CA_ROOT="${TEST_ACME_CA_ROOT:-}" \
+        BEARNET_ACME_TIMEOUT="${TEST_ACME_TIMEOUT:-2}" \
+        bash "$TEST_SCRIPT"
+}
+
+create_previous_configuration() {
+    local directory=$1
+    TEST_DOMAIN=
+    TEST_HTTPS_PORT=18443
+    TEST_ADMIN_HTTPS_PORT=19443
+    TEST_ACME_CA=
+    TEST_ACME_CA_ROOT=
+    run_caddy_transaction "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    sha256sum "$directory/Caddyfile" "$directory/bearnet-self-signed.pem" \
+        "$directory/bearnet-self-signed.key" >"$BATS_TEST_TMPDIR/previous.sha256"
+}
+
+assert_previous_configuration() {
+    run sha256sum --check "$BATS_TEST_TMPDIR/previous.sha256"
+    [ "$status" -eq 0 ]
+}
+
+@test "domain gateway and admin rendering passes real caddy validate without claiming ACME success" {
+    local directory="$BATS_TEST_TMPDIR/domain"
+    TEST_DOMAIN=vpn.test
+    TEST_ADMIN_HTTPS_PORT=19443
+    render_fixture_environment "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    validate_fixture "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    [ ! -e "$directory/bearnet-self-signed.pem" ]
+}
+
+@test "self-signed production config serves gateway and admin over TLS but not open HTTP" {
+    local directory="$BATS_TEST_TMPDIR/live"
+    start_plaintext_fixture
+    TEST_DOMAIN=
+    TEST_HTTPS_PORT="$(free_port)"
+    TEST_ADMIN_HTTPS_PORT="$(free_port)"
+    TEST_CONTROL_PORT="$PLAINTEXT_PORT"
+    render_fixture_environment "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    validate_fixture "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+
+    env HOME="$BATS_TEST_TMPDIR/caddy-home" XDG_DATA_HOME="$BATS_TEST_TMPDIR/caddy-data" \
+        BEARNET_ADMIN_PORT="$TEST_CONTROL_PORT" SSL_CERT_FILE="$FIXTURE_CERT" \
+        caddy run --config "$directory/Caddyfile" >"$BATS_TEST_TMPDIR/caddy-run.log" 2>&1 &
+    TASK4_PIDS+=("$!")
+    local attempt
+    for attempt in {1..100}; do
+        if curl -q --noproxy '*' --silent --fail --cacert "$directory/bearnet-self-signed.pem" \
+            "https://localhost:$TEST_ADMIN_HTTPS_PORT/" >"$BATS_TEST_TMPDIR/admin-body" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    [ "$(<"$BATS_TEST_TMPDIR/admin-body")" = decoy-ok ]
+    run curl -q --noproxy '*' --silent --fail --cacert "$directory/bearnet-self-signed.pem" \
+        "https://localhost:$TEST_HTTPS_PORT/"
+    [ "$status" -eq 0 ]
+    [ "$output" = decoy-ok ]
+    run curl -q --noproxy '*' --silent --fail --max-time 2 \
+        "http://localhost:$TEST_ADMIN_HTTPS_PORT/"
+    [ "$status" -ne 0 ]
+}
+
+@test "transactional no-domain rendering preserves a stable real certificate fingerprint" {
+    local directory="$BATS_TEST_TMPDIR/transaction"
+    TEST_DOMAIN=
+    run_caddy_transaction "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    [[ $output =~ ^BEARNET_CERTIFICATE_SHA256=[0-9a-f]{64}$ ]]
+    local first=$output
+    local fingerprint=${output#*=}
+    run bash -c "openssl x509 -in '$directory/bearnet-self-signed.pem' -outform DER 2>/dev/null | openssl dgst -sha256 -hex | awk '{print \$NF}'"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$fingerprint" ]
+    validate_fixture "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+
+    run_caddy_transaction "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$first" ]
+}
+
+@test "real caddy validation failure preserves the previous working config and certificate" {
+    local directory="$BATS_TEST_TMPDIR/validation-rollback"
+    create_previous_configuration "$directory"
+    TEST_DOMAIN=vpn.test
+    TEST_ACME_CA_ROOT="$BATS_TEST_TMPDIR"
+    run_caddy_transaction "$directory/Caddyfile"
+    [ "$status" -ne 0 ]
+    assert_previous_configuration
+}
+
+@test "unreachable local ACME preserves the previous working config and certificate" {
+    local directory="$BATS_TEST_TMPDIR/acme-rollback"
+    create_previous_configuration "$directory"
+    TEST_DOMAIN=vpn.test
+    TEST_ACME_CA=https://127.0.0.1:1/directory
+    TEST_ACME_CA_ROOT="$FIXTURE_CERT"
+    TEST_ACME_TIMEOUT=2
+    run_caddy_transaction "$directory/Caddyfile"
+    [ "$status" -ne 0 ]
+    [[ $output =~ [А-Яа-я] ]]
+    assert_previous_configuration
+}
+
+@test "IPv4 IPv6 and dual-stack bind selections all pass real caddy validate" {
+    local binding
+    for binding in '0.0.0.0' '::' '0.0.0.0 ::'; do
+        local directory="$BATS_TEST_TMPDIR/bind-${binding//[ :]/_}"
+        TEST_DOMAIN=
+        TEST_BIND_ADDRESSES=$binding
+        TEST_ADMIN_HTTPS_PORT=19443
+        render_fixture_environment "$directory/Caddyfile"
+        [ "$status" -eq 0 ]
+        validate_fixture "$directory/Caddyfile"
+        [ "$status" -eq 0 ]
+    done
+}
+
+@test "rendered family-specific listeners do not claim the other family's occupied port" {
+    local family
+    for family in ipv4 ipv6; do
+        local other_family=ipv4
+        local binding=0.0.0.0
+        local url_host=127.0.0.1
+        if [[ $family == ipv4 ]]; then
+            other_family=ipv6
+        else
+            binding=::
+            url_host=localhost
+        fi
+        start_socket_holder "$other_family" tcp
+        local directory="$BATS_TEST_TMPDIR/live-$family"
+        TEST_DOMAIN=
+        TEST_HTTPS_PORT="$HELD_PORT"
+        TEST_ADMIN_HTTPS_PORT="$(free_port)"
+        TEST_BIND_ADDRESSES=$binding
+        render_fixture_environment "$directory/Caddyfile"
+        [ "$status" -eq 0 ]
+        env HOME="$BATS_TEST_TMPDIR/caddy-home" XDG_DATA_HOME="$BATS_TEST_TMPDIR/caddy-data" \
+            BEARNET_ADMIN_PORT=18444 SSL_CERT_FILE="$FIXTURE_CERT" \
+            caddy run --config "$directory/Caddyfile" \
+            >"$BATS_TEST_TMPDIR/caddy-$family.log" 2>&1 &
+        TASK4_PIDS+=("$!")
+        local attempt
+        for attempt in {1..60}; do
+            if [[ $family == ipv6 ]]; then
+                curl -q --noproxy '*' --silent --fail --cacert "$directory/bearnet-self-signed.pem" \
+                    --resolve "localhost:$TEST_HTTPS_PORT:[::1]" \
+                    "https://localhost:$TEST_HTTPS_PORT/" >"$BATS_TEST_TMPDIR/$family-body" 2>/dev/null || true
+            else
+                curl -q --noproxy '*' --silent --fail --cacert "$directory/bearnet-self-signed.pem" \
+                    "https://127.0.0.1:$TEST_HTTPS_PORT/" >"$BATS_TEST_TMPDIR/$family-body" 2>/dev/null || true
+            fi
+            [[ -s $BATS_TEST_TMPDIR/$family-body ]] && break
+            sleep 0.05
+        done
+        [ "$(<"$BATS_TEST_TMPDIR/$family-body")" = decoy-ok ]
+        kill "${TASK4_PIDS[-1]}" 2>/dev/null || true
+        wait "${TASK4_PIDS[-1]}" 2>/dev/null || true
+    done
+}
+
+@test "renderer rejects shell and Caddy injection without executing it" {
+    local directory="$BATS_TEST_TMPDIR/injection"
+    TEST_DOMAIN="vpn.test;touch $BATS_TEST_TMPDIR/caddy-pwned"
+    render_fixture_environment "$directory/Caddyfile"
+    [ "$status" -ne 0 ]
+    [ ! -e "$BATS_TEST_TMPDIR/caddy-pwned" ]
+
+    TEST_DOMAIN=
+    TEST_WEBSOCKET_PATH='/private" { respond 200 }'
+    render_fixture_environment "$directory/Caddyfile"
+    [ "$status" -ne 0 ]
+    [[ $output != *"respond 200"* ]]
+}
