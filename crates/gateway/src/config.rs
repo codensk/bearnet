@@ -96,7 +96,7 @@ fn open_static_file(path: &Path) -> Result<fs::File, ConfigError> {
 
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| ConfigError::Io)?;
     let metadata = file.metadata().map_err(|_| ConfigError::Io)?;

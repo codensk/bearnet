@@ -83,7 +83,7 @@ async fn read_snapshot(path: &Path) -> Result<Vec<u8>, RuntimeReloadError> {
 async fn open_snapshot(path: &Path) -> Result<tokio::fs::File, RuntimeReloadError> {
     tokio::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .await
         .map_err(RuntimeReloadError::Io)

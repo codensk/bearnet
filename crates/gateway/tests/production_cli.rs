@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -82,7 +82,32 @@ impl ManagedChild {
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("gateway did not stop after SIG{signal}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn expect_fifo_rejection(mut self, expected_error: &str) {
+        let mut child = self.child.take().unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_with_output().unwrap();
+                assert!(!output.status.success());
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    stderr.contains(expected_error),
+                    "unexpected FIFO rejection error: {stderr}"
+                );
+                assert!(stderr.len() <= 512);
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("gateway blocked instead of rejecting a FIFO");
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -101,6 +126,17 @@ impl Drop for ManagedChild {
 fn write_private(path: &Path, contents: &[u8]) {
     fs::write(path, contents).unwrap();
     let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+fn make_fifo(path: &Path) {
+    assert!(fs::symlink_metadata(path).is_err());
+    let status = Command::new("mkfifo").arg("--").arg(path).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+    let metadata = fs::symlink_metadata(path).unwrap();
+    assert!(metadata.file_type().is_fifo(), "fixture is not a FIFO");
+    let mut permissions = metadata.permissions();
     permissions.set_mode(0o600);
     fs::set_permissions(path, permissions).unwrap();
 }
@@ -279,4 +315,54 @@ fn startup_bind_failure_is_nonzero_and_concise() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("gateway I/O failed"), "unexpected error: {stderr}");
     assert!(stderr.len() <= 512);
+}
+
+#[test]
+fn fifo_static_config_is_rejected_without_blocking() {
+    let directory = Directory::new();
+    let config_path = directory.0.join("gateway.toml");
+    let runtime_path = directory.0.join("runtime.json");
+    write_private(&runtime_path, br#"{"revision":0,"profiles":[]}"#);
+    make_fifo(&config_path);
+
+    ManagedChild::spawn(&config_path).expect_fifo_rejection("configuration");
+}
+
+#[test]
+fn fifo_initial_runtime_is_rejected_without_blocking() {
+    let directory = Directory::new();
+    let config_path = directory.0.join("gateway.toml");
+    let runtime_path = directory.0.join("runtime.json");
+    let address = unused_address();
+    write_config(&config_path, &runtime_path, address, true);
+    make_fifo(&runtime_path);
+
+    ManagedChild::spawn(&config_path).expect_fifo_rejection("runtime snapshot");
+}
+
+#[test]
+fn fifo_runtime_reload_does_not_block_sigterm() {
+    let directory = Directory::new();
+    let config_path = directory.0.join("gateway.toml");
+    let runtime_path = directory.0.join("runtime.json");
+    let address = unused_address();
+    write_config(&config_path, &runtime_path, address, true);
+    write_private(&runtime_path, br#"{"revision":0,"profiles":[]}"#);
+
+    let mut child = ManagedChild::spawn(&config_path);
+    child.wait_until_ready(address);
+    let fifo = directory.0.join("runtime.fifo");
+    make_fifo(&fifo);
+    fs::rename(fifo, &runtime_path).unwrap();
+    assert!(fs::symlink_metadata(&runtime_path)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    thread::sleep(Duration::from_millis(300));
+
+    let output = child.signal_and_wait("TERM");
+    assert!(
+        output.status.success(),
+        "SIGTERM was blocked by a FIFO runtime reload"
+    );
 }
