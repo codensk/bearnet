@@ -513,6 +513,67 @@ EOF
     [ -z "$(compgen -G "$CASE/public/.bearnet-publish.*" || true)" ]
 }
 
+test_repeated_publish_preserves_the_existing_working_release() {
+    new_case repeated-existing-release
+    make_release_artifacts "$CASE/artifacts"
+    sign_release 1.2.3 "$CASE/artifacts" "$CASE/staging"
+    publish_release "$CASE/staging" "$CASE/public"
+    local before
+    before=$(sha256sum "$CASE/public/current/manifest.json" | awk '{print $1}')
+    set +e
+    publish_release "$CASE/staging" "$CASE/public" > "$CASE/repeated.log" 2>&1
+    local status=$?
+    set -e
+    [ "$status" -ne 0 ]
+    [ "$(readlink "$CASE/public/current")" = "releases/1.2.3" ]
+    [ "$(sha256sum "$CASE/public/current/manifest.json" | awk '{print $1}')" = "$before" ]
+    assert_public_allowlist "$CASE/public"
+}
+
+test_concurrent_publish_late_cleanup_cannot_remove_the_winner() {
+    new_case concurrent-existing-release
+    make_release_artifacts "$CASE/artifacts"
+    sign_release 1.2.3 "$CASE/artifacts" "$CASE/staging"
+    mkdir "$CASE/fake-bin" "$CASE/race"
+    cat > "$CASE/fake-bin/mv" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+destination=${!#}
+if [ "$destination" = "$PUBLIC_ROOT/releases/1.2.3" ] && [ "$PUBLISH_ROLE" = loser ]; then
+    : > "$RACE_DIR/loser-at-rename"
+    for _ in {1..500}; do
+        [ -e "$RACE_DIR/winner-complete" ] && break
+        sleep 0.01
+    done
+    [ -e "$RACE_DIR/winner-complete" ]
+fi
+exec "$REAL_MV" "$@"
+EOF
+    chmod 755 "$CASE/fake-bin/mv"
+    export REAL_MV
+    REAL_MV=$(command -v mv)
+    export PUBLIC_ROOT="$CASE/public" RACE_DIR="$CASE/race"
+    export PATH="$CASE/fake-bin:$PATH"
+    PUBLISH_ROLE=loser publish_release "$CASE/staging" "$CASE/public" > "$CASE/loser.log" 2>&1 &
+    local loser_pid=$!
+    for _ in {1..500}; do
+        [ -e "$CASE/race/loser-at-rename" ] && break
+        sleep 0.01
+    done
+    [ -e "$CASE/race/loser-at-rename" ]
+    PUBLISH_ROLE=winner publish_release "$CASE/staging" "$CASE/public"
+    : > "$CASE/race/winner-complete"
+    set +e
+    wait "$loser_pid"
+    local loser_status=$?
+    set -e
+    [ "$loser_status" -ne 0 ]
+    [ "$(readlink "$CASE/public/current")" = "releases/1.2.3" ]
+    [ -e "$CASE/public/current/manifest.json" ]
+    [ "$(cat "$CASE/public/current/bearnet-linux-x86_64.tar.gz")" = "linux-x86_64-one" ]
+    assert_public_allowlist "$CASE/public"
+}
+
 test_publish_requires_explicit_dry_run_and_upload_token_contract() {
     new_case publish-contract
     make_release_artifacts "$CASE/artifacts"
@@ -597,6 +658,8 @@ run_test private-files-rejected test_publish_rejects_private_and_unrelated_stagi
 run_test tampered-checksums test_tampered_checksums_cannot_publish_a_modified_macos_artifact
 run_test interrupted-publish test_interrupted_publish_never_switches_current_to_partial_release
 run_test commit-point-signal test_signal_at_current_switch_cannot_leave_a_dangling_release
+run_test repeated-existing-release test_repeated_publish_preserves_the_existing_working_release
+run_test concurrent-existing-release test_concurrent_publish_late_cleanup_cannot_remove_the_winner
 run_test publish-contract test_publish_requires_explicit_dry_run_and_upload_token_contract
 run_test public-installer-fail-closed test_public_installer_fails_closed_while_unprovisioned
 

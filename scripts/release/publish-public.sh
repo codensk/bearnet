@@ -9,6 +9,7 @@ source "$PROJECT_ROOT/installer/lib/verify.sh"
 WORK=''
 GNUPG_WORK=''
 FINAL_RELEASE=''
+RELEASE_INSTALLED=0
 PUBLISHED=0
 
 cleanup() {
@@ -20,7 +21,7 @@ cleanup() {
     if [[ -n $WORK && -d $WORK && ! -L $WORK ]]; then
         rm -rf -- "$WORK"
     fi
-    if [[ $PUBLISHED -eq 0 && -n $FINAL_RELEASE && -d $FINAL_RELEASE && ! -L $FINAL_RELEASE ]]; then
+    if [[ $RELEASE_INSTALLED -eq 1 && $PUBLISHED -eq 0 && -n $FINAL_RELEASE && -d $FINAL_RELEASE && ! -L $FINAL_RELEASE ]]; then
         rm -rf -- "$FINAL_RELEASE"
     fi
     return "$status"
@@ -277,6 +278,7 @@ PY
     fi
 
     mv -T -- "$WORK/release" "$FINAL_RELEASE"
+    RELEASE_INSTALLED=1
     ln -s "releases/$version" "$WORK/current"
     trap 'interrupted=129' HUP
     trap 'interrupted=130' INT

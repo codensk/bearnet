@@ -210,10 +210,14 @@ preserve_working_artifact() {
   printf 'known-good-working-installation\n' > "$TEST_DEST/$X86_NAME"
 }
 
-assert_no_download_temporary_files() {
+assert_no_download_temporary_files_under() {
   local entries
-  entries=$(compgen -G "$TEST_DEST/.bearnet-download.*" || true)
+  entries=$(compgen -G "$1/.bearnet-download.*" || true)
   [ -z "$entries" ]
+}
+
+assert_no_download_temporary_files() {
+  assert_no_download_temporary_files_under "$TEST_DEST"
 }
 
 assert_download_failure() {
@@ -418,6 +422,76 @@ PY
   assert_no_download_temporary_files
 }
 
+@test "canonical destination validation rejects parent traversal to root explicitly" {
+  TEST_DEST="/tmp/.."
+  run_download
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"канон"* || "$output" == *"canonical"* ]]
+}
+
+@test "an ancestor symlink is rejected before any download or target write" {
+  local root="$BATS_TEST_TMPDIR/ancestor-validation"
+  local actual="$root/actual"
+  local target="$root/target"
+  mkdir -p "$actual/destination" "$target/destination"
+  printf 'actual-must-not-change\n' > "$actual/destination/$X86_NAME"
+  printf 'target-must-not-change\n' > "$target/destination/$X86_NAME"
+  ln -s "$actual" "$root/linked-ancestor"
+  TEST_DEST="$root/linked-ancestor/destination"
+  run_download
+  [ "$status" -ne 0 ]
+  [ "$(cat "$actual/destination/$X86_NAME")" = "actual-must-not-change" ]
+  [ "$(cat "$target/destination/$X86_NAME")" = "target-must-not-change" ]
+  assert_no_download_temporary_files_under "$actual/destination"
+  assert_no_download_temporary_files_under "$target/destination"
+}
+
+@test "coordinated ancestor substitution cannot redirect downloads cleanup or final rename" {
+  local root="$BATS_TEST_TMPDIR/ancestor-race"
+  local wrapper="$BATS_TEST_TMPDIR/curl-ancestor-race"
+  mkdir -p "$root/ancestor/destination" "$root/target/destination" "$wrapper"
+  printf 'known-good-original\n' > "$root/ancestor/destination/$X86_NAME"
+  printf 'target-must-not-change\n' > "$root/target/destination/$X86_NAME"
+  cat > "$wrapper/curl" <<'EOF'
+#!/usr/bin/env bash
+artifact=0
+for argument in "$@"; do
+  case $argument in
+    *bearnet-linux-x86_64.tar.gz) artifact=1 ;;
+  esac
+done
+if [ "$artifact" -eq 1 ]; then
+  work=$(compgen -G "$ATTACK_ANCESTOR/destination/.bearnet-download.*")
+  [ -n "$work" ]
+  cp -R -- "$work" "$ATTACK_TARGET/destination/"
+  target_work="$ATTACK_TARGET/destination/$(basename "$work")"
+  printf 'target-cleanup-must-not-run\n' > "$target_work/cleanup-sentinel"
+  printf '%s' "$target_work" > "$ATTACK_TARGET_WORK_FILE"
+  mv -- "$ATTACK_ANCESTOR" "$ATTACK_MOVED"
+  ln -s "$ATTACK_TARGET" "$ATTACK_ANCESTOR"
+  : > "$ATTACK_MARKER"
+fi
+exec "$REAL_CURL" "$@"
+EOF
+  chmod 755 "$wrapper/curl"
+  export REAL_CURL
+  REAL_CURL=$(command -v curl)
+  export ATTACK_ANCESTOR="$root/ancestor"
+  export ATTACK_TARGET="$root/target"
+  export ATTACK_MOVED="$root/ancestor-moved"
+  export ATTACK_MARKER="$root/substitution-complete"
+  export ATTACK_TARGET_WORK_FILE="$root/target-work-path"
+  export PATH="$wrapper:$PATH"
+  TEST_DEST="$root/ancestor/destination"
+  run_download
+  [ "$status" -ne 0 ]
+  [ -e "$ATTACK_MARKER" ]
+  [ "$(cat "$root/target/destination/$X86_NAME")" = "target-must-not-change" ]
+  [ "$(cat "$root/ancestor-moved/destination/$X86_NAME")" = "known-good-original" ]
+  [ "$(cat "$(cat "$ATTACK_TARGET_WORK_FILE")/cleanup-sentinel")" = "target-cleanup-must-not-run" ]
+  assert_no_download_temporary_files_under "$root/ancestor-moved/destination"
+}
+
 @test "verification and parsing use the same protected manifest snapshot" {
   local attack_dir="$BATS_TEST_TMPDIR/attack"
   local wrapper="$BATS_TEST_TMPDIR/wrapper"
@@ -485,7 +559,11 @@ for argument in "$@"; do
   previous=$argument
 done
 if [ "$artifact" -eq 1 ]; then
-  printf 'partial-unverified-data\n' > "$output"
+  if [ "$output" = "-" ]; then
+    printf 'partial-unverified-data\n'
+  else
+    printf 'partial-unverified-data\n' > "$output"
+  fi
   kill -TERM "$PPID"
   exit 0
 fi
