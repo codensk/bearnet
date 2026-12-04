@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# shellcheck disable=SC2016,SC2030,SC2031
 
 load test_helper
 
@@ -163,6 +164,9 @@ apt-get() {
     fi
     printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/apt-args"
 }
+install_caddy() {
+    printf '%s\n' caddy >> "$BATS_TEST_TMPDIR/caddy-calls"
+}
 install_packages
 install_packages
 SCRIPT
@@ -170,11 +174,95 @@ SCRIPT
     [ "$status" -eq 0 ]
     printf '%s\n' \
         update \
-        'install -y --no-install-recommends ca-certificates curl gpgv iproute2 nftables' \
+        'install -y --no-install-recommends ca-certificates curl gpg gpgv iproute2 nftables openssl python3' \
         update \
-        'install -y --no-install-recommends ca-certificates curl gpgv iproute2 nftables' \
+        'install -y --no-install-recommends ca-certificates curl gpg gpgv iproute2 nftables openssl python3' \
         > "$BATS_TEST_TMPDIR/expected-apt"
     assert_file_equals "$BATS_TEST_TMPDIR/expected-apt" "$BATS_TEST_TMPDIR/apt-args"
+    printf 'caddy\ncaddy\n' > "$BATS_TEST_TMPDIR/expected-caddy"
+    assert_file_equals "$BATS_TEST_TMPDIR/expected-caddy" "$BATS_TEST_TMPDIR/caddy-calls"
+}
+
+@test "Caddy uses an authenticated pinned supervised apt source idempotently" {
+    make_preflight_script <<'SCRIPT'
+export BEARNET_CADDY_KEYRING_PATH="$BATS_TEST_TMPDIR/keyrings/caddy-stable-archive-keyring.gpg"
+export BEARNET_CADDY_SOURCE_PATH="$BATS_TEST_TMPDIR/sources/caddy-stable.list"
+curl() {
+    local output=''
+    local previous=''
+    printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/caddy-curl-args"
+    for argument in "$@"; do
+        if [[ $previous == --output ]]; then
+            output=$argument
+        fi
+        previous=$argument
+    done
+    [[ -n $output ]] || return 98
+    printf 'armored-caddy-key\n' > "$output"
+}
+gpg() {
+    local output=''
+    local previous=''
+    for argument in "$@"; do
+        if [[ $previous == --output ]]; then
+            output=$argument
+        fi
+        previous=$argument
+    done
+    [[ -n $output ]] || return 97
+    printf 'dearmored-caddy-key\n' > "$output"
+}
+apt-get() {
+    if [[ ${DEBIAN_FRONTEND-} != noninteractive ]]; then
+        return 99
+    fi
+    printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/caddy-apt-args"
+}
+install_caddy
+install_caddy
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/keyrings/caddy-stable-archive-keyring.gpg")" = "dearmored-caddy-key" ]
+    [ "$(cat "$BATS_TEST_TMPDIR/sources/caddy-stable.list")" = "deb [signed-by=$BATS_TEST_TMPDIR/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" ]
+    printf '%s\n' \
+        update \
+        'install -y --no-install-recommends caddy=2.10.2' \
+        update \
+        'install -y --no-install-recommends caddy=2.10.2' \
+        > "$BATS_TEST_TMPDIR/expected-caddy-apt"
+    assert_file_equals "$BATS_TEST_TMPDIR/expected-caddy-apt" "$BATS_TEST_TMPDIR/caddy-apt-args"
+    assert_file_contains "$BATS_TEST_TMPDIR/caddy-curl-args" --fail
+    assert_file_contains "$BATS_TEST_TMPDIR/caddy-curl-args" --connect-timeout
+    assert_file_contains "$BATS_TEST_TMPDIR/caddy-curl-args" --max-time
+    assert_file_contains "$BATS_TEST_TMPDIR/caddy-curl-args" https://dl.cloudsmith.io/public/caddy/stable/gpg.key
+    assert_file_not_contains "$BATS_TEST_TMPDIR/caddy-curl-args" --insecure
+}
+
+@test "Caddy source download failure preserves existing source and key before apt runs" {
+    make_preflight_script <<'SCRIPT'
+export BEARNET_CADDY_KEYRING_PATH="$BATS_TEST_TMPDIR/keyrings/caddy-stable-archive-keyring.gpg"
+export BEARNET_CADDY_SOURCE_PATH="$BATS_TEST_TMPDIR/sources/caddy-stable.list"
+mkdir -p "$(dirname "$BEARNET_CADDY_KEYRING_PATH")" "$(dirname "$BEARNET_CADDY_SOURCE_PATH")"
+printf 'existing-key\n' > "$BEARNET_CADDY_KEYRING_PATH"
+printf 'existing-source\n' > "$BEARNET_CADDY_SOURCE_PATH"
+curl() { return 28; }
+apt-get() { printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/unexpected-caddy-apt"; }
+install_caddy
+SCRIPT
+    run_script
+    [ "$status" -eq 22 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/keyrings/caddy-stable-archive-keyring.gpg")" = "existing-key" ]
+    [ "$(cat "$BATS_TEST_TMPDIR/sources/caddy-stable.list")" = "existing-source" ]
+    [ ! -e "$BATS_TEST_TMPDIR/unexpected-caddy-apt" ]
+}
+
+@test "Caddy setup does not accept arbitrary package or repository arguments" {
+    make_preflight_script <<'SCRIPT'
+install_caddy caddy=latest
+SCRIPT
+    run_script
+    [ "$status" -eq 2 ]
 }
 
 @test "apt metadata failure returns status 22 before installing packages" {

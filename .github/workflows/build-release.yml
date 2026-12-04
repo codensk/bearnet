@@ -1,0 +1,136 @@
+name: Build signed beta artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic release version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Build and package native Linux artifacts
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          scripts/release/build-binaries.sh \
+            --version "${{ inputs.version }}" \
+            --platform "linux-${{ matrix.arch }}" \
+            --output "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/bearnet-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  macos-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-13
+          - arch: arm64
+            runner: macos-14
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Build native macOS components
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          scripts/release/build-binaries.sh \
+            --version "${{ inputs.version }}" \
+            --platform "macos-${{ matrix.arch }}" \
+            --output "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-native-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/macos-${{ matrix.arch }}/
+          if-no-files-found: error
+
+  macos-universal:
+    needs: macos-native
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-native-x86_64
+          path: ${{ runner.temp }}/macos-x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-native-arm64
+          path: ${{ runner.temp }}/macos-arm64
+      - name: Package universal macOS archive separately from the Linux manifest
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          scripts/release/build-binaries.sh \
+            --version "${{ inputs.version }}" \
+            --platform macos-universal \
+            --x86_64-dir "$RUNNER_TEMP/macos-x86_64" \
+            --arm64-dir "$RUNNER_TEMP/macos-arm64" \
+            --output "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: ${{ runner.temp }}/release/bearnet-macos-universal.tar.gz
+          if-no-files-found: error
+
+  sign-and-stage:
+    needs: [linux, macos-universal]
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_UPLOAD_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
+      RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+      RELEASE_SIGNING_PASSPHRASE: ${{ secrets.RELEASE_SIGNING_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: ${{ runner.temp }}/artifacts
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-universal
+          path: ${{ runner.temp }}/artifacts
+      - name: Use the source revision timestamp for reproducible metadata
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Sign Linux manifest and all-public-file checksums
+        run: |
+          scripts/release/sign-manifest.sh \
+            --version "${{ inputs.version }}" \
+            --artifacts "$RUNNER_TEMP/artifacts" \
+            --output "$RUNNER_TEMP/private-staging"
+      - name: Verify and prepare a local fake public tree only
+        run: |
+          scripts/release/publish-public.sh \
+            --dry-run \
+            --staging "$RUNNER_TEMP/private-staging" \
+            --public-root "$RUNNER_TEMP/public-dry-run"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: signed-beta-${{ inputs.version }}
+          path: ${{ runner.temp }}/private-staging/
+          if-no-files-found: error
