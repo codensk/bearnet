@@ -1,0 +1,5 @@
+PRETTY_NAME="Example Linux 1"
+NAME="Example Linux"
+VERSION_ID="1"
+ID=examplelinux
+HOME_URL="https://example.invalid/"
