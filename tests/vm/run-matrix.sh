@@ -44,7 +44,16 @@ report_parent=${BEARNET_VM_REPORT_ROOT:-"$ROOT/.superpowers/sdd/2026-11-30-bearn
 mkdir -p -- "$report_parent"
 report=$(mktemp -d "$report_parent/matrix.XXXXXXXX")
 printf 'VM_REPORT=%s\n' "$report" >&2
-printf 'target\tcheck\tresult\tevidence\n' >"$report/results.tsv"
+{
+    printf 'target\tcheck\tresult\tevidence\n'
+    for target in "${targets[@]}"; do
+        for scenario in "${scenarios[@]}"; do
+            while IFS= read -r check; do
+                printf '%s\t%s\tUNVERIFIED\tnot-run\n' "$target" "$check"
+            done < <(matrix_checks "$scenario")
+        done
+    done
+} >"$report/results.tsv"
 ready=1
 reason=
 runner="$ROOT/tests/vm/run-single.sh"
@@ -94,11 +103,17 @@ for target in "${targets[@]}"; do
             esac
             evidence="${target//\//-}/$scenario.log"
         fi
+        checks=$(matrix_checks "$scenario")
+        awk -F '\t' -v target="$target" -v checks="${checks//$'\n'/ }" -v result="$result" -v evidence="$evidence" '
+            BEGIN { OFS = FS; split(checks, labels, " "); for (i in labels) selected[labels[i]] = 1 }
+            $1 == target && ($2 in selected) { $3 = result; $4 = evidence }
+            { print }
+        ' "$report/results.tsv" >"$report/results.next.tsv"
+        mv -f "$report/results.next.tsv" "$report/results.tsv"
         while IFS= read -r check; do
             printf '%s\t%s\t%s\t%s\n' "$target" "$check" "$result" "$evidence"
-        done < <(matrix_checks "$scenario")
+        done <<<"$checks"
     done
-done | tee -a "$report/results.tsv"
-# The report is the source of truth even when the loop runs in a pipeline subshell.
+done
 if grep -q $'\tFAIL\t' "$report/results.tsv"; then exit 1; fi
 if grep -q $'\tUNVERIFIED\t' "$report/results.tsv"; then exit 22; fi
