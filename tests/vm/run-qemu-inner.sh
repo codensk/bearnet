@@ -6,6 +6,11 @@ SCENARIO=${BEARNET_VM_SCENARIO:-fresh-install}
 TARGET=${BEARNET_VM_TARGET:-debian-13/x86_64}
 ARCH=${TARGET##*/}
 case "$ARCH" in x86_64) SERIAL=ttyS0 ;; arm64) SERIAL=ttyAMA0 ;; *) exit 2 ;; esac
+INSTALL_BUDGET=480
+if [[ $TARGET == ubuntu-26.04/arm64 ]]; then
+    # needrestart scans installed kernels after APT, which is slow under ARM TCG.
+    INSTALL_BUDGET=1080
+fi
 case "$SCENARIO" in
     fresh-install|update-rollback|fresh-no-domain|fresh-domain|acme-retry|port-conflict|ipv6-only|restore) ;;
     *) exit 2 ;;
@@ -118,6 +123,7 @@ ExecStartPre=/bin/mount -o ro /dev/disk/by-label/BEARNET /mnt/bearnet
 Environment=BEARNET_VM_SCENARIO=@SCENARIO@
 Environment=BEARNET_VM_TARGET=@TARGET@
 Environment=BEARNET_VM_FIXTURE_HOST=@FIXTURE_HOST@
+Environment=VM_INSTALL_BUDGET=@INSTALL_BUDGET@
 Environment=PYTHONPATH=/mnt/bearnet/tests/vm/python
 ExecStart=/bin/bash /mnt/bearnet/tests/vm/fresh-install-guest.sh
 ExecStopPost=/bin/sh -c 'if [ -f /var/lib/bearnet-vm/reboot-required ]; then /bin/systemctl reboot; else /bin/systemctl poweroff; fi'
@@ -132,7 +138,9 @@ EOF
 fixture_address=8.8.8.8/32
 if [[ $SCENARIO == ipv6-only ]]; then fixture_address=2606:4700:4700::1111/128; fi
 sed -i "s|@FIXTURE_ADDRESS@|$fixture_address|" "$WORK/vm-fixture-address.service"
-sed -i -e "s|@SCENARIO@|$SCENARIO|" -e "s|@TARGET@|$TARGET|"     -e "s|@FIXTURE_HOST@|$FIXTURE_HOST|" -e "s|/dev/ttyS0|/dev/$SERIAL|" "$WORK/vm-test.service"
+sed -i -e "s|@SCENARIO@|$SCENARIO|" -e "s|@TARGET@|$TARGET|" \
+    -e "s|@FIXTURE_HOST@|$FIXTURE_HOST|" -e "s|@INSTALL_BUDGET@|$INSTALL_BUDGET|" \
+    -e "s|/dev/ttyS0|/dev/$SERIAL|" "$WORK/vm-test.service"
 python3 - "$WORK" "$SERIAL" <<'PY'
 import base64
 import json
