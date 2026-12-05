@@ -145,7 +145,8 @@ main() {
     if [[ -f $artifacts/bearnet-macos-universal.tar.gz ]]; then
         cp -- "$artifacts/bearnet-macos-universal.tar.gz" "$public/bearnet-macos-universal.tar.gz"
     fi
-    cp -- "$PROJECT_ROOT/release-public/install.sh" "$public/install.sh"
+    python3 "$PROJECT_ROOT/scripts/release/embed-installer.py" \
+        "$version" "$fingerprint" "$public/install.sh"
     cp -- "$PROJECT_ROOT/release-public/README.md" "$public/README.md"
     chmod 755 "$public/install.sh"
     chmod 644 "$public/README.md" "$public"/*.tar.gz

@@ -157,7 +157,7 @@ class Downloader:
             with os.fdopen(descriptor, "wb", closefd=True) as output:
                 result = subprocess.run(
                     [
-                        "curl", "-q", "--silent", "--fail",
+                        "curl", "-q", "--silent", "--fail", "--location", "--max-redirs", "4",
                         "--proto", "=https", "--proto-redir", "=https",
                         "--connect-timeout", "5", "--max-time", "60",
                         "--speed-limit", "1", "--speed-time", "30",

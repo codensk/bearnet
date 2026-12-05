@@ -4,11 +4,17 @@ import hmac
 import http.client
 import json
 import os
+import pty
 import secrets
+import select
+import signal
 import subprocess
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
 import uuid
 from http.cookies import SimpleCookie
 
@@ -96,21 +102,53 @@ def login(session):
     return session
 
 
+def confirm_with_bearnetctl(password, totp_secret):
+    command = "/usr/local/sbin/bearnetctl"
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execl(command, command, "confirm-bootstrap")
+    prompts = [
+        ("Новый пароль администратора: ", lambda: password),
+        ("Повторите новый пароль: ", lambda: password),
+        ("Код TOTP из приложения: ", lambda: totp(totp_secret)),
+    ]
+    output = bytearray()
+    passed = False
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if not select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]:
+                break
+            try:
+                data = os.read(terminal, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            output.extend(data)
+            if prompts and prompts[0][0].encode() in output:
+                _, value = prompts.pop(0)
+                os.write(terminal, (value() + "\n").encode())
+                output.clear()
+            if not prompts and "Администратор настроен".encode() in output:
+                passed = True
+        if not passed:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    finally:
+        os.close(terminal)
+        _, status = os.waitpid(pid, 0)
+    if prompts or not passed or status:
+        raise RuntimeError("bearnetctl failed to confirm the first administrator")
+
+
 def bootstrap():
     with open("/root/bearnet-bootstrap", encoding="utf-8") as stream:
         initial = json.load(stream)
     new_password = secrets.token_urlsafe(32)
-    request(
-        "POST",
-        "/api/v1/auth/bootstrap/confirm",
-        {
-            "bootstrap_token": initial["bootstrap_token"],
-            "password": initial["password"],
-            "new_password": new_password,
-            "totp": totp(initial["totp_secret"]),
-        },
-        204,
-    )
+    confirm_with_bearnetctl(new_password, initial["totp_secret"])
     session = {
         "password": new_password,
         "totp_secret": initial["totp_secret"],
@@ -122,7 +160,7 @@ def bootstrap():
 def issue():
     with open(SESSION_PATH, encoding="utf-8") as stream:
         session = json.load(stream)
-    quota = 16_777_216 if os.environ.get("BEARNET_VM_SCENARIO") == "update-rollback" else None
+    quota = 16_777_216 if os.environ.get("BEARNET_VM_SCENARIO") in ("update-rollback", "restore") else None
     user, _ = request(
         "POST",
         "/api/v1/users",

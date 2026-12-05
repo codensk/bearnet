@@ -2,6 +2,18 @@
 
 BearNet releases remain **beta and unaudited**. Public installation is currently unavailable: the production release URL and trusted signing fingerprint have not been provisioned. `install.sh` intentionally fails closed and does not download or execute artifacts in this state.
 
+## Linux installation
+
+Once the public channel opens, run the bootstrap from an interactive Linux SSH session:
+
+```sh
+bash -o pipefail -c 'curl -fsSL --proto "=https" --proto-redir "=https" https://raw.githubusercontent.com/codensk/bearnet-releases/main/install.sh | sudo bash'
+```
+
+The published entry point must be generated for the signed release with the pinned production fingerprint and public URL. It keeps the terminal available for installer questions and verifies the signed Linux manifest before any binary runs. The installer asks for the VPN and admin ports, public IP addresses, optional domain and an HTTPS decoy URL. Without a domain, compare the entire SHA-256 certificate fingerprint displayed in SSH with the certificate presented by the panel before logging in.
+
+Only OS and architecture pairs that passed the complete clean-VM matrix can be marked supported.
+
 ## Public/private boundary
 
 A release staging directory may contain only:
@@ -18,4 +30,4 @@ Cargo configuration, Rust/private source, private profiles, CI logs, upload toke
 
 `publish-public.sh --dry-run` creates only a local fake release tree. It does not create a repository, upload artifacts, or publish a release. A previous `current` symlink remains unchanged if staging, verification, copying, or finalization fails.
 
-Native ARM, native macOS, public ACME, real GitHub-hosted CI, and clean-host OS/version support are not established by local fixtures. They require the corresponding real runners and clean-system tests after repository and trust provisioning.
+Release engineering stages files locally. Public availability depends on the public repository, production keys and a published, verified release.

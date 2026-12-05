@@ -303,6 +303,7 @@ prepare_static_control_config() (
     if [[ -z $domain ]]; then
         domain=$public_host
     else
+        domain=${domain,,}
         public_url_host=$domain
     fi
     local panel_url="https://$public_url_host:$admin_port"
@@ -544,9 +545,11 @@ install_production() (
     "$BEARNET_INSTALL_ROOT/bin/bearnet-control" --render-install
     apply_firewall
     activate_bearnet_services
-    bootstrap_admin
     configure_verification
-    verify_install
+    verify_install_services
+    configure_bootstrap_endpoint
+    bootstrap_admin
+    verify_install_bootstrap
     install_transaction_commit
     trap - ERR INT TERM
 )

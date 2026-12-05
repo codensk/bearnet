@@ -69,14 +69,16 @@ activate_bearnet_services() {
     [[ $FAIL_POINT != activation ]] || fail_stage
     "$BEARNET_SYSTEMCTL_BIN" enable --now bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service
 }
+configure_bootstrap_endpoint() { :; }
 bootstrap_admin() {
     [[ $FAIL_POINT != bootstrap ]] || fail_stage
     printf 'new-bootstrap\n' >"$BEARNET_BOOTSTRAP_PATH"
 }
 configure_verification() { :; }
-verify_install() {
+verify_install_services() {
     [[ $FAIL_POINT != verification ]] || fail_stage
 }
+verify_install_bootstrap() { :; }
 install_production "$NEW_ARCHIVE" 0.2.0
 SCRIPT
 }

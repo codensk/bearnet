@@ -2,6 +2,10 @@
 	log {
 		output discard
 	}
+	@local_bootstrap path /api/v1/auth/bootstrap/*
+	handle @local_bootstrap {
+		respond 404
+	}
 	handle {
 		reverse_proxy http://127.0.0.1:{$BEARNET_ADMIN_PORT:8443} {
 			lb_retries 0

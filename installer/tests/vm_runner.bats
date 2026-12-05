@@ -546,3 +546,64 @@ SH
     run_script
     [ "$status" -ne 0 ]
 }
+
+@test "VM matrix preflight records every required check without claiming a PASS" {
+    local matrix="$BATS_TEST_DIRNAME/../../tests/vm/run-matrix.sh"
+    export BEARNET_VM_REPORT_ROOT="$BATS_TEST_TMPDIR/reports"
+    run "$matrix" --preflight
+    [ "$status" -eq 22 ]
+    local reports=("$BEARNET_VM_REPORT_ROOT"/matrix.*/results.tsv)
+    [ "${#reports[@]}" -eq 1 ]
+    python3 - "${reports[0]}" <<'PY'
+import csv
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    rows = list(csv.DictReader(stream, delimiter="\t"))
+targets = {
+    f"{os_version}/{arch}"
+    for os_version in ("ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04", "debian-13")
+    for arch in ("x86_64", "arm64")
+}
+checks = set("fresh-install rerun no-domain reboot fresh-domain dns-correction acme-retry port-conflict ipv6-only update rollback restore".split())
+assert {(row["target"], row["check"]) for row in rows} == {(t, c) for t in targets for c in checks}
+assert len(rows) == len(targets) * len(checks)
+assert all(row["result"] == "UNVERIFIED" for row in rows)
+PY
+
+    run "$matrix" --preflight --target debian-13/arm64 --target debian-13/arm64
+    [ "$status" -eq 2 ]
+    run "$matrix" --preflight --target ubuntu-20.04/x86_64
+    [ "$status" -eq 2 ]
+}
+
+@test "VM matrix never counts evidence for another architecture or without DNS correction" {
+    cat >"$VM_LOG" <<'LOG'
+VM_TARGET=debian-13/arm64
+VM_TRUST=ephemeral-test-only-not-production
+VM_STAGE=clean-install-start
+CONTROL_STAGE=bootstrap-login-ok
+CONTROL_STAGE=profile-issued
+VM_STAGE=dns-corrected
+VM_STAGE=domain-certificate-ok
+VM_STAGE=admin-web-assets-ok
+VM_STAGE=initial-traffic-ok
+VM_TRAFFIC=udp-only-IP-OK
+VM_TRAFFIC=https-only-IP-OK
+VM_ACCEPTANCE=PASS
+LOG
+    make_script <<'SCRIPT'
+export BEARNET_VM_RUNNER_SOURCE_ONLY=1
+source "$VM_RUNNER"
+validate_console "$VM_LOG" fresh-domain debian-13/arm64
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+    sed -i '/VM_STAGE=dns-corrected/d' "$VM_LOG"
+    run_script
+    [ "$status" -ne 0 ]
+    printf 'VM_STAGE=dns-corrected\n' >>"$VM_LOG"
+    sed -i 's|debian-13/arm64|debian-13/x86_64|' "$VM_LOG"
+    run_script
+    [ "$status" -ne 0 ]
+}

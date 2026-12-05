@@ -7,6 +7,11 @@ on:
         description: Semantic release version
         required: true
         type: string
+      include_macos:
+        description: Include the separate macOS archive
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,16 +29,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.1
       - name: Build and package native Linux artifacts
+        env:
+          BEARNET_ARCH: ${{ matrix.arch }}
         run: |
-          mkdir -p "$RUNNER_TEMP/release"
-          scripts/release/build-binaries.sh \
-            --version "${{ inputs.version }}" \
-            --platform "linux-${{ matrix.arch }}" \
-            --output "$RUNNER_TEMP/release"
+          docker build --file tests/vm/Dockerfile --target linux-release \
+            --build-arg "VM_ARCH=$BEARNET_ARCH" \
+            --output "type=local,dest=$RUNNER_TEMP/release" .
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
@@ -41,6 +43,7 @@ jobs:
           if-no-files-found: error
 
   macos-native:
+    if: inputs.include_macos
     strategy:
       fail-fast: false
       matrix:
@@ -56,10 +59,12 @@ jobs:
         with:
           toolchain: 1.100.1
       - name: Build native macOS components
+        env:
+          BEARNET_RELEASE_VERSION: ${{ inputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/release"
           scripts/release/build-binaries.sh \
-            --version "${{ inputs.version }}" \
+            --version "$BEARNET_RELEASE_VERSION" \
             --platform "macos-${{ matrix.arch }}" \
             --output "$RUNNER_TEMP/release"
       - uses: actions/upload-artifact@v4
@@ -69,6 +74,7 @@ jobs:
           if-no-files-found: error
 
   macos-universal:
+    if: inputs.include_macos
     needs: macos-native
     runs-on: macos-14
     steps:
@@ -82,10 +88,12 @@ jobs:
           name: macos-native-arm64
           path: ${{ runner.temp }}/macos-arm64
       - name: Package universal macOS archive separately from the Linux manifest
+        env:
+          BEARNET_RELEASE_VERSION: ${{ inputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/release"
           scripts/release/build-binaries.sh \
-            --version "${{ inputs.version }}" \
+            --version "$BEARNET_RELEASE_VERSION" \
             --platform macos-universal \
             --x86_64-dir "$RUNNER_TEMP/macos-x86_64" \
             --arm64-dir "$RUNNER_TEMP/macos-arm64" \
@@ -98,6 +106,7 @@ jobs:
 
   sign-and-stage:
     needs: [linux, macos-universal]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && (!inputs.include_macos || needs.macos-universal.result == 'success') }}
     runs-on: ubuntu-24.04
     env:
       RELEASE_UPLOAD_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
@@ -111,15 +120,18 @@ jobs:
           path: ${{ runner.temp }}/artifacts
           merge-multiple: true
       - uses: actions/download-artifact@v4
+        if: inputs.include_macos
         with:
           name: macos-universal
           path: ${{ runner.temp }}/artifacts
       - name: Use the source revision timestamp for reproducible metadata
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Sign Linux manifest and all-public-file checksums
+        env:
+          BEARNET_RELEASE_VERSION: ${{ inputs.version }}
         run: |
           scripts/release/sign-manifest.sh \
-            --version "${{ inputs.version }}" \
+            --version "$BEARNET_RELEASE_VERSION" \
             --artifacts "$RUNNER_TEMP/artifacts" \
             --output "$RUNNER_TEMP/private-staging"
       - name: Verify and prepare a local fake public tree only

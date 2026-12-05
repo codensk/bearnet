@@ -17,7 +17,7 @@ Usage: bearnetctl status | logs | doctor
        bearnetctl restore <archive.age> [--yes]
        bearnetctl update --version <version> [--yes]
        bearnetctl rollback [--restore-snapshot] [--yes]
-       bearnetctl reissue-bootstrap
+       bearnetctl confirm-bootstrap | reissue-bootstrap
        bearnetctl rerun-stage verify|firewall|services
 USAGE
     return 2
@@ -101,7 +101,7 @@ ctl_main() {
     [[ $# -gt 0 ]] || { ctl_usage; return 2; }
     shift
     case "$command" in
-        status|doctor|logs|reissue-bootstrap|__recover-boot)
+        status|doctor|logs|confirm-bootstrap|reissue-bootstrap|__recover-boot)
             [[ $# -eq 0 ]] || { ctl_usage; return 2; }
             ;;
         backup)
@@ -159,6 +159,7 @@ ctl_main() {
             ;;
         update) maintenance_update "$2" "$confirmation" ;;
         rollback) maintenance_rollback "$mode" "$confirmation" ;;
+        confirm-bootstrap) confirm_bootstrap ;;
         reissue-bootstrap) maintenance_reissue_bootstrap ;;
         rerun-stage)
             case "$1" in

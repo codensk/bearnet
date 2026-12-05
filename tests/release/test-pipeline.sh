@@ -47,7 +47,10 @@ new_case() {
 }
 
 make_fake_cargo() {
-    mkdir -p "$CASE/fake-bin"
+    mkdir -p "$CASE/fake-bin" "$CASE/web-dist/assets"
+    printf '<html lang="ru"></html>\n' >"$CASE/web-dist/index.html"
+    printf '"synthetic web asset";\n' >"$CASE/web-dist/assets/test.js"
+    export BEARNET_WEB_DIST="$CASE/web-dist"
     cat > "$CASE/fake-bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -621,6 +624,61 @@ test_public_installer_fails_closed_while_unprovisioned() {
     assert_text_absent 'успешно установлен' "$CASE/untrusted.log"
 }
 
+test_public_installer_bundle_uses_only_pinned_deployment_files() {
+    new_case public-installer-bundle
+    python3 -B - "$PROJECT_ROOT" "$CASE" <<'PY_BUNDLE'
+import base64
+import hashlib
+import importlib.util
+import io
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+root, test_root = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("embed", root / "scripts/release/embed-installer.py")
+embed = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(embed)
+embed.ROOT = test_root
+embed.TEMPLATE = test_root / "release-public/install.sh"
+for relative in ("installer", "deploy", "release-public", "scripts"):
+    shutil.copytree(root / relative, test_root / relative)
+pin = "A" * 40
+trust = test_root / "installer/lib/verify.sh"
+trust.write_text(trust.read_text().replace('production_fingerprint=""', f'production_fingerprint="{pin}"'))
+keys = test_root / "installer/keys"
+keys.mkdir(exist_ok=True)
+(keys / "bearnet-release-public.asc").write_text("synthetic-pinned-key")
+embed.TEMPLATE.write_text(embed.TEMPLATE.read_text().replace(
+    "RELEASE_BASE_URL=''",
+    "RELEASE_BASE_URL='https://github.com/codensk/bearnet-releases/releases/download'",
+))
+try:
+    embed.build("1.2.3", "B" * 40)
+except ValueError:
+    pass
+else:
+    raise AssertionError("mismatched release signer was accepted")
+script = embed.build("1.2.3", pin)
+assert script == embed.build("1.2.3", pin)
+assert "readonly RELEASE_VERSION='1.2.3'" in script
+payload = re.search(r"<<'BEARNET_INSTALLER_PAYLOAD'\n(.+?)\nBEARNET_INSTALLER_PAYLOAD", script, re.S)[1]
+archive = base64.b64decode(payload)
+assert hashlib.sha256(archive).hexdigest() in script
+with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
+    files = bundle.getnames()
+    assert "installer/keys/bearnet-release-public.asc" in files
+    assert "installer/bearnetctl.sh" in files
+    assert "deploy/systemd/bearnet-recovery.service" in files
+    assert "scripts/render-caddyfile.sh" in files
+    assert all(not name.startswith(("crates/", "installer/tests/", "scripts/release/")) for name in files)
+subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+PY_BUNDLE
+}
+
 run_test() {
     local name=$1
     local function=$2
@@ -662,6 +720,7 @@ run_test repeated-existing-release test_repeated_publish_preserves_the_existing_
 run_test concurrent-existing-release test_concurrent_publish_late_cleanup_cannot_remove_the_winner
 run_test publish-contract test_publish_requires_explicit_dry_run_and_upload_token_contract
 run_test public-installer-fail-closed test_public_installer_fails_closed_while_unprovisioned
+run_test public-installer-bundle test_public_installer_bundle_uses_only_pinned_deployment_files
 
 printf '1..%d\n' "$TEST_COUNT"
 printf 'PIPELINE_RESULT: %d passed, %d failed\n' "$((TEST_COUNT - TEST_FAILURES))" "$TEST_FAILURES"

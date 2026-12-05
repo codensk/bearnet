@@ -111,3 +111,18 @@ SCRIPT
     [ "$status" -ne 0 ]
     [ ! -e "$BEARNET_BOOTSTRAP_PATH" ]
 }
+
+@test "initial admin bootstrap follows the selected port and rejects malformed state" {
+    make_script <<'SCRIPT'
+source "$INSTALLER_LIB_DIR/bootstrap.sh"
+runtime_init >/dev/null
+state_set answers.admin_port 9444
+configure_bootstrap_endpoint
+[[ $BEARNET_CONTROL_URL == http://127.0.0.1:9444 ]]
+state_set answers.admin_port 99999
+! configure_bootstrap_endpoint
+[[ $BEARNET_CONTROL_URL == http://127.0.0.1:9444 ]]
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+}

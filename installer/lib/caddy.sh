@@ -12,9 +12,14 @@ caddy_attempt_acme() {
         return 2
     fi
     local admin_port=${BEARNET_ADMIN_PORT:-8443}
-    local loopback=127.0.0.1
-    if [[ ${BEARNET_BIND_ADDRESSES:-} == :: ]]; then
-        loopback='[::1]'
+    local probe_address=127.0.0.1
+    if [[ -n ${BEARNET_BIND_ADDRESSES:-} ]]; then
+        read -r probe_address _ <<<"$BEARNET_BIND_ADDRESSES"
+        case $probe_address in
+            0.0.0.0) probe_address=127.0.0.1 ;;
+            ::) probe_address='[::1]' ;;
+            *:*) probe_address="[$probe_address]" ;;
+        esac
     fi
     local -a trust_args=()
     if [[ -n ${BEARNET_ACME_CA_ROOT:-} ]]; then
@@ -32,7 +37,7 @@ caddy_attempt_acme() {
         if ! kill -0 "$pid" 2>/dev/null; then
             break
         fi
-        if openssl s_client -connect "$loopback:$https_port" -servername "$domain" \
+        if openssl s_client -connect "$probe_address:$https_port" -servername "$domain" \
             -showcerts -verify_return_error -verify_hostname "$domain" \
             "${trust_args[@]}" </dev/null >"$probe" 2>/dev/null; then
             if openssl x509 -in "$probe" -outform PEM >/dev/null 2>&1; then
@@ -106,7 +111,7 @@ caddy_apply_candidate() {
         return 1
     fi
 
-    if [[ -n ${BEARNET_DOMAIN:-} ]]; then
+    if [[ -n ${BEARNET_DOMAIN:-} && ${BEARNET_VALIDATE_CADDY_ONLY:-0} != 1 ]]; then
         if ! caddy_attempt_acme "$candidate/Caddyfile" "$BEARNET_DOMAIN" \
             "${BEARNET_HTTPS_PORT:-443}" "$candidate/acme.log"; then
             return 1

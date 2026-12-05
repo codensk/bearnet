@@ -100,3 +100,73 @@ bootstrap_admin() {
 reissue_bootstrap() {
     bootstrap_request "$@"
 }
+
+configure_bootstrap_endpoint() {
+    local port
+    port=$(state_get answers.admin_port) || return 1
+    if [[ ! $port =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
+        log_error "Ошибка: порт локальной службы Control недопустим."
+        return 1
+    fi
+    BEARNET_CONTROL_URL="http://127.0.0.1:$((10#$port))"
+}
+
+confirm_bootstrap() {
+    if [[ ! -f $BEARNET_BOOTSTRAP_PATH || -L $BEARNET_BOOTSTRAP_PATH ]] ||
+        ! validate_bootstrap_file "$BEARNET_BOOTSTRAP_PATH" fresh; then
+        log_error "Ошибка: первичные данные недоступны или устарели. Проверьте состояние узла."
+        return 1
+    fi
+    configure_bootstrap_endpoint || return 1
+    python3 - "$BEARNET_BOOTSTRAP_PATH" "$BEARNET_CONTROL_URL" <<'PY_CONFIRM'
+import getpass
+import http.client
+import json
+import os
+import re
+import sys
+from urllib.parse import urlsplit
+
+if not os.path.exists("/dev/tty"):
+    sys.exit("Для подтверждения нужен интерактивный терминал.")
+try:
+    with open("/dev/tty", encoding="utf-8") as tty:
+        if not tty.isatty():
+            sys.exit("Для подтверждения нужен интерактивный терминал.")
+except OSError:
+    sys.exit("Для подтверждения нужен интерактивный терминал.")
+
+with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8") as stream:
+    bootstrap = json.load(stream)
+new_password = getpass.getpass("Новый пароль администратора: ")
+if not 12 <= len(new_password.encode()) <= 128 or new_password == bootstrap["password"]:
+    sys.exit("Новый пароль должен содержать 12–128 байт и отличаться от одноразового.")
+if new_password != getpass.getpass("Повторите новый пароль: "):
+    sys.exit("Пароли не совпадают.")
+totp = getpass.getpass("Код TOTP из приложения: ")
+if not re.fullmatch(r"[0-9]{6}", totp):
+    sys.exit("Код TOTP должен содержать шесть цифр.")
+
+endpoint = urlsplit(sys.argv[2])
+payload = json.dumps({
+    "bootstrap_token": bootstrap["bootstrap_token"],
+    "password": bootstrap["password"],
+    "new_password": new_password,
+    "totp": totp,
+})
+connection = http.client.HTTPConnection("127.0.0.1", endpoint.port, timeout=10)
+try:
+    connection.request("POST", "/api/v1/auth/bootstrap/confirm", payload, {
+        "Content-Type": "application/json",
+        "X-Forwarded-Proto": "https",
+        "X-BearNet-Client-IP": "127.0.0.1",
+    })
+    if connection.getresponse().status != 204:
+        sys.exit("Control не подтвердил настройку. Проверьте код TOTP и срок первичных данных.")
+except (OSError, http.client.HTTPException):
+    sys.exit("Control не ответил. Проверьте состояние службы и попробуйте войти через панель.")
+finally:
+    connection.close()
+print("Администратор настроен. Войдите в HTTPS-панель с новым паролем и кодом TOTP.")
+PY_CONFIRM
+}

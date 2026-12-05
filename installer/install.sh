@@ -77,6 +77,13 @@ main() {
     local archive="$download_directory/bearnet-linux-$BEARNET_ARCH.tar.gz"
     install_production "$archive" "$BEARNET_RELEASE_VERSION"
     state_set release.base-url "$BEARNET_RELEASE_BASE_URL"
+    if [[ -f $BEARNET_CONFIG_ROOT/bearnet-self-signed.pem ]] &&
+        grep -q '^certificate_sha256 = "[0-9a-f]\{64\}"$' "$BEARNET_CONFIG_ROOT/control.toml"; then
+        local certificate_digest
+        certificate_digest=$(openssl x509 -in "$BEARNET_CONFIG_ROOT/bearnet-self-signed.pem" -outform DER |
+            sha256sum)
+        log_info "BEARNET_CERTIFICATE_SHA256=${certificate_digest%% *}"
+    fi
     log_info "BearNet production services установлены и проверены; bootstrap-секрет находится только в $BEARNET_BOOTSTRAP_PATH."
 }
 

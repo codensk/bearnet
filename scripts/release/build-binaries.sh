@@ -79,6 +79,16 @@ build_native() {
     local package
     local source
     command -v cargo >/dev/null 2>&1 || fail "cargo не найден" || return 1
+    if [[ $target == *-linux-gnu ]]; then
+        if [[ -z ${BEARNET_WEB_DIST:-} ]]; then
+            command -v npm >/dev/null 2>&1 || fail "npm нужен для сборки панели" || return 1
+            npm --prefix web ci --no-audit --no-fund && npm --prefix web run build || return 1
+            BEARNET_WEB_DIST="$PROJECT_ROOT/web/dist"
+        fi
+        [[ -f $BEARNET_WEB_DIST/index.html && -d $BEARNET_WEB_DIST/assets ]] ||
+            fail "в Linux-релиз не включена сборка панели" || return 1
+        export BEARNET_WEB_DIST
+    fi
     if ! cargo build --locked --release \
         --target "$target" --target-dir "$WORK/cargo-target" \
         -p bearnet-server -p bearnet-control -p bearnet-gateway -p bearnet-helper; then

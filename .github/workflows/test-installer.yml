@@ -32,11 +32,11 @@ jobs:
           '
       - name: Install pinned Pebble fixtures
         run: |
-          go install github.com/letsencrypt/pebble/cmd/pebble@v2.6.0
-          go install github.com/letsencrypt/pebble/cmd/pebble-challtestsrv@v2.6.0
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.6.0
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.6.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           sudo mkdir -p /opt/pebble/test
-          sudo cp -R "$(go env GOPATH)/pkg/mod/github.com/letsencrypt/pebble@v2.6.0/test/certs" /opt/pebble/test/
+          sudo cp -R "$(go env GOPATH)/pkg/mod/github.com/letsencrypt/pebble/v2@v2.6.0/test/certs" /opt/pebble/test/
           sudo chmod -R a+rX /opt/pebble
       - name: Run installer tests
         run: bats installer/tests

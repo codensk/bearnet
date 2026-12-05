@@ -333,3 +333,15 @@ SCRIPT
         "http://127.0.0.1:$PLAINTEXT_PORT/"
     [ "$status" -eq 0 ]
 }
+
+@test "initial domain rendering validates the config while the service owns certificate acquisition" {
+    TEST_DOMAIN=vpn.test
+    TEST_ACME_CA=https://127.0.0.1:1/directory
+    TEST_ACME_CA_ROOT="$FIXTURE_CERT"
+    export BEARNET_VALIDATE_CADDY_ONLY=1
+    local directory="$BATS_TEST_TMPDIR/initial-domain"
+    run_caddy_transaction "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    [ -s "$directory/Caddyfile" ]
+    [ ! -e "$directory/bearnet-self-signed.pem" ]
+}

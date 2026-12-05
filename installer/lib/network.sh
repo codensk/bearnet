@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 
-BEARNET_HTTPS_PROBE_URL=https://github.com/
+BEARNET_HTTPS_PROBE_URL=https://raw.githubusercontent.com/
 
 preflight_https_family() {
     local family=$1
+    local probe_url=$BEARNET_HTTPS_PROBE_URL
+    if [[ -n ${BEARNET_RELEASE_BASE_URL:-} && -n ${BEARNET_RELEASE_VERSION:-} ]]; then
+        probe_url="${BEARNET_RELEASE_BASE_URL%/}/$BEARNET_RELEASE_VERSION/manifest.json"
+    fi
     curl -q "$family" \
         --fail \
         --silent \
@@ -11,9 +15,10 @@ preflight_https_family() {
         --connect-timeout 5 \
         --max-time 15 \
         --head \
-        --proto '=https' \
+        --location --max-redirs 4 \
+        --proto '=https' --proto-redir '=https' \
         --output /dev/null \
-        --url "$BEARNET_HTTPS_PROBE_URL"
+        --url "$probe_url"
 }
 
 preflight_network() {

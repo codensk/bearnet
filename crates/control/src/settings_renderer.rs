@@ -187,14 +187,17 @@ impl SettingsRenderer {
             .parent()
             .ok_or(Error::SettingsRender)?
             .join("bearnet-self-signed.key");
-        let pin = self.render_caddy(
-            &candidate,
-            &certificate_path,
-            &private_key_path,
-            &settings,
-            config.public_addresses.as_slice(),
-            self_signed,
-        )?;
+        let pin = self
+            .render_caddy(
+                &candidate,
+                &certificate_path,
+                &private_key_path,
+                &settings,
+                config.public_addresses.as_slice(),
+                self_signed,
+                restart,
+            )
+            .inspect_err(|_| eprintln!("BearNet could not render the Caddy candidate."))?;
         config.certificate_sha256 = if self_signed { Some(pin) } else { None };
         config.settings = settings_input(&settings);
 
@@ -210,13 +213,19 @@ impl SettingsRenderer {
             &candidate,
             self_signed,
         );
-        self.backup_working_files(transaction, &files)?;
-        self.render_configs(&candidate, &config, &settings, &snapshot, self_signed)?;
-        validate_configs(&candidate, &config.runtime_path)?;
+        self.backup_working_files(transaction, &files)
+            .inspect_err(|_| eprintln!("BearNet could not back up the active configuration."))?;
+        self.render_configs(&candidate, &config, &settings, &snapshot, self_signed)
+            .inspect_err(|_| eprintln!("BearNet could not render the candidate configuration."))?;
+        validate_configs(&candidate, &config.runtime_path).inspect_err(|_| {
+            eprintln!("BearNet could not validate the candidate configuration.")
+        })?;
         fs::write(transaction.join("activation-started"), b"")
             .map_err(|_| Error::SettingsRender)?;
         sync_directory(transaction)?;
-        self.activate_files(&files)?;
+        self.activate_files(&files).inspect_err(|_| {
+            eprintln!("BearNet could not activate the candidate configuration.")
+        })?;
         fs::write(transaction.join("activated"), b"").map_err(|_| Error::SettingsRender)?;
         sync_directory(transaction)?;
         if restart {
@@ -327,6 +336,7 @@ impl SettingsRenderer {
         settings: &ValidatedSettings,
         public_addresses: &[IpAddr],
         self_signed: bool,
+        restart: bool,
     ) -> Result<String> {
         let vpn = Url::parse(&settings.vpn_url).map_err(|_| Error::SettingsRender)?;
         let https_port = vpn.port_or_known_default().ok_or(Error::SettingsRender)?;
@@ -350,6 +360,12 @@ impl SettingsRenderer {
             .env("HOME", "/root")
             .env("XDG_DATA_HOME", "/var/lib")
             .env("XDG_CONFIG_HOME", "/var/lib")
+            // During install or restore, the service acquires its certificate
+            // after activation, while the installer verifies TLS before commit.
+            .env(
+                "BEARNET_VALIDATE_CADDY_ONLY",
+                if restart { "0" } else { "1" },
+            )
             .env(
                 "BEARNET_DOMAIN",
                 if self_signed { "" } else { &settings.domain },

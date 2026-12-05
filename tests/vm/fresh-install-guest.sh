@@ -11,6 +11,11 @@ CURRENT_STAGE=boot
 DIAGNOSTICS_CAPTURED=0
 ACTIVE_CLIENT_MODE=
 ACTIVE_CLIENT_PID=
+SCENARIO=${BEARNET_VM_SCENARIO:-fresh-install}
+VM_PUBLIC_ADDRESS=8.8.8.8
+VM_PUBLIC_IPV6=2606:4700:4700::1111
+VM_FIXTURE_HOST=${BEARNET_VM_FIXTURE_HOST:-10.0.2.2}
+VM_INSTALL_INPUT=/root/bearnet-install-input
 
 stage_process_snapshot() {
     local stage=$1
@@ -139,7 +144,10 @@ import json
 import os
 import re
 import sys
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
 
 paths = sys.argv[1:]
 secrets = []
@@ -292,7 +300,13 @@ setup_topology() {
     ip link set dev vmi-root up
     ip netns exec "$CLIENT_NS" ip addr add 192.0.2.2/30 dev vmc-peer
     ip netns exec "$CLIENT_NS" ip link set dev vmc-peer up
-    ip netns exec "$CLIENT_NS" ip route add 8.8.8.8/32 via 192.0.2.1
+    if [[ $SCENARIO == ipv6-only ]]; then
+        ip -6 address add 2001:db8:63::1/64 dev vmc-root nodad
+        ip netns exec "$CLIENT_NS" ip -6 address add 2001:db8:63::2/64 dev vmc-peer nodad
+        ip netns exec "$CLIENT_NS" ip -6 route add "$VM_PUBLIC_IPV6/128" via 2001:db8:63::1
+    else
+        ip netns exec "$CLIENT_NS" ip route add "$VM_PUBLIC_ADDRESS/32" via 192.0.2.1
+    fi
     ip netns exec "$INTERNET_NS" ip addr add 203.0.113.2/30 dev vmi-peer
     ip netns exec "$INTERNET_NS" ip link set dev vmi-peer up
     mkdir -p -- "$PRIVATE/http"
@@ -338,7 +352,7 @@ PY
         kill -0 "$client_pid" 2>/dev/null || return 1
         sleep 0.05
     done
-    [[ $response == vm-ip-ok ]]
+    [[ $response == vm-ip-ok ]] || return 1
     kill "$client_pid" 2>/dev/null || true
     wait "$client_pid" 2>/dev/null || true
     ACTIVE_CLIENT_PID=
@@ -358,23 +372,48 @@ assert stat.S_ISSOCK(metadata.st_mode)
 assert metadata.st_uid == 0
 assert stat.S_IMODE(metadata.st_mode) == 0o600
 PY
-    ss -lun | grep -F -q ':51820 '
-    ss -lun | grep -F -q '127.0.0.1:51821 '
-    ss -ltn | grep -F -q ':443 '
-    ss -ltn | grep -F -q '127.0.0.1:18443 '
+    ss -H -lun 'sport = :51820' | grep -F ':51820 ' >/dev/null
+    ss -H -lun 'sport = :51821' | grep -F '127.0.0.1:51821 ' >/dev/null
+    ss -H -ltn 'sport = :443' | grep -F ':443 ' >/dev/null
+    ss -H -ltn 'sport = :18443' | grep -F '127.0.0.1:18443 ' >/dev/null
+}
+
+assert_web_panel() {
+    local address=$VM_PUBLIC_ADDRESS host=localhost port=9443
+    local -a trust=(--cacert /etc/bearnet/bearnet-self-signed.pem)
+    case $SCENARIO in
+        fresh-domain|acme-retry) host=$VM_DOMAIN; trust=(--cacert "$PRIVATE/pebble-root.pem") ;;
+        port-conflict) port=9444 ;;
+        ipv6-only) address="[$VM_PUBLIC_IPV6]" ;;
+    esac
+    local endpoint="https://$host:$port"
+    local asset status
+    local -a args=(-q --noproxy '*' --max-time 10 --silent --show-error
+        --resolve "$host:$port:$address" "${trust[@]}")
+    curl "${args[@]}" --fail --output "$PRIVATE/panel.html" "$endpoint/"
+    asset=$(sed -n 's/.*src="\(\/assets\/[A-Za-z0-9_.-]*\.js\)".*/\1/p' "$PRIVATE/panel.html")
+    [[ $asset =~ ^/assets/[A-Za-z0-9._-]+\.js$ ]]
+    curl "${args[@]}" --fail --output "$PRIVATE/panel.js" "$endpoint$asset"
+    [[ -s $PRIVATE/panel.js ]]
+    status=$(curl "${args[@]}" --output /dev/null --write-out '%{http_code}' \
+        --request POST "$endpoint/api/v1/auth/bootstrap/begin")
+    [[ $status == 404 ]]
+    printf 'VM_STAGE=admin-web-assets-ok\n'
 }
 
 assert_real_release_binaries() {
     python3 - <<'PY'
 import os
+import platform
 import struct
+architecture = {"x86_64": 62, "aarch64": 183}[platform.machine()]
 for name in ("server", "control", "gateway", "helper"):
     path = f"/opt/bearnet/bin/bearnet-{name}"
     assert os.path.isfile(path) and os.access(path, os.X_OK)
     with open(path, "rb") as stream:
         header = stream.read(20)
     assert header[:5] == b"\x7fELF\x02"
-    assert struct.unpack("<H", header[18:20])[0] == 62
+    assert struct.unpack("<H", header[18:20])[0] == architecture
 PY
 }
 
@@ -386,7 +425,10 @@ assert_no_secrets_in_logs() {
 import glob
 import json
 import os
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
 
 secrets = []
 with open("/root/bearnet-bootstrap", encoding="utf-8") as stream:
@@ -431,6 +473,29 @@ run_traffic() {
     assert_ip_traffic https-only
 }
 
+wait_for_fixture() {
+    for _ in {1..100}; do
+        if [[ -s $1 ]]; then return 0; fi
+        sleep 0.05
+    done
+    printf 'VM_PREREQUISITE=unavailable\n'
+    return 22
+}
+
+assert_guest_target() {
+    local wanted=${BEARNET_VM_TARGET:-debian-13/x86_64}
+    local actual
+    actual=$(python3 - <<'PY_TARGET'
+import platform
+release = platform.freedesktop_os_release()
+arch = {"aarch64": "arm64", "x86_64": "x86_64"}[platform.machine()]
+print(f"{release['ID']}-{release['VERSION_ID']}/{arch}")
+PY_TARGET
+)
+    [[ $actual == "$wanted" ]] || return 1
+    printf 'VM_TARGET=%s\n' "$actual"
+}
+
 if [[ ${BEARNET_VM_GUEST_SOURCE_ONLY:-0} == 1 ]]; then
     return 0
 fi
@@ -439,22 +504,55 @@ chmod 700 "$STATE" "$PRIVATE"
 
 if [[ ! -e $STATE/rebooted ]]; then
     printf 'VM_STAGE=clean-install-start\n'
+    assert_guest_target
     printf 'VM_TRUST=ephemeral-test-only-not-production\n'
     export BEARNET_RELEASE_VERSION=0.1.0
-    export BEARNET_RELEASE_BASE_URL=https://10.0.2.2:8443
+    export BEARNET_RELEASE_BASE_URL="https://$VM_FIXTURE_HOST:8443"
     export BEARNET_RELEASE_TEST_MODE=1
     export BEARNET_RELEASE_KEYRING=/root/bearnet-test-release.asc
     BEARNET_RELEASE_FINGERPRINT=$(</root/bearnet-test-release.fingerprint)
     export BEARNET_RELEASE_FINGERPRINT
+    case $SCENARIO in
+        fresh-no-domain|fresh-domain|acme-retry|port-conflict|ipv6-only|restore)
+            # shellcheck source=/dev/null
+            source "/mnt/bearnet/tests/vm/scenarios/$SCENARIO.sh"
+            ;;
+    esac
+    case $SCENARIO in
+        fresh-domain) domain_inputs yes; start_local_acme ;;
+        acme-retry)
+            # shellcheck source=/dev/null
+            source /mnt/bearnet/tests/vm/scenarios/fresh-domain.sh
+            domain_inputs no
+            assert_failed_acme_install
+            start_local_acme
+            ;;
+        port-conflict) hold_admin_port ;;
+        ipv6-only) prepare_ipv6_only ;;
+    esac
     # shellcheck disable=SC2016
-    run_bounded_stage install "${VM_INSTALL_BUDGET:-240}" \
+    run_bounded_stage install "${VM_INSTALL_BUDGET:-480}" \
         /bin/bash -c 'exec /bin/bash /mnt/bearnet/installer/install.sh >"$1/install-output.log" 2>&1' \
-        _ "$PRIVATE" </root/bearnet-install-input
+        _ "$PRIVATE" <"$VM_INSTALL_INPUT"
     CURRENT_STAGE=initial-services
     assert_real_release_binaries
     assert_services
     printf 'VM_STAGE=initial-services-ok\n'
-    if [[ ${BEARNET_VM_SCENARIO:-fresh-install} == update-rollback ]]; then
+    if [[ $SCENARIO != fresh-install && $SCENARIO != update-rollback ]]; then
+        assert_web_panel
+    fi
+    case $SCENARIO in
+        fresh-no-domain) verify_no_domain ;;
+        fresh-domain)
+            grep -Fq 'Исправьте DNS у провайдера' "$PRIVATE/install-output.log"
+            printf 'VM_STAGE=dns-corrected\n'
+            verify_domain_certificate
+            ;;
+        acme-retry) verify_domain_certificate; printf 'VM_STAGE=acme-retry-ok\n' ;;
+        port-conflict) verify_port_conflict ;;
+        ipv6-only) verify_ipv6_only ;;
+    esac
+    if [[ $SCENARIO == update-rollback || $SCENARIO == restore ]]; then
         CURRENT_STAGE=reissue-pending-bootstrap
         cp -- /root/bearnet-bootstrap "$PRIVATE/original-bootstrap.json"
         /usr/local/sbin/bearnetctl reissue-bootstrap
@@ -474,12 +572,27 @@ if [[ ! -e $STATE/rebooted ]]; then
     printf 'VM_STAGE=initial-traffic-start\n'
     run_traffic
     printf 'VM_STAGE=initial-traffic-ok\n'
-    if [[ ${BEARNET_VM_SCENARIO:-fresh-install} == update-rollback ]]; then
+    if [[ $SCENARIO == fresh-no-domain ]]; then
+        verify_rerun
+        CURRENT_STAGE=post-rerun-traffic
+        run_traffic
+        printf 'VM_STAGE=post-rerun-traffic-ok\n'
+    fi
+    if [[ $SCENARIO == update-rollback ]]; then
         # shellcheck source=/dev/null
         source /mnt/bearnet/tests/vm/update-rollback.sh
         run_update_rollback
         exit 0
     fi
+    case $SCENARIO in
+        restore) run_restore_scenario; exit 0 ;;
+        fresh-domain|acme-retry|port-conflict|ipv6-only)
+            assert_no_secrets_in_logs
+            touch "$STATE/complete"
+            printf 'VM_ACCEPTANCE=PASS\n'
+            exit 0
+            ;;
+    esac
     run_bounded_stage settings-apply 180 \
         python3 /mnt/bearnet/tests/vm/guest-control.py apply
     CURRENT_STAGE=post-settings-services

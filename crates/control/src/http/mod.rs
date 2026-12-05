@@ -7,6 +7,7 @@ pub mod openapi;
 pub mod profiles;
 pub mod settings;
 pub mod users;
+mod web;
 
 pub use auth::{router, router_with_mode, AdminHttpMode};
 
@@ -110,7 +111,7 @@ pub fn production_router(
             authorization,
             service_token,
         ))
-        .fallback(not_found)
+        .fallback(web::frontend)
         .layer(middleware::from_fn(auth::security_headers))
 }
 
