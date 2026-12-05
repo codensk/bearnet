@@ -11,6 +11,7 @@ assert_failed_acme_install() {
     journalctl -u caddy.service -b --output=cat --no-pager >"$PRIVATE/caddy-acme-failure.log"
     grep -Fq 'localhost:14000/dir' "$PRIVATE/caddy-acme-failure.log"
     [[ ! -e /etc/bearnet/control.toml && ! -e /root/bearnet-bootstrap && ! -e /opt/bearnet/VERSION ]]
+    [[ ! -e /var/lib/bearnet/control/control.db ]]
     if systemctl is-active --quiet bearnet-control.service; then return 1; fi
     printf 'VM_STAGE=acme-failure-contained\n'
 }

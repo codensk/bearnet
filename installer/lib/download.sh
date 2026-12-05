@@ -279,7 +279,10 @@ class Downloader:
         self.work_fd = None
         if self.work_name is not None and self.destination_fd is not None:
             try:
-                shutil.rmtree(self.work_name, dir_fd=self.destination_fd)
+                # Linux keeps the validated parent accessible through this open
+                # descriptor even if its original pathname is moved. Python
+                # 3.10 does not support the dir_fd parameter on shutil.rmtree.
+                shutil.rmtree(f"/proc/self/fd/{self.destination_fd}/{self.work_name}")
             except (FileNotFoundError, NotADirectoryError):
                 pass
             except OSError:

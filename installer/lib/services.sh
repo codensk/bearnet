@@ -100,9 +100,12 @@ activate_bearnet_services() {
     "$BEARNET_SYSTEMCTL_BIN" enable \
         bearnet-helper.service bearnet-control.service bearnet-server.service \
         bearnet-gateway.service caddy.service
+    "$BEARNET_SYSTEMCTL_BIN" restart caddy.service || return 1
+    # Verify the TLS entry point before Control initializes persistent settings.
+    verify_install_https || return 1
     "$BEARNET_SYSTEMCTL_BIN" restart \
         bearnet-helper.service bearnet-control.service bearnet-server.service \
-        bearnet-gateway.service caddy.service
+        bearnet-gateway.service
 }
 
 
@@ -544,8 +547,8 @@ install_production() (
     prepare_static_control_config
     "$BEARNET_INSTALL_ROOT/bin/bearnet-control" --render-install
     apply_firewall
-    activate_bearnet_services
     configure_verification
+    activate_bearnet_services
     verify_install_services
     configure_bootstrap_endpoint
     bootstrap_admin

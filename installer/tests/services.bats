@@ -112,6 +112,7 @@ PY
 
 @test "service activation uses fixed units and never disables the existing firewall" {
     make_services_script <<'SCRIPT'
+verify_install_https() { :; }
 activate_bearnet_services
 activate_bearnet_services
 SCRIPT
@@ -124,14 +125,16 @@ EOF
     export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/systemctl.log"
     run_script
     [ "$status" -eq 0 ]
-    [ "$(wc -l < "$SYSTEMCTL_LOG")" -eq 6 ]
+    [ "$(wc -l < "$SYSTEMCTL_LOG")" -eq 8 ]
     [ "$(grep -c '^enable bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service$' "$SYSTEMCTL_LOG")" -eq 2 ]
-    [ "$(grep -c '^restart bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service$' "$SYSTEMCTL_LOG")" -eq 2 ]
+    [ "$(grep -c '^restart caddy.service$' "$SYSTEMCTL_LOG")" -eq 2 ]
+    [ "$(grep -c '^restart bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service$' "$SYSTEMCTL_LOG")" -eq 2 ]
     ! grep -Eq 'disable|mask|nftables|firewalld|ufw' "$SYSTEMCTL_LOG"
 }
 
 @test "service activation restarts an already active Caddy to load the installed dropin" {
     make_services_script <<'SCRIPT'
+verify_install_https() { :; }
 activate_bearnet_services
 SCRIPT
     export BEARNET_SYSTEMCTL_BIN="$BATS_TEST_TMPDIR/systemctl"
@@ -147,9 +150,10 @@ case "${1-}" in
         touch "$SYSTEMCTL_RELOADED"
         ;;
     restart)
-        [[ $* == 'restart bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service' ]] || exit 2
-        [[ -e $SYSTEMCTL_RELOADED ]] || exit 3
-        printf 'new-config\n' >"$CADDY_CONFIG_GENERATION"
+        if [[ $* == 'restart caddy.service' ]]; then
+            [[ -e $SYSTEMCTL_RELOADED ]] || exit 3
+            printf 'new-config\n' >"$CADDY_CONFIG_GENERATION"
+        fi
         ;;
 esac
 EOF
@@ -157,6 +161,24 @@ EOF
     run_script
     [ "$status" -eq 0 ]
     [ "$(<"$CADDY_CONFIG_GENERATION")" = new-config ]
+}
+
+@test "failed TLS verification keeps the Control database uninitialized on first install" {
+    make_services_script <<'SCRIPT'
+verify_install_https() { return 1; }
+activate_bearnet_services
+SCRIPT
+    export BEARNET_SYSTEMCTL_BIN="$BATS_TEST_TMPDIR/systemctl"
+    export SYSTEMCTL_LOG="$BATS_TEST_TMPDIR/systemctl.log"
+    cat >"$BEARNET_SYSTEMCTL_BIN" <<'EOF_SYSTEMCTL'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$SYSTEMCTL_LOG"
+EOF_SYSTEMCTL
+    chmod 755 "$BEARNET_SYSTEMCTL_BIN"
+    run_script
+    [ "$status" -ne 0 ]
+    grep -Fxq 'restart caddy.service' "$SYSTEMCTL_LOG"
+    ! grep -Eq '^restart .*bearnet-control.service' "$SYSTEMCTL_LOG"
 }
 
 make_release_archive() {

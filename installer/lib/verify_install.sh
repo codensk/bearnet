@@ -64,6 +64,10 @@ PY
         log_error "Ошибка: helper socket или runtime snapshot недопустимы."
         return 1
     fi
+    log_info "BearNet services, root-only socket и runtime snapshot проверены."
+}
+
+verify_install_https() {
     local -a trust=()
     if [[ -n ${BEARNET_CADDY_CERTIFICATE:-} ]]; then
         trust+=(--cacert "$BEARNET_CADDY_CERTIFICATE")
@@ -77,7 +81,7 @@ PY
         log_error "Ошибка: Caddy HTTPS endpoint недоступен."
         return 1
     fi
-    log_info "BearNet services, root-only socket, runtime snapshot и HTTPS проверены."
+    log_info "BearNet HTTPS проверен."
 }
 
 verify_install_bootstrap() {
@@ -97,5 +101,5 @@ PY_BOOTSTRAP
 }
 
 verify_install() {
-    verify_install_services && verify_install_bootstrap
+    verify_install_services && verify_install_https && verify_install_bootstrap
 }

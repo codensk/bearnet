@@ -387,6 +387,20 @@ assert_published_profile_snapshot() {
         [[ $pid =~ ^[1-9][0-9]*$ ]]
         [[ $(stat -Lc '%d:%i' "/proc/$pid/root$snapshot") == "$published" ]]
     done
+    python3 - "$PRIVATE/client.bearnet" <<'PY_PATH'
+import json
+import sys
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+with open(sys.argv[1], encoding="utf-8") as stream:
+    profile = json.load(stream)
+with open("/etc/bearnet/gateway.toml", "rb") as stream:
+    gateway = tomllib.load(stream)
+if profile.get("websocket_path") != gateway.get("websocket_path"):
+    sys.exit("The issued profile and Gateway have different WebSocket paths.")
+PY_PATH
     printf 'VM_STAGE=runtime-profiles-visible\n'
 }
 
