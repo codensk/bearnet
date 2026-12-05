@@ -16,7 +16,7 @@ make_bootstrap_fixture() {
     export CURL_RESPONSE="$BATS_TEST_TMPDIR/response-one.json"
     export CURL_CALLS="$BATS_TEST_TMPDIR/curl-calls"
     cat >"$CURL_RESPONSE" <<'EOF'
-{"bootstrap_token":"one-time-token","username":"admin","password":"initial-password-do-not-log","totp_secret":"INITIALTOTPSECRET","totp_uri":"otpauth://totp/BearNet?secret=INITIALTOTPSECRET","expires_at":"2030-01-01T00:00:00Z"}
+{"bootstrap_token":"one-time-token","username":"admin","password":"initial-password-do-not-log","totp_secret":"INITIALTOTPSECRET","totp_uri":"otpauth://totp/BearNet?secret=INITIALTOTPSECRET","expires_at":"2030-01-01T00:00:00.123456789Z"}
 EOF
     cat >"$BEARNET_CURL_BIN" <<'EOF'
 #!/usr/bin/env bash

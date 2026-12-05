@@ -47,6 +47,7 @@ bootstrap_request() (
 validate_bootstrap_file() {
     python3 - "$1" "$2" >/dev/null 2>&1 <<'PY'
 import json
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -73,7 +74,12 @@ if value["username"] != "admin":
 for key in expected - {"username", "expires_at"}:
     if not isinstance(value[key], str) or not 1 <= len(value[key]) <= 4096:
         raise ValueError("secret")
-expiry = datetime.fromisoformat(value["expires_at"].replace("Z", "+00:00"))
+timestamp = re.sub(
+    r"\.([0-9]{1,9})(?=(?:Z|[+-][0-9]{2}:[0-9]{2})$)",
+    lambda match: "." + match[1][:6].ljust(6, "0"),
+    value["expires_at"],
+)
+expiry = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
 if expiry.tzinfo is None:
     raise ValueError("timezone")
 if expiry <= datetime.now(timezone.utc):
