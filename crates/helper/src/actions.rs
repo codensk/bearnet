@@ -119,9 +119,9 @@ pub(crate) fn create_directory_durable(path: &Path, mode: u32) -> std::io::Resul
     }
 
     for directory in missing.into_iter().rev() {
-        let parent = directory.parent().ok_or_else(|| {
-            std::io::Error::other("new maintenance directory has no parent")
-        })?;
+        let parent = directory
+            .parent()
+            .ok_or_else(|| std::io::Error::other("new maintenance directory has no parent"))?;
         match fs::DirBuilder::new()
             .recursive(false)
             .mode(mode)
@@ -639,7 +639,11 @@ fn open_root_owned_artifact(path: &Path, executable: bool) -> Result<fs::File, A
     use std::os::fd::{FromRawFd, OwnedFd, RawFd};
     use std::path::Component;
 
-    fn open_at(directory: RawFd, name: &OsStr, directory_required: bool) -> std::io::Result<OwnedFd> {
+    fn open_at(
+        directory: RawFd,
+        name: &OsStr,
+        directory_required: bool,
+    ) -> std::io::Result<OwnedFd> {
         use std::os::unix::ffi::OsStrExt;
         let name = CString::new(name.as_bytes())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
@@ -674,7 +678,9 @@ fn open_root_owned_artifact(path: &Path, executable: bool) -> Result<fs::File, A
 
     let mut components = path.components();
     if !matches!(components.next(), Some(Component::RootDir)) {
-        return Err(ActionError("BearNet artifact path is not absolute".to_owned()));
+        return Err(ActionError(
+            "BearNet artifact path is not absolute".to_owned(),
+        ));
     }
     let mut names = Vec::new();
     for component in components {

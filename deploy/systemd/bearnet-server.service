@@ -1,0 +1,38 @@
+[Unit]
+Description=BearNet UDP and loopback relay server
+After=network-online.target bearnet-control.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bearnet-server
+Group=bearnet-server
+ExecStartPre=+/usr/sbin/nft -f /etc/nftables.d/bearnet.nft
+ExecStart=/opt/bearnet/bin/bearnet-server run --config /etc/bearnet/server.toml
+ExecStartPost=+/bin/sh -c 'for attempt in $(seq 1 100); do ip link show bearnet0 >/dev/null 2>&1 && break; sleep 0.05; done; ip addr replace 10.10.0.1/16 dev bearnet0; ip -6 addr replace fd00:10::1/64 dev bearnet0 nodad; ip link set dev bearnet0 up; ip route replace 10.10.0.0/16 dev bearnet0; ip -6 route replace fd00:10::/64 dev bearnet0'
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+SupplementaryGroups=bearnet-config bearnet-runtime
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ReadOnlyPaths=/etc/bearnet/server.toml
+ReadOnlyPaths=/var/lib/bearnet-runtime/runtime.json
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

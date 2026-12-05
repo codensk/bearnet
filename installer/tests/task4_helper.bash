@@ -222,5 +222,7 @@ render_fixture_environment() {
         BEARNET_BIND_ADDRESSES="${TEST_BIND_ADDRESSES:-}" \
         BEARNET_ACME_CA="${TEST_ACME_CA:-}" \
         BEARNET_ACME_CA_ROOT="${TEST_ACME_CA_ROOT:-}" \
+        BEARNET_CERTIFICATE_SOURCE="${TEST_CERTIFICATE_SOURCE:-}" \
+        BEARNET_PRIVATE_KEY_SOURCE="${TEST_PRIVATE_KEY_SOURCE:-}" \
         "$TASK4_ROOT_DIR/scripts/render-caddyfile.sh" "$destination"
 }

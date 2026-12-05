@@ -225,6 +225,9 @@ impl BackupService {
             || configured.database_path != config.database_path
             || configured.runtime_path != config.runtime_path
             || configured.server_config_path != config.server_config_path
+            || configured.gateway_config_path != config.gateway_config_path
+            || configured.caddy_config_path != config.caddy_config_path
+            || configured.public_addresses != config.public_addresses
         {
             return Err(Error::BackupValidation);
         }

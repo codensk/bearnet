@@ -1,14 +1,47 @@
 #[cfg(target_os = "linux")]
 mod actions;
 #[cfg(target_os = "linux")]
+mod client;
+#[cfg(target_os = "linux")]
 mod protocol;
 
 #[cfg(target_os = "linux")]
 fn main() {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.len() == 1 && arguments[0] == "--client" {
+        if let Err(error) = client_main() {
+            eprintln!("bearnet-helper client: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if arguments.is_empty() && unsafe { libc::getuid() } != 0 && unsafe { libc::geteuid() } == 0 {
+        eprintln!("usage: bearnet-helper [--client]");
+        std::process::exit(2);
+    }
+    if !arguments.is_empty() {
+        eprintln!("usage: bearnet-helper [--client]");
+        std::process::exit(2);
+    }
     if let Err(error) = run() {
         eprintln!("bearnet-helper: {error}");
         std::process::exit(1);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn client_main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    let mut request = Vec::new();
+    std::io::stdin()
+        .take((protocol::MAX_REQUEST_BYTES + 2) as u64)
+        .read_to_end(&mut request)?;
+    if request.len() > protocol::MAX_REQUEST_BYTES + 1 {
+        return Err(protocol::ProtocolError::RequestTooLarge.into());
+    }
+    let response = client::execute(&request)?;
+    std::io::stdout().write_all(&response)?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -95,7 +128,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::root_directory;
@@ -121,9 +153,7 @@ mod tests {
         let events = events.lock().unwrap();
         assert!(events.iter().any(|synced| synced == &path));
         assert!(
-            events
-                .iter()
-                .any(|synced| synced == directory.path()),
+            events.iter().any(|synced| synced == directory.path()),
             "production existing-directory sync omitted its parent: {events:?}"
         );
     }

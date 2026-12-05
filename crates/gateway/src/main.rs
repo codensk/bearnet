@@ -16,19 +16,16 @@ fn parse_config(arguments: Vec<OsString>) -> Result<Option<PathBuf>, String> {
 }
 
 async fn run(path: PathBuf) -> Result<(), String> {
-    let (mut config, runtime_path) = GatewayConfig::load(path)
-        .map_err(|error| format!("configuration is invalid: {error}"))?;
-    let (initial_revision, credential_hashes) = GatewayRuntimeReloader::load(&runtime_path)
-        .await
-        .map_err(|error| format!("runtime snapshot loading failed: {error}"))?;
+    let (mut config, runtime_path) =
+        GatewayConfig::load(path).map_err(|error| format!("configuration is invalid: {error}"))?;
+    let (initial_revision, credential_hashes) =
+        GatewayRuntimeReloader::load(&runtime_path)
+            .await
+            .map_err(|error| format!("runtime snapshot loading failed: {error}"))?;
     config.credential_hashes = credential_hashes;
     let shutdown = CancellationToken::new();
-    let running = run_gateway_with_runtime(
-        config,
-        runtime_path,
-        initial_revision,
-        shutdown.clone(),
-    );
+    let running =
+        run_gateway_with_runtime(config, runtime_path, initial_revision, shutdown.clone());
     tokio::pin!(running);
     let result = tokio::select! {
         result = &mut running => result,

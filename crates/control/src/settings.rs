@@ -1,4 +1,7 @@
 use crate::audit::{insert_event, AuditAction, AuditMetadata};
+use crate::maintenance::{
+    MaintenanceOperationKind, MaintenanceReceiptOutcome, MaintenanceService, MaintenanceStatus,
+};
 use crate::{ControlDb, Error, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -8,8 +11,10 @@ use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
+use uuid::Uuid;
 
 const MIN_MTU: u32 = 1280;
 const MAX_MTU: u32 = 65517;
@@ -284,6 +289,140 @@ impl SettingsHelper for UnavailableSettingsHelper {
     }
 }
 
+#[derive(Clone)]
+pub struct MaintenanceSettingsHelper {
+    db: Arc<ControlDb>,
+    maintenance: MaintenanceService,
+}
+
+impl MaintenanceSettingsHelper {
+    pub fn new(db: Arc<ControlDb>, maintenance: MaintenanceService) -> Self {
+        Self { db, maintenance }
+    }
+
+    pub fn operation_id(revision: u64, operation: MaintenanceOperationKind) -> Uuid {
+        const NAMESPACE: Uuid = Uuid::from_u128(0x6f9619ff_8b86_4d01_b42d_5b5b7a6f54e1);
+        use sha1::{Digest, Sha1};
+        let operation = match operation {
+            MaintenanceOperationKind::ApplyUpdate => "apply",
+            MaintenanceOperationKind::Rollback => "rollback",
+        };
+        let mut hash = Sha1::new();
+        hash.update(NAMESPACE.as_bytes());
+        hash.update(format!("{operation}:{revision}").as_bytes());
+        let digest = hash.finalize();
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x50;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes)
+    }
+
+    fn validate_pending(&self, revision: u64, expected: Option<&ValidatedSettings>) -> Result<()> {
+        let connection = self.db.lock_connection()?;
+        let Some((pending_revision, pending)) = pending_settings(&connection)? else {
+            return Err(Error::MaintenanceUnavailable);
+        };
+        if pending_revision != revision || expected.is_some_and(|expected| pending != *expected) {
+            return Err(Error::SettingsConflict);
+        }
+        Ok(())
+    }
+
+    fn call(
+        maintenance: MaintenanceService,
+        operation: MaintenanceOperationKind,
+        operation_id: Uuid,
+    ) -> Result<MaintenanceStatus> {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| Error::MaintenanceUnavailable)?;
+                runtime.block_on(async move {
+                    match operation {
+                        MaintenanceOperationKind::ApplyUpdate => {
+                            maintenance.apply_update(operation_id).await
+                        }
+                        MaintenanceOperationKind::Rollback => {
+                            maintenance.rollback(operation_id).await
+                        }
+                    }
+                })
+            })
+            .map_err(|_| Error::MaintenanceUnavailable)?
+            .join()
+            .map_err(|_| Error::MaintenanceUnavailable)?
+    }
+
+    fn status_for(
+        maintenance: MaintenanceService,
+        operation: MaintenanceOperationKind,
+        operation_id: Uuid,
+    ) -> Result<MaintenanceStatus> {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| Error::MaintenanceUnavailable)?;
+                runtime.block_on(maintenance.status_for(operation_id, operation))
+            })
+            .map_err(|_| Error::MaintenanceUnavailable)?
+            .join()
+            .map_err(|_| Error::MaintenanceUnavailable)?
+    }
+
+    fn wait_terminal(&self, operation: MaintenanceOperationKind, operation_id: Uuid) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut status = Self::call(self.maintenance.clone(), operation, operation_id)?;
+        loop {
+            let Some(receipt) = status.receipt.as_ref().filter(|receipt| {
+                receipt.operation_id == operation_id && receipt.operation == operation
+            }) else {
+                return Err(Error::MaintenanceProtocol);
+            };
+            match receipt.outcome {
+                MaintenanceReceiptOutcome::Completed => return Ok(()),
+                MaintenanceReceiptOutcome::Failed | MaintenanceReceiptOutcome::NotReceived => {
+                    return Err(Error::MaintenanceUnavailable);
+                }
+                MaintenanceReceiptOutcome::Accepted => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::MaintenanceTimeout);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            status = Self::status_for(self.maintenance.clone(), operation, operation_id)?;
+        }
+    }
+}
+
+impl SettingsHelper for MaintenanceSettingsHelper {
+    fn render_config(&self, revision: u64, settings: &ValidatedSettings) -> Result<()> {
+        self.validate_pending(revision, Some(settings))
+    }
+
+    fn reload(&self, revision: u64) -> Result<()> {
+        self.validate_pending(revision, None)?;
+        self.wait_terminal(
+            MaintenanceOperationKind::ApplyUpdate,
+            Self::operation_id(revision, MaintenanceOperationKind::ApplyUpdate),
+        )
+    }
+
+    fn rollback(&self, revision: u64) -> Result<()> {
+        self.validate_pending(revision, None)?;
+        self.wait_terminal(
+            MaintenanceOperationKind::Rollback,
+            Self::operation_id(revision, MaintenanceOperationKind::Rollback),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SettingsView {
     pub revision: u64,
@@ -543,7 +682,9 @@ pub(crate) fn active_settings(connection: &Connection) -> Result<Option<Settings
         .transpose()
 }
 
-fn pending_settings(connection: &Connection) -> Result<Option<(u64, ValidatedSettings)>> {
+pub(crate) fn pending_settings(
+    connection: &Connection,
+) -> Result<Option<(u64, ValidatedSettings)>> {
     connection
         .query_row(
             "SELECT revision, settings_json FROM settings_revisions WHERE state = 'pending'",
@@ -592,6 +733,12 @@ pub struct ControlConfig {
     pub certificate_sha256: Option<String>,
     #[serde(default)]
     pub server_config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub gateway_config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub caddy_config_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_addresses: Vec<IpAddr>,
     pub settings: SettingsInput,
 }
 

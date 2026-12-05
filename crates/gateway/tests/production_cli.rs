@@ -313,7 +313,10 @@ fn startup_bind_failure_is_nonzero_and_concise() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("gateway I/O failed"), "unexpected error: {stderr}");
+    assert!(
+        stderr.contains("gateway I/O failed"),
+        "unexpected error: {stderr}"
+    );
     assert!(stderr.len() <= 512);
 }
 

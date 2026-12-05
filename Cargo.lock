@@ -239,6 +239,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -260,6 +262,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.26.2",
+ "tracing",
  "url",
  "uuid",
  "zeroize",
@@ -273,6 +276,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "bearnet-client-core",
  "bearnet-control-client",
  "bearnet-gateway",
  "bearnet-protocol",
@@ -285,6 +289,7 @@ dependencies = [
  "hmac 0.12.1",
  "http",
  "http-body-util",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -392,17 +397,21 @@ name = "bearnet-server"
 version = "0.1.0"
 dependencies = [
  "bearnet-client-core",
+ "bearnet-cli",
  "bearnet-control-client",
  "bearnet-protocol",
  "chrono",
  "hex",
  "libc",
+ "quinn-udp",
  "serde",
  "serde_json",
  "socket2",
  "tokio",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

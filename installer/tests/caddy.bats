@@ -29,6 +29,8 @@ SCRIPT
         BEARNET_BIND_ADDRESSES="${TEST_BIND_ADDRESSES:-0.0.0.0}" \
         BEARNET_ACME_CA="${TEST_ACME_CA:-}" \
         BEARNET_ACME_CA_ROOT="${TEST_ACME_CA_ROOT:-}" \
+        BEARNET_CERTIFICATE_SOURCE="${TEST_CERTIFICATE_SOURCE:-}" \
+        BEARNET_PRIVATE_KEY_SOURCE="${TEST_PRIVATE_KEY_SOURCE:-}" \
         BEARNET_ACME_TIMEOUT="${TEST_ACME_TIMEOUT:-2}" \
         bash "$TEST_SCRIPT"
 }
@@ -69,13 +71,13 @@ assert_previous_configuration() {
     TEST_HTTPS_PORT="$(free_port)"
     TEST_ADMIN_HTTPS_PORT="$(free_port)"
     TEST_CONTROL_PORT="$PLAINTEXT_PORT"
-    render_fixture_environment "$directory/Caddyfile"
+    run_caddy_transaction "$directory/Caddyfile"
     [ "$status" -eq 0 ]
     validate_fixture "$directory/Caddyfile"
     [ "$status" -eq 0 ]
 
     env HOME="$BATS_TEST_TMPDIR/caddy-home" XDG_DATA_HOME="$BATS_TEST_TMPDIR/caddy-data" \
-        BEARNET_ADMIN_PORT="$TEST_CONTROL_PORT" SSL_CERT_FILE="$FIXTURE_CERT" \
+        SSL_CERT_FILE="$FIXTURE_CERT" \
         caddy run --config "$directory/Caddyfile" >"$BATS_TEST_TMPDIR/caddy-run.log" 2>&1 &
     TASK4_PIDS+=("$!")
     local attempt
@@ -270,4 +272,64 @@ SCRIPT
     render_fixture_environment "$directory/Caddyfile"
     [ "$status" -ne 0 ]
     [[ $output != *"respond 200"* ]]
+}
+
+
+@test "settings candidate reuses the existing certificate without modifying its source" {
+    local source="$BATS_TEST_TMPDIR/source"
+    local candidate="$BATS_TEST_TMPDIR/candidate"
+    create_previous_configuration "$source"
+    sha256sum "$source/bearnet-self-signed.pem" "$source/bearnet-self-signed.key" \
+        >"$BATS_TEST_TMPDIR/source-before.sha256"
+    TEST_CERTIFICATE_SOURCE="$source/bearnet-self-signed.pem"
+    TEST_PRIVATE_KEY_SOURCE="$source/bearnet-self-signed.key"
+    run_caddy_transaction "$candidate/Caddyfile"
+    [ "$status" -eq 0 ]
+    run sha256sum --check "$BATS_TEST_TMPDIR/source-before.sha256"
+    [ "$status" -eq 0 ]
+    cmp "$source/bearnet-self-signed.pem" "$candidate/bearnet-self-signed.pem"
+    cmp "$source/bearnet-self-signed.key" "$candidate/bearnet-self-signed.key"
+}
+
+
+@test "renderer binds public sites to selected addresses instead of conflicting with loopback Control" {
+    local directory="$BATS_TEST_TMPDIR/specific-bind"
+    TEST_DOMAIN=
+    TEST_HTTPS_PORT="$(free_port)"
+    TEST_ADMIN_HTTPS_PORT="$(free_port)"
+    TEST_BIND_ADDRESSES="127.0.0.1 ::1"
+    render_fixture_environment "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    validate_fixture "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+}
+
+
+@test "loopback Control and selected public admin listener share the logical port" {
+    local directory="$BATS_TEST_TMPDIR/shared-admin-port"
+    start_plaintext_fixture
+    TEST_DOMAIN=
+    TEST_HTTPS_PORT="$(free_port)"
+    TEST_CONTROL_PORT="$PLAINTEXT_PORT"
+    TEST_ADMIN_HTTPS_PORT="$PLAINTEXT_PORT"
+    TEST_BIND_ADDRESSES=127.0.0.2
+    run_caddy_transaction "$directory/Caddyfile"
+    [ "$status" -eq 0 ]
+    env HOME="$BATS_TEST_TMPDIR/caddy-home" XDG_DATA_HOME="$BATS_TEST_TMPDIR/caddy-data" \
+        SSL_CERT_FILE="$FIXTURE_CERT" \
+        caddy run --config "$directory/Caddyfile" >"$BATS_TEST_TMPDIR/caddy-shared.log" 2>&1 &
+    TASK4_PIDS+=("$!")
+    local attempt
+    for attempt in {1..100}; do
+        if curl -q --noproxy '*' --silent --fail --cacert "$directory/bearnet-self-signed.pem" \
+            --resolve "localhost:$PLAINTEXT_PORT:127.0.0.2" \
+            "https://localhost:$PLAINTEXT_PORT/" >"$BATS_TEST_TMPDIR/shared-admin-body" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    [ "$(<"$BATS_TEST_TMPDIR/shared-admin-body")" = decoy-ok ]
+    run curl -q --noproxy '*' --silent --fail --cacert "$directory/bearnet-self-signed.pem" \
+        "http://127.0.0.1:$PLAINTEXT_PORT/"
+    [ "$status" -eq 0 ]
 }

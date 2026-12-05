@@ -454,6 +454,9 @@ async fn entry() -> Result<(), CliError> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
     match entry().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

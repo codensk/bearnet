@@ -352,8 +352,14 @@ impl HttpsTransport {
         let metrics = Arc::new(SharedMetrics::new_https(config.mode));
         let socket = open_websocket_with_roots(&https, &metrics, None).await?;
         let mut io = HttpsIo::new(socket, https, config.server_addr);
-        let output =
-            perform_handshake(&mut io, config.server_addr, &config.profile, &metrics).await?;
+        let output = perform_handshake(
+            &mut io,
+            config.server_addr,
+            &config.profile,
+            &metrics,
+            TransportKind::Https,
+        )
+        .await?;
         let session = Session::with_limits(output, config.limits, crate::transport::now())?;
         let handle = TransportHandle::new(config, session, io, metrics);
         Ok(Self { handle })

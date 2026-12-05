@@ -20,7 +20,9 @@ caddy_attempt_acme() {
     if [[ -n ${BEARNET_ACME_CA_ROOT:-} ]]; then
         trust_args=(-CAfile "$BEARNET_ACME_CA_ROOT")
     fi
-    BEARNET_ADMIN_PORT="$admin_port" timeout --signal=TERM "${timeout}s" \
+    BEARNET_ADMIN_PORT="$admin_port" XDG_DATA_HOME="${XDG_DATA_HOME:-/var/lib}" \
+        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/var/lib}" \
+        timeout --signal=TERM "${timeout}s" \
         "$caddy" run --config "$config" >"$log_file" 2>&1 &
     local pid=$!
     local probe="${log_file}.certificate"
@@ -63,18 +65,26 @@ caddy_apply_candidate() {
     local final_private_key="$output_dir/bearnet-self-signed.key"
     local candidate_certificate="$candidate/bearnet-self-signed.pem"
     local candidate_private_key="$candidate/bearnet-self-signed.key"
+    local certificate_source=${BEARNET_CERTIFICATE_SOURCE:-$final_certificate}
+    local private_key_source=${BEARNET_PRIVATE_KEY_SOURCE:-$final_private_key}
     local caddy=${BEARNET_CADDY_BIN:-caddy}
 
-    if [[ -e $final_certificate || -e $final_private_key ]]; then
-        if [[ ! -f $final_certificate || ! -f $final_private_key ]]; then
+    if [[ -e $certificate_source || -e $private_key_source ]]; then
+        if [[ ! -f $certificate_source || ! -f $private_key_source ]]; then
             printf 'Ошибка: прежняя пара сертификат/ключ повреждена; файлы не изменены.\n' >&2
             return 1
         fi
-        cp -- "$final_certificate" "$candidate_certificate"
-        cp -- "$final_private_key" "$candidate_private_key"
+        cp -- "$certificate_source" "$candidate_certificate"
+        cp -- "$private_key_source" "$candidate_private_key"
     fi
     mkdir -p -- "$candidate/caddy"
     cp -- "$root_dir"/deploy/caddy/*.snippet "$candidate/caddy/"
+    local admin_snippet="$candidate/caddy/admin.snippet"
+    local admin_content
+    admin_content=$(<"$admin_snippet")
+    # shellcheck disable=SC2016
+    admin_content=${admin_content//'{$BEARNET_ADMIN_PORT:8443}'/${BEARNET_ADMIN_PORT:-8443}}
+    printf '%s\n' "$admin_content" >"$admin_snippet"
 
     if ! BEARNET_CERTIFICATE_PATH="$final_certificate" \
         BEARNET_PRIVATE_KEY_PATH="$final_private_key" \
@@ -83,6 +93,7 @@ caddy_apply_candidate() {
         "$root_dir/scripts/render-caddyfile.sh" "$candidate/Caddyfile" \
         >"$candidate/render.out" 2>"$candidate/render.log"; then
         printf 'Ошибка: не удалось подготовить конфигурацию Caddy. Прежние файлы сохранены.\n' >&2
+        cat -- "$candidate/render.log" >&2
         return 1
     fi
 
@@ -91,6 +102,7 @@ caddy_apply_candidate() {
         "$caddy" validate --config "$candidate/Caddyfile" --adapter caddyfile \
         >"$candidate/validate.log" 2>&1; then
         printf 'Ошибка: caddy validate отклонил candidate-конфигурацию. Прежние файлы сохранены.\n' >&2
+        cat -- "$candidate/validate.log" >&2
         return 1
     fi
 

@@ -174,9 +174,9 @@ SCRIPT
     [ "$status" -eq 0 ]
     printf '%s\n' \
         update \
-        'install -y --no-install-recommends ca-certificates curl gpg gpgv iproute2 nftables openssl python3' \
+        'install -y --no-install-recommends ca-certificates curl gpg gpg-agent gpgv iproute2 nftables openssl python3' \
         update \
-        'install -y --no-install-recommends ca-certificates curl gpg gpgv iproute2 nftables openssl python3' \
+        'install -y --no-install-recommends ca-certificates curl gpg gpg-agent gpgv iproute2 nftables openssl python3' \
         > "$BATS_TEST_TMPDIR/expected-apt"
     assert_file_equals "$BATS_TEST_TMPDIR/expected-apt" "$BATS_TEST_TMPDIR/apt-args"
     printf 'caddy\ncaddy\n' > "$BATS_TEST_TMPDIR/expected-caddy"

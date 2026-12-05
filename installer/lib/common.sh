@@ -64,7 +64,10 @@ installer_on_terminate() {
 runtime_init() {
     umask 077
     mkdir -p -- "$BEARNET_STATE_ROOT" "$BEARNET_CONFIG_ROOT" "$BEARNET_LOG_ROOT"
-    chmod 700 "$BEARNET_STATE_ROOT" "$BEARNET_CONFIG_ROOT" "$BEARNET_LOG_ROOT"
+    chmod 700 "$BEARNET_STATE_ROOT" "$BEARNET_LOG_ROOT"
+    if [[ ! -f $BEARNET_CONFIG_ROOT/control.toml ]]; then
+        chmod 700 "$BEARNET_CONFIG_ROOT"
+    fi
     log_init
 }
 

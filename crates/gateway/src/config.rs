@@ -104,9 +104,7 @@ fn open_static_file(path: &Path) -> Result<fs::File, ConfigError> {
         return Err(ConfigError::NotRegularFile);
     }
     let current_user = unsafe { libc::geteuid() };
-    if metadata.mode() & 0o022 != 0
-        || (metadata.uid() != 0 && metadata.uid() != current_user)
-    {
+    if metadata.mode() & 0o022 != 0 || (metadata.uid() != 0 && metadata.uid() != current_user) {
         return Err(ConfigError::UnsafePermissions);
     }
     Ok(file)

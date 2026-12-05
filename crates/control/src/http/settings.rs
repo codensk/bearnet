@@ -1,5 +1,5 @@
 use super::{control_error, identity, json_ok, json_rejection, AdminIdentity, AdminServices};
-use crate::SettingsInput;
+use crate::{Error, SettingsInput};
 use axum::{
     extract::State, http::StatusCode, response::Response, routing::get, Extension, Json, Router,
 };
@@ -32,12 +32,15 @@ async fn apply(
         Ok(request) => request,
         Err(rejection) => return json_rejection(rejection),
     };
-    match services.settings.apply_at(
-        &self::identity(identity).username,
-        request.expected_revision,
-        request.settings,
-    ) {
-        Ok(settings) => json_ok(StatusCode::OK, &settings),
-        Err(error) => control_error(error),
+    let settings = std::sync::Arc::clone(&services.settings);
+    let actor = self::identity(identity).username;
+    let result = tokio::task::spawn_blocking(move || {
+        settings.apply_at(&actor, request.expected_revision, request.settings)
+    })
+    .await;
+    match result {
+        Ok(Ok(settings)) => json_ok(StatusCode::OK, &settings),
+        Ok(Err(error)) => control_error(error),
+        Err(_) => control_error(Error::MaintenanceUnavailable),
     }
 }

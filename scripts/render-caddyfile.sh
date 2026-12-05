@@ -34,7 +34,6 @@ valid_port "$ADMIN_PORT" || fail
 if [[ -n $ADMIN_HTTPS_PORT ]]; then
     valid_port "$ADMIN_HTTPS_PORT" || fail
     (( 10#$HTTPS_PORT != 10#$ADMIN_HTTPS_PORT )) || fail
-    (( 10#$ADMIN_PORT != 10#$ADMIN_HTTPS_PORT )) || fail
 fi
 
 if [[ -n $DOMAIN ]]; then
@@ -72,7 +71,24 @@ case $BIND_ADDRESSES in
     '0.0.0.0 ::'|':: 0.0.0.0')
         BIND_CONFIG=$'\tbind tcp4/0.0.0.0 tcp6/::'
         ;;
-    *) fail ;;
+    *)
+        BIND_CONFIG=$'\tbind'
+        read -r -a BIND_LIST <<< "$BIND_ADDRESSES"
+        for ADDRESS in "${BIND_LIST[@]}"; do
+            NORMALIZED=$(python3 - "$ADDRESS" <<'PY'
+import ipaddress
+import sys
+
+try:
+    address = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    raise SystemExit(1)
+print(f"tcp{address.version}/{address.compressed}")
+PY
+) || fail
+            BIND_CONFIG+=" $NORMALIZED"
+        done
+        ;;
 esac
 
 ACME_CONFIG=

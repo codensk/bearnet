@@ -64,6 +64,18 @@ SCRIPT
     [ "${lines[2]}" = "/var/log/bearnet" ]
 }
 
+@test "rerun preserves service access to the existing configuration directory" {
+    mkdir -p "$BEARNET_CONFIG_ROOT"
+    chmod 750 "$BEARNET_CONFIG_ROOT"
+    touch "$BEARNET_CONFIG_ROOT/control.toml"
+    make_script <<'SCRIPT'
+runtime_init
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+    assert_mode 750 "$BEARNET_CONFIG_ROOT"
+}
+
 @test "main initializes redirected roots with restrictive permissions and a UTC log" {
     run bash "$INSTALLER_ENTRYPOINT"
     [ "$status" -eq 0 ]

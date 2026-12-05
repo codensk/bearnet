@@ -94,6 +94,8 @@ pub enum Error {
     SettingsNotInitialized,
     #[error("settings serialization failed")]
     SettingsSerialization,
+    #[error("settings rendering or activation failed")]
+    SettingsRender,
     #[error("stored settings are invalid")]
     InvalidSettingsStorage,
     #[error("control configuration is invalid")]

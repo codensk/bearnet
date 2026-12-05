@@ -75,6 +75,8 @@ struct MaintenanceRequest {
 pub struct MaintenanceService {
     socket_path: PathBuf,
     timeout: Duration,
+    #[cfg(target_os = "linux")]
+    client_path: Option<PathBuf>,
 }
 
 impl MaintenanceService {
@@ -86,7 +88,28 @@ impl MaintenanceService {
         Self {
             socket_path: path.as_ref().to_path_buf(),
             timeout,
+            #[cfg(target_os = "linux")]
+            client_path: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn production() -> Self {
+        Self::with_privileged_client("/opt/bearnet/libexec/bearnet-maintenance-client")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_privileged_client(path: impl AsRef<std::path::Path>) -> Self {
+        Self {
+            socket_path: PathBuf::from("/run/bearnet/helper.sock"),
+            timeout: DEFAULT_TIMEOUT,
+            client_path: Some(path.as_ref().to_path_buf()),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn production() -> Self {
+        Self::new("/run/bearnet/helper.sock")
     }
 
     pub async fn status(&self) -> Result<MaintenanceStatus> {
@@ -140,6 +163,19 @@ impl MaintenanceService {
         if request.len() > MAX_REQUEST_BYTES {
             return Err(Error::MaintenanceProtocol);
         }
+        if self.client_path.is_some() {
+            let timeout = if matches!(
+                operation,
+                MaintenanceOperation::ApplyUpdate | MaintenanceOperation::Rollback
+            ) {
+                Duration::from_secs(185)
+            } else {
+                self.timeout
+            };
+            return tokio::time::timeout(timeout, self.call_privileged(&request))
+                .await
+                .map_err(|_| Error::MaintenanceTimeout)?;
+        }
         let call = async {
             validate_socket(&self.socket_path)?;
             let mut stream = UnixStream::connect(&self.socket_path)
@@ -187,6 +223,72 @@ impl MaintenanceService {
         tokio::time::timeout(self.timeout, call)
             .await
             .map_err(|_| Error::MaintenanceTimeout)?
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn call_privileged(&self, request: &[u8]) -> Result<MaintenanceStatus> {
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut child = tokio::process::Command::new(
+            self.client_path
+                .as_ref()
+                .ok_or(Error::MaintenanceUnavailable)?,
+        )
+        .arg("--client")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Error::MaintenanceUnavailable)?;
+        let mut stdin = child.stdin.take().ok_or(Error::MaintenanceUnavailable)?;
+        stdin
+            .write_all(request)
+            .await
+            .map_err(|_| Error::MaintenanceUncertain)?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|_| Error::MaintenanceUncertain)?;
+        drop(stdin);
+        let mut stdout = child.stdout.take().ok_or(Error::MaintenanceUncertain)?;
+        let mut response = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = stdout
+                .read(&mut buffer)
+                .await
+                .map_err(|_| Error::MaintenanceUncertain)?;
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&buffer[..read]);
+            if response.len() > MAX_RESPONSE_BYTES {
+                return Err(Error::MaintenanceProtocol);
+            }
+            if response.contains(&b'\n') {
+                break;
+            }
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| Error::MaintenanceUncertain)?;
+        if !status.success() {
+            return Err(Error::MaintenanceUncertain);
+        }
+        let newline = response
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or(Error::MaintenanceProtocol)?;
+        if response[newline + 1..]
+            .iter()
+            .any(|byte| !byte.is_ascii_whitespace())
+        {
+            return Err(Error::MaintenanceProtocol);
+        }
+        serde_json::from_slice(&response[..newline]).map_err(|_| Error::MaintenanceProtocol)
     }
 
     #[cfg(not(target_os = "linux"))]

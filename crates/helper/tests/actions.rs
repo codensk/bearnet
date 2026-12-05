@@ -8,9 +8,9 @@ mod actions;
 mod protocol;
 
 use actions::{
-    ActionError, ActionExecutor, ActionService, ExecutionLock, SystemActionExecutor,
     clear_artifact_test_hook, clear_directory_sync_observer, set_artifact_test_hook,
-    set_directory_sync_observer,
+    set_directory_sync_observer, ActionError, ActionExecutor, ActionService, ExecutionLock,
+    SystemActionExecutor,
 };
 use protocol::{MaintenanceReceiptOutcome, MaintenanceState, OperationKind};
 use std::collections::HashSet;
@@ -441,22 +441,22 @@ fn system_executor_rejects_unsafe_executables_and_missing_artifacts() {
     assert_eq!(executor.available_version().unwrap(), None);
     fs::remove_file(&update).unwrap();
     assert!(executor
-            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
-            .is_err());
+        .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+        .is_err());
     write_file(&update, "#!/bin/sh\nexit 0\n", 0o600);
     assert!(executor
-            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
-            .is_err());
+        .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+        .is_err());
     fs::set_permissions(&update, fs::Permissions::from_mode(0o775)).unwrap();
     assert!(executor
-            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
-            .is_err());
+        .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+        .is_err());
     fs::set_permissions(&update, fs::Permissions::from_mode(0o700)).unwrap();
     std::os::unix::fs::chown(&update, Some(65534), Some(65534)).unwrap();
     assert_eq!(fs::metadata(&update).unwrap().uid(), 65534);
     assert!(executor
-            .execute(OperationKind::ApplyUpdate, id, &execution_lock)
-            .is_err());
+        .execute(OperationKind::ApplyUpdate, id, &execution_lock)
+        .is_err());
 
     write_file(&version, "1.0.0\n", 0o600);
     write_file(
@@ -713,7 +713,6 @@ fn restart_reconciles_killed_accepted_operation_to_failed_without_retry() {
     assert_eq!(executor.calls().len(), 1);
 }
 
-
 struct ReleaseGuard {
     path: PathBuf,
 }
@@ -825,7 +824,10 @@ fn surviving_action_retains_exclusion_until_the_real_child_exits_after_restart()
     wait_for_path(&started);
     first_helper.kill().unwrap();
     first_helper.wait().unwrap();
-    assert!(!finished.exists(), "blocking action did not survive helper kill");
+    assert!(
+        !finished.exists(),
+        "blocking action did not survive helper kill"
+    );
 
     let (mut second_helper, second_result) = spawn_surviving_system_action(
         &state,
@@ -869,7 +871,6 @@ fn surviving_action_retains_exclusion_until_the_real_child_exits_after_restart()
     }
 }
 
-
 #[test]
 fn metadata_read_survives_directory_substitution_between_validation_and_use() {
     if unsafe { libc::geteuid() } != 0 {
@@ -911,12 +912,18 @@ fn script_execution_survives_file_substitution_between_validation_and_use() {
     let version = directory.path().join("VERSION");
     write_file(
         &update,
-        &format!("#!/bin/sh\n/bin/echo original:$BEARNET_OPERATION_ID > {}\n", log.display()),
+        &format!(
+            "#!/bin/sh\n/bin/echo original:$BEARNET_OPERATION_ID > {}\n",
+            log.display()
+        ),
         0o700,
     );
     write_file(
         &replacement,
-        &format!("#!/bin/sh\n/bin/echo substituted:$BEARNET_OPERATION_ID > {}\n", log.display()),
+        &format!(
+            "#!/bin/sh\n/bin/echo substituted:$BEARNET_OPERATION_ID > {}\n",
+            log.display()
+        ),
         0o700,
     );
     write_file(&version, "1.0.0\n", 0o600);
@@ -964,7 +971,6 @@ fn system_executor_rejects_group_writable_and_non_root_ancestors() {
         assert!(executor.current_version().is_err());
     }
 }
-
 
 #[derive(Clone)]
 struct ObservedExecutor {
@@ -1027,7 +1033,10 @@ fn nested_state_creation_fsyncs_each_new_parent_before_execution() {
             .iter()
             .position(|event| event == &expected)
             .unwrap_or_else(|| panic!("missing parent fsync: {expected}; events={events:?}"));
-        assert!(synced < execute, "parent fsync followed execution: {events:?}");
+        assert!(
+            synced < execute,
+            "parent fsync followed execution: {events:?}"
+        );
     }
 }
 
@@ -1075,7 +1084,6 @@ fn nested_state_creation_survives_abrupt_exit_and_restart() {
     assert_eq!(executor.calls().len(), 1);
 }
 
-
 #[test]
 fn existing_state_after_mkdir_crash_window_syncs_parent_before_execution() {
     let directory = tempdir().unwrap();
@@ -1110,7 +1118,10 @@ fn existing_state_after_mkdir_crash_window_syncs_parent_before_execution() {
         .iter()
         .position(|event| event == &expected)
         .unwrap_or_else(|| panic!("existing state parent was not synced: {events:?}"));
-    assert!(synced < execute, "parent sync followed execution: {events:?}");
+    assert!(
+        synced < execute,
+        "parent sync followed execution: {events:?}"
+    );
 }
 
 #[test]
@@ -1147,8 +1158,9 @@ fn deepest_existing_ancestor_crash_window_syncs_its_parent_before_nested_executi
     let synced = events
         .iter()
         .position(|event| event == &expected)
-        .unwrap_or_else(|| {
-            panic!("deepest existing ancestor's parent was not synced: {events:?}")
-        });
-    assert!(synced < execute, "ancestor parent sync followed execution: {events:?}");
+        .unwrap_or_else(|| panic!("deepest existing ancestor's parent was not synced: {events:?}"));
+    assert!(
+        synced < execute,
+        "ancestor parent sync followed execution: {events:?}"
+    );
 }

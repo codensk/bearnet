@@ -1,0 +1,35 @@
+[Unit]
+Description=BearNet fixed maintenance helper
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/opt/bearnet/bin/bearnet-helper
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_KILL
+UMask=0077
+RuntimeDirectory=bearnet
+RuntimeDirectoryMode=0755
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/etc/bearnet /var/lib/bearnet /run/bearnet /var/lib/caddy /var/log/bearnet
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+FinalKillSignal=SIGKILL
+
+[Install]
+WantedBy=multi-user.target

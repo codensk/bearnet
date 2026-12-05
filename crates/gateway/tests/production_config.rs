@@ -84,7 +84,10 @@ fn write_private(path: &Path, contents: &[u8]) {
 }
 
 fn assert_rejected(output: Output, category: &str) {
-    assert!(!output.status.success(), "invalid input unexpectedly started");
+    assert!(
+        !output.status.success(),
+        "invalid input unexpectedly started"
+    );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains(category),
@@ -138,7 +141,10 @@ fn rejects_wrong_url_address_and_runtime_path_values() {
         ("tunnel_upstream", "127.0.0.1:0"),
         ("decoy_upstream", "http://127.0.0.1:9/"),
         ("decoy_upstream", "https://"),
-        ("decoy_upstream", "https://user:never-print-this-value@127.0.0.1:9/"),
+        (
+            "decoy_upstream",
+            "https://user:never-print-this-value@127.0.0.1:9/",
+        ),
         ("runtime_path", ""),
     ];
 

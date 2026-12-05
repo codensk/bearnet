@@ -104,9 +104,7 @@ async fn open_snapshot(path: &Path) -> Result<tokio::fs::File, RuntimeReloadErro
         .map_err(RuntimeReloadError::Io)
 }
 
-fn parse_snapshot(
-    bytes: &[u8],
-) -> Result<(u64, HashMap<[u8; 32], ProfileId>), RuntimeReloadError> {
+fn parse_snapshot(bytes: &[u8]) -> Result<(u64, HashMap<[u8; 32], ProfileId>), RuntimeReloadError> {
     let snapshot: RuntimeSnapshot =
         serde_json::from_slice(bytes).map_err(|_| RuntimeReloadError::InvalidSnapshot)?;
     snapshot.into_credential_hashes()

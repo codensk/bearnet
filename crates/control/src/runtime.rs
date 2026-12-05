@@ -137,6 +137,20 @@ fn write_and_rename(
     bytes: &[u8],
     #[cfg(test)] faults: Option<&RuntimeFaults>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    let shared_metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_file() => {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = metadata.permissions().mode() & 0o777;
+            if !matches!(mode, 0o600 | 0o640) {
+                return Err(Error::InvalidRuntimeSnapshot);
+            }
+            Some((metadata.uid(), metadata.gid(), mode))
+        }
+        Ok(_) => return Err(Error::InvalidRuntimeSnapshot),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(Error::RuntimeIo(error)),
+    };
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -145,6 +159,16 @@ fn write_and_rename(
         options.mode(0o600);
     }
     let mut file = options.open(temporary).map_err(Error::RuntimeIo)?;
+    #[cfg(unix)]
+    if let Some((uid, gid, mode)) = shared_metadata {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+            return Err(Error::RuntimeIo(std::io::Error::last_os_error()));
+        }
+        fs::set_permissions(temporary, fs::Permissions::from_mode(mode))
+            .map_err(Error::RuntimeIo)?;
+    }
     file.write_all(bytes).map_err(Error::RuntimeIo)?;
     file.sync_all().map_err(Error::RuntimeIo)?;
     drop(file);
