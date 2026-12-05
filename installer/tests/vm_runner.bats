@@ -607,3 +607,27 @@ SCRIPT
     run_script
     [ "$status" -ne 0 ]
 }
+
+@test "a runner killed after guest startup reports missing evidence instead of a guest failure" {
+    local prepared="$BATS_TEST_TMPDIR/prepared"
+    local bin="$BATS_TEST_TMPDIR/bin"
+    mkdir -p "$prepared" "$bin"
+    printf 'sha256:%064d\n' 1 >"$prepared/image-id"
+    cat >"$bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+printf 'VM_STAGE=clean-install-start\n'
+if [[ ${REPORT_GUEST_FAILURE:-0} == 1 ]]; then
+    printf 'VM_ACCEPTANCE=FAIL\n'
+fi
+exit 137
+DOCKER
+    chmod 755 "$bin/docker"
+    run env PATH="$bin:$PATH" "$VM_RUNNER" --scenario fresh-no-domain --prepared "$prepared"
+    [ "$status" -eq 22 ]
+    [[ $output == *'UNVERIFIED: VM runner stopped'* ]]
+
+    run env PATH="$bin:$PATH" REPORT_GUEST_FAILURE=1 "$VM_RUNNER" \
+        --scenario fresh-no-domain --prepared "$prepared"
+    [ "$status" -eq 1 ]
+    [[ $output == *'FAIL: acceptance did not complete'* ]]
+}

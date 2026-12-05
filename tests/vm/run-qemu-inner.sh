@@ -41,6 +41,7 @@ mkdir -p "$WORK/payload/tests/vm/python"
 cp -a /usr/lib/python3/dist-packages/tomli "$WORK/payload/tests/vm/python/"
 if [[ $SCENARIO == fresh-domain || $SCENARIO == acme-retry ]]; then
     cp -a /opt/bearnet/acme "$WORK/payload/tests/vm/acme"
+    chmod -R u+rwX "$WORK/payload/tests/vm/acme"
     # Use the same production Caddy service and cert verification with a disposable CA.
     python3 - "$WORK/payload/deploy/Caddyfile.template" <<'PY_FIXTURE'
 from pathlib import Path
@@ -73,7 +74,6 @@ for release in "$WORK/public"/*; do
         --armor --detach-sign --output "$release/manifest.json.asc" "$release/manifest.json"
 done
 printf '%s' "$FINGERPRINT" >"$WORK/release-fingerprint"
-qemu-img info --output=json /vm/cloud.qcow2 >/dev/null
 # shellcheck disable=SC2016
 if ! env BEARNET_RELEASE_TEST_MODE=1 \
     BEARNET_RELEASE_KEYRING="$WORK/release-public.asc" \

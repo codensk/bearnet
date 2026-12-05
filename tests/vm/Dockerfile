@@ -47,11 +47,10 @@ ARG VM_ARCH=x86_64
 RUN set -eu; \
     case "$VM_ARCH" in x86_64) arch=amd64;; arm64) arch=arm64;; *) exit 2;; esac; \
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go install \
-        github.com/letsencrypt/pebble/v2/cmd/pebble@v2.6.0 \
-        github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.6.0; \
+        github.com/letsencrypt/pebble/v2/cmd/pebble@v2.6.0; \
     mkdir -p /out/certs; \
-    find /go/bin -type f \( -name pebble -o -name pebble-challtestsrv \) -exec cp '{}' /out/ \;; \
-    test -x /out/pebble && test -x /out/pebble-challtestsrv; \
+    find /go/bin -type f -name pebble -exec cp '{}' /out/ \;; \
+    test -x /out/pebble; \
     cp /go/pkg/mod/github.com/letsencrypt/pebble/v2@v2.6.0/test/certs/pebble.minica.pem /out/certs/; \
     cp -R /go/pkg/mod/github.com/letsencrypt/pebble/v2@v2.6.0/test/certs/localhost /out/certs/
 

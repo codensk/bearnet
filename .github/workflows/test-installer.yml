@@ -38,14 +38,20 @@ jobs:
           sudo mkdir -p /opt/pebble/test
           sudo cp -R "$(go env GOPATH)/pkg/mod/github.com/letsencrypt/pebble/v2@v2.6.0/test/certs" /opt/pebble/test/
           sudo chmod -R a+rX /opt/pebble
-      - name: Run installer tests
-        run: bats installer/tests
+      - name: Run installer tests in an isolated network namespace
+        run: |
+          sudo env "PATH=$PATH" unshare --net -- bash -Eeuo pipefail -c '
+            ip link set lo up
+            exec bats installer/tests
+          '
+
       - name: Run local signed release and dry-run publish tests
         run: tests/release/test-pipeline.sh
       - name: Check changed shell boundaries
         run: |
           shellcheck installer/install.sh installer/lib/*.sh scripts/release/*.sh release-public/install.sh
           shellcheck installer/tests/download.bats installer/tests/preflight.bats tests/release/test-pipeline.sh
+          shellcheck tests/vm/*.sh tests/vm/scenarios/*.sh
       - name: Install isolated pinned workflow linter
         run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
       - name: Validate workflows

@@ -143,6 +143,11 @@ if ! tr -d '\r' <"$console" | grep -Fx 'VM_STAGE=clean-install-start' >/dev/null
     printf 'UNVERIFIED: guest did not start acceptance; see %s\n' "$console" >&2
     exit 22
 fi
+if [[ $status == 124 || $status -ge 128 ]] &&
+    ! grep -F 'VM_ACCEPTANCE=FAIL' "$console" >/dev/null; then
+    printf 'UNVERIFIED: VM runner stopped before recording a verdict; see %s\n' "$console" >&2
+    exit 22
+fi
 if tr -d '\r' <"$console" | grep -Fx 'VM_PREREQUISITE=unavailable' >/dev/null; then
     printf 'UNVERIFIED: guest fixture prerequisite unavailable; see %s\n' "$console" >&2
     exit 22

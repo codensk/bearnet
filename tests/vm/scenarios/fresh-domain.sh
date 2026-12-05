@@ -32,18 +32,13 @@ domain_inputs() {
 
 start_local_acme() {
     local fixture=/mnt/bearnet/tests/vm/acme
-    "$fixture/pebble-challtestsrv" -dnsserver 127.0.0.1:15353 \
-        -defaultIPv4 "$VM_PUBLIC_ADDRESS" -defaultIPv6 '' \
-        -http01 '' -https01 '' -tlsalpn01 '' -management '' \
-        >"$PRIVATE/acme-dns.log" 2>&1 &
-    PIDS+=("$!")
     cat >"$PRIVATE/pebble.json" <<JSON
 {"pebble":{"listenAddress":"127.0.0.1:14000","managementListenAddress":"127.0.0.1:15000",
 "certificate":"$fixture/certs/localhost/cert.pem","privateKey":"$fixture/certs/localhost/key.pem",
 "httpPort":80,"tlsPort":443,"externalAccountBindingRequired":false}}
 JSON
     PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 PEBBLE_AUTHZREUSE=0 \
-        "$fixture/pebble" -config "$PRIVATE/pebble.json" -dnsserver 127.0.0.1:15353 \
+        "$fixture/pebble" -config "$PRIVATE/pebble.json" -dnsserver "$BEARNET_DNS_SERVER:$BEARNET_DNS_PORT" \
         >"$PRIVATE/pebble.log" 2>&1 &
     PIDS+=("$!")
     local _attempt
