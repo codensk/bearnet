@@ -57,6 +57,29 @@ impl SettingsRenderer {
         require_root()?;
         let config = self.load_static_config()?;
         let settings = ValidatedSettings::validate(config.settings.clone(), None, &AvailablePorts)?;
+        self.render_without_restart(config, settings)
+    }
+
+    pub fn render_restored(&self) -> Result<()> {
+        require_root()?;
+        let mut config = self.load_static_config()?;
+        // Read-only access avoids creating root-owned WAL or SHM files before Control starts.
+        let connection = rusqlite::Connection::open_with_flags(
+            &config.database_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if let Some(active) = active_settings(&connection)? {
+            config.settings = settings_input(&active.settings);
+        }
+        let settings = ValidatedSettings::validate(config.settings.clone(), None, &AvailablePorts)?;
+        self.render_without_restart(config, settings)
+    }
+
+    fn render_without_restart(
+        &self,
+        config: ControlConfig,
+        settings: ValidatedSettings,
+    ) -> Result<()> {
         let id = Uuid::new_v4();
         let transaction = self.create_transaction(id)?;
         let result = self.render_transaction(&transaction, config, settings, false);
@@ -226,15 +249,7 @@ impl SettingsRenderer {
                 endpoint: format!("http://127.0.0.1:{}", settings.admin_port),
                 service_token: &config.service_token,
             },
-            profiles: snapshot
-                .profiles
-                .iter()
-                .map(|profile| ServerProfile {
-                    id: profile.id,
-                    public_key: profile.public_key.clone(),
-                    tunnel_ips: profile.tunnel_ips.clone(),
-                })
-                .collect(),
+            profiles: server_profiles(snapshot),
         };
         let gateway = GatewayDocument {
             version: 1,
@@ -779,10 +794,22 @@ struct ServerControl<'a> {
 }
 
 #[derive(Serialize)]
-struct ServerProfile {
+pub(crate) struct ServerProfile {
     id: Uuid,
     public_key: String,
     tunnel_ips: Vec<IpAddr>,
+}
+
+pub(crate) fn server_profiles(snapshot: &RuntimeSnapshot) -> Vec<ServerProfile> {
+    snapshot
+        .profiles
+        .iter()
+        .map(|profile| ServerProfile {
+            id: profile.id,
+            public_key: profile.public_key.clone(),
+            tunnel_ips: profile.tunnel_ips.clone(),
+        })
+        .collect()
 }
 
 #[derive(Serialize)]

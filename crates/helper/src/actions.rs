@@ -16,7 +16,6 @@ use uuid::Uuid;
 pub const UPDATE_PROGRAM: &str = "/opt/bearnet/libexec/bearnet-update";
 pub const ROLLBACK_PROGRAM: &str = "/opt/bearnet/libexec/bearnet-rollback";
 pub const CURRENT_VERSION_FILE: &str = "/opt/bearnet/VERSION";
-pub const VERIFIED_UPDATE_FILE: &str = "/var/lib/bearnet/verified-update.json";
 pub const OPERATION_ID_ENV: &str = "BEARNET_OPERATION_ID";
 
 static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -523,7 +522,7 @@ pub struct SystemActionExecutor {
     update_program: PathBuf,
     rollback_program: PathBuf,
     current_version_file: PathBuf,
-    verified_update_file: PathBuf,
+    verified_update_file: Option<PathBuf>,
 }
 
 impl Default for SystemActionExecutor {
@@ -532,7 +531,9 @@ impl Default for SystemActionExecutor {
             update_program: PathBuf::from(UPDATE_PROGRAM),
             rollback_program: PathBuf::from(ROLLBACK_PROGRAM),
             current_version_file: PathBuf::from(CURRENT_VERSION_FILE),
-            verified_update_file: PathBuf::from(VERIFIED_UPDATE_FILE),
+            // Release operations are confirmed locally. These fixed programs apply and
+            // recover Control settings and cannot replace an installed release.
+            verified_update_file: None,
         }
     }
 }
@@ -550,7 +551,7 @@ impl SystemActionExecutor {
             update_program: update_program.as_ref().to_path_buf(),
             rollback_program: rollback_program.as_ref().to_path_buf(),
             current_version_file: current_version_file.as_ref().to_path_buf(),
-            verified_update_file: verified_update_file.as_ref().to_path_buf(),
+            verified_update_file: Some(verified_update_file.as_ref().to_path_buf()),
         }
     }
 
@@ -578,7 +579,10 @@ impl ActionExecutor for SystemActionExecutor {
             version: String,
         }
 
-        let bytes = match read_root_owned_file(&self.verified_update_file) {
+        let Some(path) = &self.verified_update_file else {
+            return Ok(None);
+        };
+        let bytes = match read_root_owned_file(path) {
             Ok(bytes) => bytes,
             Err(error) if error.0 == "not found" => return Ok(None),
             Err(error) => return Err(error),

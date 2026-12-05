@@ -39,6 +39,8 @@ source "$INSTALLER_DIR/lib/firewall.sh"
 source "$INSTALLER_DIR/lib/bootstrap.sh"
 # shellcheck source=/dev/null
 source "$INSTALLER_DIR/lib/verify_install.sh"
+# shellcheck source=/dev/null
+source "$INSTALLER_DIR/lib/rollback.sh"
 
 main() {
     if [[ $# -ne 0 ]]; then
@@ -51,6 +53,16 @@ main() {
         return 0
     fi
     preflight_root
+    maintenance_lock
+    if [[ $MAINTENANCE_PENDING != - ]]; then
+        log_error "Pending release recovery. Run bearnetctl before reinstalling."
+        return 1
+    fi
+    if [[ -f $BEARNET_INSTALL_ROOT/VERSION &&
+        $(<"$BEARNET_INSTALL_ROOT/VERSION") != "$BEARNET_RELEASE_VERSION" ]]; then
+        log_error "Use bearnetctl update --version to replace the installed release."
+        return 1
+    fi
     detect_platform
     install_packages
     preflight_resources
@@ -64,6 +76,7 @@ main() {
     download_verified_release "$BEARNET_RELEASE_VERSION" "$download_directory"
     local archive="$download_directory/bearnet-linux-$BEARNET_ARCH.tar.gz"
     install_production "$archive" "$BEARNET_RELEASE_VERSION"
+    state_set release.base-url "$BEARNET_RELEASE_BASE_URL"
     log_info "BearNet production services установлены и проверены; bootstrap-секрет находится только в $BEARNET_BOOTSTRAP_PATH."
 }
 

@@ -13,6 +13,7 @@ setup() {
     export PTY_OUTPUT="$BATS_TEST_TMPDIR/pty-output"
     export TERMINAL_OUTPUT_INDEX=0
     umask 077
+    export BEARNET_CTL_PATH="$BATS_TEST_TMPDIR/sbin/bearnetctl"
     export BEARNET_INSTALL_ROOT="$BATS_TEST_TMPDIR/opt-bearnet"
     export BEARNET_SYSTEMD_ROOT="$BATS_TEST_TMPDIR/systemd"
     export BEARNET_SYSCTL_ROOT="$BATS_TEST_TMPDIR/sysctl.d"
@@ -46,6 +47,9 @@ SCRIPT
             systemd-analyze verify "$BEARNET_SYSTEMD_ROOT/$unit.service"
         fi
     done
+    [ -f "$BEARNET_SYSTEMD_ROOT/bearnet-recovery.service" ]
+    [ -L "$BEARNET_CTL_PATH" ]
+    assert_mode 700 "$BEARNET_INSTALL_ROOT/installer/bearnetctl.sh"
     [ -f "$BEARNET_SYSCTL_ROOT/bearnet.conf" ]
     [ -f "$BEARNET_LOGROTATE_ROOT/bearnet" ]
     [ -f "$BEARNET_CADDY_DROPIN_ROOT/bearnet.conf" ]

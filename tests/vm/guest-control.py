@@ -122,10 +122,11 @@ def bootstrap():
 def issue():
     with open(SESSION_PATH, encoding="utf-8") as stream:
         session = json.load(stream)
+    quota = 16_777_216 if os.environ.get("BEARNET_VM_SCENARIO") == "update-rollback" else None
     user, _ = request(
         "POST",
         "/api/v1/users",
-        {"name": "Disposable VM", "expires_at": None, "quota_bytes": None, "max_sessions": 2},
+        {"name": "Disposable VM", "expires_at": None, "quota_bytes": quota, "max_sessions": 2},
         201,
         session,
     )
@@ -137,7 +138,16 @@ def issue():
         session,
     )
     private_write(PROFILE_PATH, issued["download"]["contents"])
+    private_write(os.path.join(ROOT, "user-id"), user["id"])
     print("CONTROL_STAGE=profile-issued", flush=True)
+
+
+def reset_quota():
+    with open(SESSION_PATH, encoding="utf-8") as stream:
+        session = json.load(stream)
+    with open(os.path.join(ROOT, "user-id"), encoding="utf-8") as stream:
+        user_id = str(uuid.UUID(stream.read()))
+    request("POST", f"/api/v1/users/{user_id}/reset-quota", {}, 204, session)
 
 
 def apply():
@@ -288,6 +298,7 @@ commands = {
     "bootstrap": bootstrap,
     "issue": issue,
     "apply": apply,
+    "reset-quota": reset_quota,
     "diagnose": diagnose,
     "diagnose-maintenance": diagnose_maintenance,
 }

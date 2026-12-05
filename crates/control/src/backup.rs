@@ -5,7 +5,7 @@ use crate::{
 };
 use age::secrecy::SecretString;
 use bearnet_protocol::IdentityKeyPair;
-use rusqlite::{backup::Backup, Connection, TransactionBehavior};
+use rusqlite::{backup::Backup, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -326,6 +326,29 @@ impl BackupService {
         }
     }
 
+    pub(crate) fn export_local(&self, passphrase: &str) -> Result<AgeEncryptedArchive> {
+        validate_passphrase(passphrase, "")?;
+        let archive = self.export_snapshot(passphrase)?;
+        self.audit_live(AuditAction::BackupExport, "root")?;
+        Ok(archive)
+    }
+
+    pub(crate) fn restore_local(
+        &self,
+        archive: AgeEncryptedArchive,
+        passphrase: &str,
+    ) -> Result<()> {
+        validate_passphrase(passphrase, "")?;
+        let old_connection = self.retire_and_lock_for_restore()?;
+        match self.restore_validated(archive, passphrase, "root", -1, &old_connection) {
+            Ok(prepared) => self.install_prepared(prepared, old_connection).map(|_| ()),
+            Err(error) => {
+                self.resume_after_rollback(&old_connection);
+                Err(error)
+            }
+        }
+    }
+
     fn export_snapshot(&self, passphrase: &str) -> Result<AgeEncryptedArchive> {
         let config_bytes = read_limited(&self.paths.config, MAX_CONFIG_BYTES)?;
         let config_text =
@@ -358,9 +381,9 @@ impl BackupService {
             backup.run_to_completion(128, Duration::ZERO, None)?;
         }
         check_integrity(&destination)?;
-        if let (Some(path), Some(bytes)) = (&self.paths.server_config, &server_config) {
-            validate_dependent_config(path, bytes, &current, &destination)?;
-        }
+        let server_config = server_config
+            .map(|bytes| prepare_exported_server_config(bytes, &current, &destination))
+            .transpose()?;
         drop(destination);
         let metadata = fs::metadata(&snapshot_path).map_err(Error::BackupIo)?;
         if metadata.len() > MAX_DATABASE_BYTES {
@@ -390,7 +413,13 @@ impl BackupService {
             Ok(connection) => connection,
             Err(error) => return Err(error),
         };
-        let result = match self.restore_validated(archive, passphrase, &receipt, &old_connection) {
+        let result = match self.restore_validated(
+            archive,
+            passphrase,
+            &receipt.username,
+            receipt.totp_step,
+            &old_connection,
+        ) {
             Ok(prepared) => self.install_prepared(prepared, old_connection),
             Err(error) => {
                 self.resume_after_rollback(&old_connection);
@@ -408,7 +437,8 @@ impl BackupService {
         &self,
         archive: AgeEncryptedArchive,
         passphrase: &str,
-        receipt: &crate::auth::ReauthReceipt,
+        actor: &str,
+        totp_step: i64,
         old_connection: &Connection,
     ) -> Result<PreparedRestore> {
         let plaintext = decrypt_payload(&archive, passphrase)?;
@@ -417,8 +447,8 @@ impl BackupService {
             return Err(Error::BackupValidation);
         }
         let config = self.validate_restored_config(&parsed.config, &parsed.identity)?;
-        let current_step = Self::current_replay_boundary(old_connection, receipt.totp_step)?;
-        self.stage_restore(&parsed, &config, current_step, &receipt.username)
+        let current_step = Self::current_replay_boundary(old_connection, totp_step)?;
+        self.stage_restore(&parsed, &config, current_step, actor)
     }
 
     fn validate_restored_config(
@@ -458,11 +488,14 @@ impl BackupService {
     }
 
     fn current_replay_boundary(connection: &Connection, receipt_step: i64) -> Result<i64> {
-        let stored: Option<i64> = connection.query_row(
-            "SELECT last_totp_step FROM admins WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
+        let stored: Option<i64> = connection
+            .query_row(
+                "SELECT last_totp_step FROM admins WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         Ok(stored.unwrap_or(receipt_step).max(receipt_step))
     }
 
@@ -503,16 +536,12 @@ impl BackupService {
             .inspect_err(|_| {
                 remove_sidecars(&staged_database);
             })?;
-        if let Some(path) = &staged_server_config {
+        if let Some(server_bytes) = &parsed.server_config {
             let restored_config = ControlConfig::parse(
                 std::str::from_utf8(config).map_err(|_| Error::BackupValidation)?,
             )?;
             let staged_connection = Connection::open(&staged_database)?;
-            let server_bytes = parsed
-                .server_config
-                .as_deref()
-                .ok_or(Error::BackupValidation)?;
-            validate_dependent_config(path, server_bytes, &restored_config, &staged_connection)?;
+            validate_dependent_config(server_bytes, &restored_config, &staged_connection)?;
         }
         let journal = RecoveryJournal {
             version: 1,
@@ -768,15 +797,47 @@ impl BackupService {
     }
 }
 
+fn prepare_exported_server_config(
+    mut bytes: Zeroizing<Vec<u8>>,
+    control: &ControlConfig,
+    database: &Connection,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let text = std::str::from_utf8(&bytes).map_err(|_| Error::BackupValidation)?;
+    let mut document: toml::Table = toml::from_str(text).map_err(|_| Error::BackupValidation)?;
+    if let Some(runtime) = document.get("runtime_path") {
+        if runtime.as_str().map(Path::new) != Some(control.runtime_path.as_path()) {
+            return Err(Error::BackupValidation);
+        }
+        // Production changes the runtime profile snapshot without rewriting server.toml.
+        // Archive the public profile set from the same SQLite snapshot as the backup.
+        let snapshot = crate::profiles::runtime_snapshot(database, 0)?;
+        snapshot.validate()?;
+        let profiles = crate::settings_renderer::server_profiles(&snapshot);
+        document.insert(
+            "profiles".to_owned(),
+            toml::Value::try_from(profiles).map_err(|_| Error::BackupValidation)?,
+        );
+        bytes = Zeroizing::new(
+            toml::to_string(&document)
+                .map_err(|_| Error::BackupValidation)?
+                .into_bytes(),
+        );
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(Error::BackupTooLarge);
+        }
+    }
+    validate_dependent_config(&bytes, control, database)?;
+    Ok(bytes)
+}
+
 fn validate_dependent_config(
-    path: &Path,
     bytes: &[u8],
     control: &ControlConfig,
     database: &Connection,
 ) -> Result<()> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::BackupValidation)?;
     let raw: DependentConfigFile = toml::from_str(text).map_err(|_| Error::BackupValidation)?;
-    let parsed = bearnet_server::ServerConfig::load(path).map_err(|_| Error::BackupValidation)?;
+    let parsed = bearnet_server::ServerConfig::parse(text).map_err(|_| Error::BackupValidation)?;
     parsed.validate().map_err(|_| Error::BackupValidation)?;
     let active = active_settings(database)
         .map_err(|_| Error::BackupValidation)?

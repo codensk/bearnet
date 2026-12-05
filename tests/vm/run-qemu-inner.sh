@@ -2,6 +2,8 @@
 set -Eeuo pipefail
 umask 077
 WORK=/work/bearnet-vm
+SCENARIO=${BEARNET_VM_SCENARIO:-fresh-install}
+case "$SCENARIO" in fresh-install|update-rollback) ;; *) exit 2 ;; esac
 SERVER_PIDS=()
 cleanup() {
     trap - EXIT INT TERM
@@ -22,33 +24,7 @@ printf '<!doctype html><html lang="en"><title>Test website</title><body>BearNet 
 cp -- /opt/bearnet/out/bearnet-linux-x86_64.tar.gz "$WORK/public/0.1.0/"
 cp -a -- /opt/bearnet/src/. "$WORK/payload/"
 cp -- /opt/bearnet/out/bearnet-cli "$WORK/payload/bearnet-cli"
-python3 - "$WORK/public/0.1.0" <<'PY'
-import hashlib
-import json
-import os
-import sys
-from datetime import datetime, timezone
-
-root = sys.argv[1]
-name = "bearnet-linux-x86_64.tar.gz"
-path = os.path.join(root, name)
-with open(path, "rb") as stream:
-    data = stream.read()
-manifest = {
-    "version": "0.1.0",
-    "channel": "beta",
-    "released_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "artifacts": [{
-        "name": name,
-        "os": "linux",
-        "arch": "x86_64",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
-    }],
-}
-with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8") as output:
-    json.dump(manifest, output, separators=(",", ":"))
-PY
+python3 /opt/bearnet/src/tests/vm/release_fixtures.py "$WORK/public" "$SCENARIO"
 
 gpg --homedir "$WORK/gpg" --batch --quiet --generate-key <<'EOF'
 Key-Type: EDDSA
@@ -63,9 +39,10 @@ FINGERPRINT=$(gpg --homedir "$WORK/gpg" --batch --with-colons --list-keys |
     awk -F: '$1 == "fpr" { print $10; exit }')
 gpg --homedir "$WORK/gpg" --batch --quiet --armor --export "$FINGERPRINT" \
     >"$WORK/release-public.asc"
-gpg --homedir "$WORK/gpg" --batch --quiet --yes --local-user "$FINGERPRINT" \
-    --armor --detach-sign --output "$WORK/public/0.1.0/manifest.json.asc" \
-    "$WORK/public/0.1.0/manifest.json"
+for release in "$WORK/public"/*; do
+    gpg --homedir "$WORK/gpg" --batch --quiet --yes --local-user "$FINGERPRINT" \
+        --armor --detach-sign --output "$release/manifest.json.asc" "$release/manifest.json"
+done
 printf '%s' "$FINGERPRINT" >"$WORK/release-fingerprint"
 # shellcheck disable=SC2016
 if ! env BEARNET_RELEASE_TEST_MODE=1 \
@@ -108,6 +85,7 @@ ConditionPathExists=!/var/lib/bearnet-vm/complete
 Type=oneshot
 ExecStartPre=/bin/mkdir -p /mnt/bearnet
 ExecStartPre=/bin/mount -o ro /dev/disk/by-label/BEARNET /mnt/bearnet
+Environment=BEARNET_VM_SCENARIO=@SCENARIO@
 ExecStart=/bin/bash /mnt/bearnet/tests/vm/fresh-install-guest.sh
 ExecStopPost=/bin/sh -c 'if [ -f /var/lib/bearnet-vm/reboot-required ]; then /bin/systemctl reboot; else /bin/systemctl poweroff; fi'
 StandardOutput=tty
@@ -118,6 +96,7 @@ TimeoutStartSec=0
 [Install]
 WantedBy=multi-user.target
 EOF
+sed -i "s/@SCENARIO@/$SCENARIO/" "$WORK/vm-test.service"
 python3 - "$WORK" <<'PY'
 import base64
 import json

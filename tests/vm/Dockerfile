@@ -6,15 +6,18 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
     && rm -rf /var/lib/apt/lists/*
-COPY Cargo.toml Cargo.lock rust-toolchain.toml /src/
+WORKDIR /src
+COPY rust-toolchain.toml /src/
+RUN rustup target add x86_64-unknown-linux-gnu
+COPY Cargo.toml Cargo.lock /src/
 COPY crates /src/crates
 COPY scripts/release /src/scripts/release
-WORKDIR /src
-RUN rustup target add x86_64-unknown-linux-gnu
-RUN cargo build --locked --release --target x86_64-unknown-linux-gnu \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/tmp/bearnet-target,sharing=locked \
+    cargo build --locked --release --target x86_64-unknown-linux-gnu \
         --target-dir /tmp/bearnet-target \
-        -p bearnet-server -p bearnet-control -p bearnet-gateway -p bearnet-helper -p bearnet-cli
-RUN mkdir -p /out \
+        -p bearnet-server -p bearnet-control -p bearnet-gateway -p bearnet-helper -p bearnet-cli \
+    && mkdir -p /out \
     && source scripts/release/build-binaries.sh \
     && package_binaries /tmp/bearnet-target/x86_64-unknown-linux-gnu/release /out/bearnet-linux-x86_64.tar.gz \
     && cp /tmp/bearnet-target/x86_64-unknown-linux-gnu/release/bearnet-cli /out/bearnet-cli

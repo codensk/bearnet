@@ -27,9 +27,8 @@ async fn main() -> ExitCode {
     };
     let result = match command {
         ControlCommand::Serve(config) => run(config).await,
-        ControlCommand::RenderInstall => run_internal(ControlCommand::RenderInstall),
-        ControlCommand::SettingsApply => run_internal(ControlCommand::SettingsApply),
-        ControlCommand::SettingsRollback => run_internal(ControlCommand::SettingsRollback),
+        ControlCommand::Maintenance(command, config) => command.run(&config),
+        command => run_internal(command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -43,15 +42,44 @@ async fn main() -> ExitCode {
 enum ControlCommand {
     Serve(PathBuf),
     RenderInstall,
+    RenderRestored,
+    Maintenance(bearnet_control::maintenance::LocalMaintenance, PathBuf),
     SettingsApply,
     SettingsRollback,
 }
 
 fn control_command() -> Option<ControlCommand> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    use bearnet_control::maintenance::LocalMaintenance;
     match arguments.as_slice() {
         [flag, path] if flag == "--config" => Some(ControlCommand::Serve(PathBuf::from(path))),
         [mode] if mode == "--render-install" => Some(ControlCommand::RenderInstall),
+        [mode] if mode == "--render-restored" => Some(ControlCommand::RenderRestored),
+        [mode, config] if mode == "--maintenance-migrate" => Some(ControlCommand::Maintenance(
+            LocalMaintenance::Migrate,
+            PathBuf::from(config),
+        )),
+        [mode, config] if mode == "--maintenance-info" => Some(ControlCommand::Maintenance(
+            LocalMaintenance::Info,
+            PathBuf::from(config),
+        )),
+        [mode, config] if mode == "--maintenance-bootstrap" => Some(ControlCommand::Maintenance(
+            LocalMaintenance::Bootstrap,
+            PathBuf::from(config),
+        )),
+        [mode, config] if mode == "--maintenance-recover-restore" => Some(
+            ControlCommand::Maintenance(LocalMaintenance::RecoverRestore, PathBuf::from(config)),
+        ),
+        [mode, config] if mode == "--maintenance-backup" => Some(ControlCommand::Maintenance(
+            LocalMaintenance::Backup,
+            PathBuf::from(config),
+        )),
+        [mode, config, archive] if mode == "--maintenance-restore" => {
+            Some(ControlCommand::Maintenance(
+                LocalMaintenance::Restore(PathBuf::from(archive)),
+                PathBuf::from(config),
+            ))
+        }
         [mode] if mode == "--settings-apply" => Some(ControlCommand::SettingsApply),
         [mode] if mode == "--settings-rollback" => Some(ControlCommand::SettingsRollback),
         _ => None,
@@ -65,9 +93,12 @@ fn run_internal(command: ControlCommand) -> Result<()> {
     let renderer = SettingsRenderer::production();
     match command {
         ControlCommand::RenderInstall => renderer.render_install(),
+        ControlCommand::RenderRestored => renderer.render_restored(),
         ControlCommand::SettingsApply => renderer.apply_pending(internal_operation_id()?),
         ControlCommand::SettingsRollback => renderer.rollback_pending(internal_operation_id()?),
-        ControlCommand::Serve(_) => Err(Error::InvalidControlConfig),
+        ControlCommand::Serve(_) | ControlCommand::Maintenance(_, _) => {
+            Err(Error::InvalidControlConfig)
+        }
     }
 }
 

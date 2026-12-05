@@ -392,6 +392,11 @@ secrets = []
 with open("/root/bearnet-bootstrap", encoding="utf-8") as stream:
     bootstrap = json.load(stream)
 secrets.extend(bootstrap[key] for key in ("bootstrap_token", "password", "totp_secret"))
+previous_bootstrap = "/root/bearnet-vm/original-bootstrap.json"
+if os.path.exists(previous_bootstrap):
+    with open(previous_bootstrap, encoding="utf-8") as stream:
+        old = json.load(stream)
+    secrets.extend(old[key] for key in ("bootstrap_token", "password", "totp_secret"))
 with open("/etc/bearnet/control.toml", "rb") as stream:
     config = tomllib.load(stream)
 secrets.extend((config["service_token"], config["server_identity_private_key"]))
@@ -449,6 +454,16 @@ if [[ ! -e $STATE/rebooted ]]; then
     assert_real_release_binaries
     assert_services
     printf 'VM_STAGE=initial-services-ok\n'
+    if [[ ${BEARNET_VM_SCENARIO:-fresh-install} == update-rollback ]]; then
+        CURRENT_STAGE=reissue-pending-bootstrap
+        cp -- /root/bearnet-bootstrap "$PRIVATE/original-bootstrap.json"
+        /usr/local/sbin/bearnetctl reissue-bootstrap
+        if cmp -s "$PRIVATE/original-bootstrap.json" /root/bearnet-bootstrap; then
+            exit 1
+        fi
+        chmod 600 "$PRIVATE/original-bootstrap.json"
+        printf 'UPDATE_STAGE=pending-bootstrap-reissued\n'
+    fi
     run_bounded_stage bootstrap 120 \
         python3 /mnt/bearnet/tests/vm/guest-control.py bootstrap
     run_bounded_stage issue-profile 120 \
@@ -459,6 +474,12 @@ if [[ ! -e $STATE/rebooted ]]; then
     printf 'VM_STAGE=initial-traffic-start\n'
     run_traffic
     printf 'VM_STAGE=initial-traffic-ok\n'
+    if [[ ${BEARNET_VM_SCENARIO:-fresh-install} == update-rollback ]]; then
+        # shellcheck source=/dev/null
+        source /mnt/bearnet/tests/vm/update-rollback.sh
+        run_update_rollback
+        exit 0
+    fi
     run_bounded_stage settings-apply 180 \
         python3 /mnt/bearnet/tests/vm/guest-control.py apply
     CURRENT_STAGE=post-settings-services

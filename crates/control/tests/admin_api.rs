@@ -1738,12 +1738,13 @@ async fn maintenance_recovery_timeout_after_actual_apply_reconciles_exact_receip
     let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_millis(50));
     let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let peer_applied = applied.clone();
+    let (resume_peer, resume) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let (stream, request) = accept_helper_request(&listener).await;
         assert_eq!(request["operation"], "apply_update");
         peer_applied.store(true, std::sync::atomic::Ordering::SeqCst);
         let first_id = request["operation_id"].as_str().unwrap().to_owned();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        resume.await.unwrap();
         drop(stream);
 
         let (mut stream, request) = accept_helper_request(&listener).await;
@@ -1792,6 +1793,7 @@ async fn maintenance_recovery_timeout_after_actual_apply_reconciles_exact_receip
     assert!(applied.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.json()["code"], "maintenance_recovery_required");
+    resume_peer.send(()).unwrap();
     let connection = Connection::open(&fixture.database_path).unwrap();
     let (id, state): (String, String) = connection
         .query_row("SELECT id, state FROM maintenance_operations", [], |row| {

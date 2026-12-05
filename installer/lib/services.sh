@@ -3,6 +3,7 @@
 BEARNET_SERVICES_LIB_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 BEARNET_SERVICES_PROJECT_ROOT=$(cd -- "$BEARNET_SERVICES_LIB_DIR/../.." && pwd -P)
 : "${BEARNET_INSTALL_ROOT:=/opt/bearnet}"
+: "${BEARNET_CTL_PATH:=/usr/local/sbin/bearnetctl}"
 : "${BEARNET_SYSTEMD_ROOT:=/etc/systemd/system}"
 : "${BEARNET_SYSCTL_ROOT:=/etc/sysctl.d}"
 : "${BEARNET_LOGROTATE_ROOT:=/etc/logrotate.d}"
@@ -53,7 +54,7 @@ install_service_definitions() {
         "$BEARNET_CADDY_DROPIN_ROOT" "$BEARNET_INSTALL_ROOT/libexec" \
         "$BEARNET_INSTALL_ROOT/installer/lib" "$BEARNET_INSTALL_ROOT/scripts" \
         "$BEARNET_INSTALL_ROOT/deploy/maintenance"
-    for unit in bearnet-server bearnet-gateway bearnet-control bearnet-helper; do
+    for unit in bearnet-server bearnet-gateway bearnet-control bearnet-helper bearnet-recovery; do
         install -m 644 "$BEARNET_SERVICES_PROJECT_ROOT/deploy/systemd/$unit.service" \
             "$BEARNET_SYSTEMD_ROOT/$unit.service"
     done
@@ -63,8 +64,14 @@ install_service_definitions() {
         "$BEARNET_LOGROTATE_ROOT/bearnet"
     install -m 644 "$BEARNET_SERVICES_PROJECT_ROOT/deploy/caddy/bearnet.service.conf" \
         "$BEARNET_CADDY_DROPIN_ROOT/bearnet.conf"
-    install -m 644 "$BEARNET_SERVICES_LIB_DIR/caddy.sh" \
-        "$BEARNET_INSTALL_ROOT/installer/lib/caddy.sh"
+    install -m 644 "$BEARNET_SERVICES_LIB_DIR"/*.sh "$BEARNET_INSTALL_ROOT/installer/lib/"
+    install -m 700 "$BEARNET_SERVICES_LIB_DIR/../bearnetctl.sh" \
+        "$BEARNET_INSTALL_ROOT/installer/bearnetctl.sh"
+    if [[ -d $BEARNET_SERVICES_LIB_DIR/../keys ]]; then
+        cp -a -- "$BEARNET_SERVICES_LIB_DIR/../keys" "$BEARNET_INSTALL_ROOT/installer/"
+    fi
+    mkdir -p -- "${BEARNET_CTL_PATH%/*}"
+    ln -sfnT -- "$BEARNET_INSTALL_ROOT/installer/bearnetctl.sh" "$BEARNET_CTL_PATH"
     install -m 700 "$BEARNET_SERVICES_PROJECT_ROOT/scripts/render-caddyfile.sh" \
         "$BEARNET_INSTALL_ROOT/scripts/render-caddyfile.sh"
     local artifact
@@ -99,26 +106,8 @@ activate_bearnet_services() {
 }
 
 
-install_release_binaries() (
-    if [[ $# -ne 2 || $BEARNET_INSTALL_ROOT != /* || $BEARNET_INSTALL_ROOT == / ]]; then
-        return 2
-    fi
-    local archive=$1
-    local version=$2
-    local semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-    if [[ ! $version =~ $semver || ! -f $archive || -L $archive ]]; then
-        return 1
-    fi
-    mkdir -p -- "$BEARNET_INSTALL_ROOT"
-    chown root:root "$BEARNET_INSTALL_ROOT"
-    chmod 755 "$BEARNET_INSTALL_ROOT"
-    local staging
-    staging=$(mktemp -d "$BEARNET_INSTALL_ROOT/.bin.XXXXXXXX") || return 1
-    chown root:root "$staging"
-    chmod 755 "$staging"
-    trap 'rm -rf -- "$staging"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+extract_release_binaries() {
+    local archive=$1 staging=$2
     if ! python3 - "$archive" "$staging" </dev/null >/dev/null 2>&1 <<'PY'
 import os
 import sys
@@ -161,6 +150,29 @@ PY
         log_error "Ошибка: release archive не содержит ровно четыре допустимых binary; прежний набор сохранён."
         return 1
     fi
+}
+
+install_release_binaries() (
+    if [[ $# -ne 2 || $BEARNET_INSTALL_ROOT != /* || $BEARNET_INSTALL_ROOT == / ]]; then
+        return 2
+    fi
+    local archive=$1
+    local version=$2
+    local semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+    if [[ ! $version =~ $semver || ! -f $archive || -L $archive ]]; then
+        return 1
+    fi
+    mkdir -p -- "$BEARNET_INSTALL_ROOT"
+    chown root:root "$BEARNET_INSTALL_ROOT"
+    chmod 755 "$BEARNET_INSTALL_ROOT"
+    local staging
+    staging=$(mktemp -d "$BEARNET_INSTALL_ROOT/.bin.XXXXXXXX") || return 1
+    chown root:root "$staging"
+    chmod 755 "$staging"
+    trap 'rm -rf -- "$staging"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    extract_release_binaries "$archive" "$staging" || return 1
 
     local previous="$BEARNET_INSTALL_ROOT/.bin.previous.$$"
     local had_binaries=0
@@ -383,7 +395,7 @@ install_transaction_begin() {
     BEARNET_TXN_KEYS=()
     BEARNET_TXN_PATHS=()
     local unit
-    for unit in bearnet-server bearnet-gateway bearnet-control bearnet-helper; do
+    for unit in bearnet-server bearnet-gateway bearnet-control bearnet-helper bearnet-recovery; do
         install_transaction_track "unit-$unit" "$BEARNET_SYSTEMD_ROOT/$unit.service"
     done
     for unit in bearnet-server bearnet-gateway bearnet-control bearnet-helper caddy; do
@@ -393,6 +405,7 @@ install_transaction_begin() {
     install_transaction_track version "$BEARNET_INSTALL_ROOT/VERSION"
     install_transaction_track libexec "$BEARNET_INSTALL_ROOT/libexec"
     install_transaction_track installer-assets "$BEARNET_INSTALL_ROOT/installer"
+    install_transaction_track cli "$BEARNET_CTL_PATH"
     install_transaction_track renderer-assets "$BEARNET_INSTALL_ROOT/scripts"
     install_transaction_track deployment-assets "$BEARNET_INSTALL_ROOT/deploy"
     install_transaction_track sysctl "$BEARNET_SYSCTL_ROOT/bearnet.conf"
@@ -405,7 +418,7 @@ install_transaction_begin() {
 
     : >"$BEARNET_TXN/active-services"
     local service
-    for service in bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service; do
+    for service in bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service bearnet-recovery.service; do
         if "$BEARNET_SYSTEMCTL_BIN" is-active --quiet "$service" >/dev/null 2>&1; then
             printf '%s\n' "$service" >>"$BEARNET_TXN/active-services"
         fi
@@ -460,7 +473,7 @@ install_transaction_restore_files() {
 install_transaction_rollback() {
     local status=0
     local service
-    for service in bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service; do
+    for service in bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service bearnet-recovery.service; do
         if ! grep -F -q -x "$service" "$BEARNET_TXN/active-services" &&
             "$BEARNET_SYSTEMCTL_BIN" is-active --quiet "$service" >/dev/null 2>&1; then
             if ! "$BEARNET_SYSTEMCTL_BIN" stop "$service"; then

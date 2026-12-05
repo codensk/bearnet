@@ -1,6 +1,7 @@
 [Unit]
 Description=BearNet opaque WebSocket gateway
-After=bearnet-control.service
+Requires=bearnet-recovery.service
+After=bearnet-recovery.service bearnet-control.service
 Wants=bearnet-control.service
 
 [Service]

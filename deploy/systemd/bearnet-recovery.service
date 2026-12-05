@@ -1,0 +1,9 @@
+[Unit]
+Description=Recover an interrupted BearNet release operation
+Before=bearnet-helper.service bearnet-control.service bearnet-server.service bearnet-gateway.service caddy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/bearnet/installer/bearnetctl.sh __recover-boot
+UMask=0077

@@ -4,17 +4,22 @@ BEARNET_DOWNLOAD_LIB_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=/dev/null
 source "$BEARNET_DOWNLOAD_LIB_DIR/verify.sh"
 
+validate_release_version() {
+    local version=${1-}
+    local semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+    [[ ${#version} -le 64 && $version =~ $semver ]]
+}
+
 download_verified_release() (
     local version=${1-}
     local destination=${2-}
     local architecture=${BEARNET_ARCH-}
-    local semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 
     if [[ $# -ne 2 ]]; then
         printf 'Ошибка: ожидаются версия и существующий каталог назначения\n' >&2
         return 2
     fi
-    if [[ ${#version} -gt 64 || ! $version =~ $semver ]]; then
+    if ! validate_release_version "$version"; then
         printf 'Ошибка: недопустимая версия релиза\n' >&2
         return 2
     fi

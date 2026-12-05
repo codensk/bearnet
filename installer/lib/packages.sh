@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-BEARNET_APT_PACKAGES=(ca-certificates curl gpg gpg-agent gpgv iproute2 nftables openssl python3)
+BEARNET_APT_PACKAGES=(age ca-certificates curl gpg gpg-agent gpgv iproute2 nftables openssl python3)
 BEARNET_CADDY_VERSION=2.10.2
 : "${BEARNET_CADDY_KEYRING_PATH:=/usr/share/keyrings/caddy-stable-archive-keyring.gpg}"
 : "${BEARNET_CADDY_SOURCE_PATH:=/etc/apt/sources.list.d/caddy-stable.list}"

@@ -844,7 +844,7 @@ fn current_revision(connection: &Connection) -> Result<u64> {
     u64::try_from(revision).map_err(|_| Error::InvalidRuntimeSnapshot)
 }
 
-fn runtime_snapshot(connection: &Connection, revision: u64) -> Result<RuntimeSnapshot> {
+pub(crate) fn runtime_snapshot(connection: &Connection, revision: u64) -> Result<RuntimeSnapshot> {
     let mut statement = connection.prepare(
         "SELECT p.id, p.user_id, p.public_key, p.credential_hash, p.tunnel_ipv4, \
                 p.tunnel_ipv6, u.expires_at, u.quota_bytes, u.used_bytes, u.max_sessions, p.padding \

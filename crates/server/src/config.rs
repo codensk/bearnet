@@ -119,8 +119,15 @@ impl ServerConfig {
         if bytes.len() as u64 > MAX_CONFIG_SIZE {
             return Err(ConfigError::TooLarge);
         }
-        let text = String::from_utf8(bytes).map_err(|_| ConfigError::InvalidToml)?;
-        let raw: RawConfig = toml::from_str(&text).map_err(|_| ConfigError::InvalidToml)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| ConfigError::InvalidToml)?;
+        Self::parse(text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        if text.len() as u64 > MAX_CONFIG_SIZE {
+            return Err(ConfigError::TooLarge);
+        }
+        let raw: RawConfig = toml::from_str(text).map_err(|_| ConfigError::InvalidToml)?;
         if raw.version != CONFIG_VERSION {
             return Err(ConfigError::UnsupportedVersion);
         }

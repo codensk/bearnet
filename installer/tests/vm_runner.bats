@@ -516,3 +516,33 @@ SCRIPT
     fi
     [ "$status" -eq 0 ]
 }
+
+@test "update VM acceptance requires recovery, original profile, quota and restore checkpoints" {
+    cat >"$VM_LOG" <<'LOG'
+VM_STAGE=clean-install-start
+UPDATE_STAGE=pending-bootstrap-reissued
+CONTROL_STAGE=bootstrap-login-ok
+CONTROL_STAGE=profile-issued
+VM_STAGE=initial-traffic-ok
+UPDATE_STAGE=preflight-ok
+UPDATE_STAGE=migration-recovery-ok
+UPDATE_STAGE=health-recovery-ok
+UPDATE_STAGE=updated-profile-and-quota-ok
+UPDATE_STAGE=rolled-back-profile-and-quota-ok
+UPDATE_STAGE=restored-profile-and-quota-ok
+VM_ACCEPTANCE=PASS
+LOG
+    for _ in {1..4}; do
+        printf '%s\n' VM_TRAFFIC=udp-only-IP-OK VM_TRAFFIC=https-only-IP-OK >>"$VM_LOG"
+    done
+    make_script <<'SH'
+export BEARNET_VM_RUNNER_SOURCE_ONLY=1
+source "$VM_RUNNER"
+validate_console "$VM_LOG" update-rollback
+SH
+    run_script
+    [ "$status" -eq 0 ]
+    sed -i '/^UPDATE_STAGE=health-recovery-ok$/d' "$VM_LOG"
+    run_script
+    [ "$status" -ne 0 ]
+}

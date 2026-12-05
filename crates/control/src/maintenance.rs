@@ -358,3 +358,99 @@ mod platform_tests {
         }
     }
 }
+
+/// Fixed local commands used by the root maintenance CLI.
+pub enum LocalMaintenance {
+    Info,
+    Migrate,
+    Bootstrap,
+    RecoverRestore,
+    Backup,
+    Restore(PathBuf),
+}
+
+impl LocalMaintenance {
+    pub fn run(self, config_path: &std::path::Path) -> Result<()> {
+        use crate::backup::MAX_ARCHIVE_BYTES;
+        use crate::{
+            AdminAuthService, AgeEncryptedArchive, BackupService, ControlConfig, ControlDb,
+        };
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use zeroize::Zeroizing;
+
+        if !matches!(self, Self::Migrate) && unsafe { libc::geteuid() } != 0 {
+            return Err(Error::MaintenancePermission);
+        }
+        if matches!(self, Self::RecoverRestore) {
+            return BackupService::recover_interrupted(config_path).map(|_| ());
+        }
+        let config = ControlConfig::load(config_path)?;
+        if matches!(self, Self::Info) {
+            let settings = &config.settings;
+            return write_local_json(&serde_json::json!({
+                "panel_url": settings.panel_url,
+                "vpn_url": settings.vpn_url,
+                "public_addresses": config.public_addresses,
+                "self_signed": config.certificate_sha256.is_some(),
+                "direct_udp_listen": settings.direct_udp_listen,
+                "relay_listen": settings.relay_listen,
+                "gateway_listen": settings.gateway_listen,
+            }));
+        }
+        let db = Arc::new(ControlDb::open(&config.database_path)?);
+        match self {
+            Self::Info | Self::RecoverRestore => {
+                unreachable!("handled before opening the database")
+            }
+            Self::Migrate => {
+                db.migrate()?;
+                let connection = db.lock_connection()?;
+                let result: String =
+                    connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+                if result != "ok" || connection.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                    return Err(Error::BackupValidation);
+                }
+                Ok(())
+            }
+            Self::Bootstrap => {
+                let auth = AdminAuthService::new(db)?;
+                write_local_json(&auth.reissue_pending_bootstrap()?)
+            }
+            Self::Backup | Self::Restore(_) => {
+                let mut bytes = Zeroizing::new(Vec::new());
+                std::io::stdin()
+                    .take(1025)
+                    .read_to_end(&mut bytes)
+                    .map_err(Error::BackupIo)?;
+                let passphrase =
+                    std::str::from_utf8(&bytes).map_err(|_| Error::BackupInvalidRequest)?;
+                let backup = BackupService::new(
+                    Arc::clone(&db),
+                    Arc::new(AdminAuthService::new(db)?),
+                    config_path,
+                    &config,
+                    tokio_util::sync::CancellationToken::new(),
+                )?;
+                if let Self::Restore(path) = self {
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(path)
+                        .map_err(Error::BackupIo)?
+                        .take(MAX_ARCHIVE_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(Error::BackupIo)?;
+                    backup.restore_local(AgeEncryptedArchive::new(bytes)?, passphrase)
+                } else {
+                    let archive = backup.export_local(passphrase)?;
+                    std::io::stdout()
+                        .write_all(archive.as_bytes())
+                        .map_err(Error::BackupIo)
+                }
+            }
+        }
+    }
+}
+
+fn write_local_json(value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(std::io::stdout().lock(), value).map_err(|_| Error::MaintenanceProtocol)
+}

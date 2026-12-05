@@ -1,6 +1,7 @@
 [Unit]
 Description=BearNet UDP and loopback relay server
-After=network-online.target bearnet-control.service
+Requires=bearnet-recovery.service
+After=bearnet-recovery.service network-online.target bearnet-control.service
 Wants=network-online.target
 
 [Service]

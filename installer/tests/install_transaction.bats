@@ -12,6 +12,7 @@ setup() {
     export SECRET_INPUT="$BATS_TEST_TMPDIR/secret-input"
     export PTY_OUTPUT="$BATS_TEST_TMPDIR/pty-output"
     export TERMINAL_OUTPUT_INDEX=0
+    export BEARNET_CTL_PATH="$BATS_TEST_TMPDIR/sbin/bearnetctl"
     export BEARNET_INSTALL_ROOT="$BATS_TEST_TMPDIR/opt-bearnet"
     export BEARNET_SYSTEMD_ROOT="$BATS_TEST_TMPDIR/systemd"
     export BEARNET_SYSCTL_ROOT="$BATS_TEST_TMPDIR/sysctl.d"

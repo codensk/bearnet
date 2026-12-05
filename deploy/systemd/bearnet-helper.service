@@ -1,5 +1,7 @@
 [Unit]
 Description=BearNet fixed maintenance helper
+Requires=bearnet-recovery.service
+After=bearnet-recovery.service
 
 [Service]
 Type=simple
