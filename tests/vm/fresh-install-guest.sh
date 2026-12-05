@@ -378,6 +378,18 @@ PY
     ss -H -ltn 'sport = :18443' | grep -F '127.0.0.1:18443 ' >/dev/null
 }
 
+assert_published_profile_snapshot() {
+    local snapshot=/var/lib/bearnet-runtime/runtime.json
+    local published service pid
+    published=$(stat -Lc '%d:%i' "$snapshot")
+    for service in bearnet-server bearnet-gateway; do
+        pid=$(systemctl show --property=MainPID --value "$service.service")
+        [[ $pid =~ ^[1-9][0-9]*$ ]]
+        [[ $(stat -Lc '%d:%i' "/proc/$pid/root$snapshot") == "$published" ]]
+    done
+    printf 'VM_STAGE=runtime-profiles-visible\n'
+}
+
 assert_web_panel() {
     local address=$VM_PUBLIC_ADDRESS host=localhost port=9443
     local -a trust=(--cacert /etc/bearnet/bearnet-self-signed.pem)
@@ -566,6 +578,7 @@ if [[ ! -e $STATE/rebooted ]]; then
         python3 /mnt/bearnet/tests/vm/guest-control.py bootstrap
     run_bounded_stage issue-profile 120 \
         python3 /mnt/bearnet/tests/vm/guest-control.py issue
+    assert_published_profile_snapshot
     sha256sum /opt/bearnet/bin/bearnet-* "$PRIVATE/client.bearnet" \
         >"$PRIVATE/before-maintenance.sha256"
     CURRENT_STAGE=initial-traffic

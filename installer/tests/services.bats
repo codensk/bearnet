@@ -268,3 +268,13 @@ with open(sys.argv[2]) as stream:
     assert actual == stream.read()
 PY
 }
+
+@test "workers keep the runtime directory read-only and see atomically rotated snapshots" {
+    local unit
+    for unit in bearnet-server bearnet-gateway; do
+        local path="$BATS_TEST_DIRNAME/../../deploy/systemd/$unit.service"
+        grep -Fxq 'ReadOnlyPaths=/var/lib/bearnet-runtime' "$path"
+        ! grep -Fxq 'ReadOnlyPaths=/var/lib/bearnet-runtime/runtime.json' "$path"
+        grep -Fxq 'ProtectSystem=strict' "$path"
+    done
+}

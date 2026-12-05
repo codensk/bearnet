@@ -587,6 +587,7 @@ CONTROL_STAGE=profile-issued
 VM_STAGE=dns-corrected
 VM_STAGE=domain-certificate-ok
 VM_STAGE=admin-web-assets-ok
+VM_STAGE=runtime-profiles-visible
 VM_STAGE=initial-traffic-ok
 VM_TRAFFIC=udp-only-IP-OK
 VM_TRAFFIC=https-only-IP-OK

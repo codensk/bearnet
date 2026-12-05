@@ -32,7 +32,7 @@ MemoryDenyWriteExecute=yes
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 ReadOnlyPaths=/etc/bearnet/server.toml
-ReadOnlyPaths=/var/lib/bearnet-runtime/runtime.json
+ReadOnlyPaths=/var/lib/bearnet-runtime
 TimeoutStopSec=20s
 
 [Install]

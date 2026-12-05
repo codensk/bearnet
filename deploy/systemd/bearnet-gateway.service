@@ -28,7 +28,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 ReadOnlyPaths=/etc/bearnet/gateway.toml
-ReadOnlyPaths=/var/lib/bearnet-runtime/runtime.json
+ReadOnlyPaths=/var/lib/bearnet-runtime
 TimeoutStopSec=10s
 
 [Install]

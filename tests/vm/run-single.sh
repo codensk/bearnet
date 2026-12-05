@@ -17,7 +17,7 @@ scenario, target = sys.argv[2:4]
 if target:
     required += [f"VM_TARGET={target}", "VM_TRUST=ephemeral-test-only-not-production"]
     if scenario not in ("fresh-install", "update-rollback"):
-        required += ["VM_STAGE=admin-web-assets-ok"]
+        required += ["VM_STAGE=admin-web-assets-ok", "VM_STAGE=runtime-profiles-visible"]
 if scenario in ("update-rollback", "restore"):
     required += [
         "UPDATE_STAGE=pending-bootstrap-reissued",
