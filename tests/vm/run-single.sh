@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+console_text() {
+    # QEMU may capture a terminal capability query immediately before a marker.
+    LC_ALL=C sed -E $'s/^\033P\\+q[[:xdigit:]]+\033\\\\//' <"$1"
+}
+
 validate_console() {
-    python3 - "$1" "${2:-fresh-install}" "${3:-}" <<'PY'
+    python3 - <(console_text "$1") "${2:-fresh-install}" "${3:-}" <<'PY'
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as stream:
@@ -139,7 +144,7 @@ if [[ $status == 0 ]] && validate_console "$console" "$scenario" "$target"; then
     printf 'VM_ACCEPTANCE=PASS (%s %s; ephemeral trust)\n' "$target" "$scenario"
     exit 0
 fi
-if ! tr -d '\r' <"$console" | grep -Fx 'VM_STAGE=clean-install-start' >/dev/null; then
+if ! console_text "$console" | tr -d '\r' | grep -Fx 'VM_STAGE=clean-install-start' >/dev/null; then
     printf 'UNVERIFIED: guest did not start acceptance; see %s\n' "$console" >&2
     exit 22
 fi
@@ -148,7 +153,7 @@ if [[ $status == 124 || $status -ge 128 ]] &&
     printf 'UNVERIFIED: VM runner stopped before recording a verdict; see %s\n' "$console" >&2
     exit 22
 fi
-if tr -d '\r' <"$console" | grep -Fx 'VM_PREREQUISITE=unavailable' >/dev/null; then
+if console_text "$console" | tr -d '\r' | grep -Fx 'VM_PREREQUISITE=unavailable' >/dev/null; then
     printf 'UNVERIFIED: guest fixture prerequisite unavailable; see %s\n' "$console" >&2
     exit 22
 fi

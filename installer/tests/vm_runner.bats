@@ -55,6 +55,14 @@ SCRIPT
     [ "$status" -eq 0 ]
 }
 
+@test "VM acceptance accepts a terminal capability query before an exact marker" {
+    write_valid_log
+    { printf '\033P+q6E616D65\033\134'; cat "$VM_LOG"; } >"$VM_LOG.with-query"
+    mv "$VM_LOG.with-query" "$VM_LOG"
+    check_log
+    [ "$status" -eq 0 ]
+}
+
 @test "VM acceptance rejects substring duplicate FAIL and incomplete markers" {
     write_valid_log
     python3 - "$VM_LOG" <<'PY'
