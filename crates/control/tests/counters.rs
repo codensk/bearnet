@@ -7,8 +7,8 @@ use bearnet_control::{
 use bearnet_control_client::ControlClient;
 use bearnet_gateway::{run_gateway, GatewayConfig, MAX_FRAME_BYTES};
 use bearnet_protocol::{
-    ClientHandshake, HandshakeActivation, HandshakeOutput, IdentityKeyPair, ProfileId, PublicKey,
-    ServerHello, Session, SessionId,
+    ClientHandshake, DataFrame, HandshakeActivation, HandshakeOutput, IdentityKeyPair, ProfileId,
+    PublicKey, QuotaUsage, ServerHello, Session, SessionEvent, SessionId,
 };
 use bearnet_server::{Forwarder, IpDevice, ServerConfig, SessionTableError, StaticProfile};
 use futures_util::{SinkExt, StreamExt};
@@ -173,8 +173,16 @@ fn quota_exhaustion_charges_the_final_batch_and_closes_every_profile_session() {
                 ip_bytes_out_delta: 0,
             })
             .unwrap(),
-        AuthorizationDecision::Allowed { .. }
+        AuthorizationDecision::Allowed { quota: Some(quota), .. }
+            if quota.limit_bytes == Some(150) && quota.used_bytes == 100
     ));
+    assert!(matches!(authorization.heartbeat(Heartbeat {
+        control_session_id: second_session,
+        request_id: Uuid::new_v4(),
+        ip_bytes_in_delta: 0,
+        ip_bytes_out_delta: 0,
+    }).unwrap(), AuthorizationDecision::Allowed { quota: Some(quota), .. }
+        if quota.limit_bytes == Some(150) && quota.used_bytes == 100));
 
     let exhausted = authorization
         .heartbeat(Heartbeat {
@@ -371,6 +379,17 @@ fn encode_ip(session: &mut Session, packet: &[u8]) -> Vec<u8> {
     encoded
 }
 
+fn encode_quota_query(session: &mut Session) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    session
+        .next_quota_query(Instant::now())
+        .unwrap()
+        .unwrap()
+        .encode(&mut encoded)
+        .unwrap();
+    encoded
+}
+
 async fn direct_client(
     server: SocketAddr,
     server_public: PublicKey,
@@ -526,7 +545,7 @@ async fn stop_gateway(gateway: RunningGateway) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authoritative_denial_terminates_direct_udp_and_https_backed_sessions() {
-    let fixture = fixture(user(None, 2));
+    let fixture = fixture(user(Some(1_000), 2));
     let udp_profile = fixture.profiles.create(fixture.user_id).unwrap();
     let https_profile = fixture.profiles.create(fixture.user_id).unwrap();
     let control = RunningControl::start(Arc::clone(&fixture.db)).await;
@@ -558,8 +577,57 @@ async fn authoritative_denial_terminates_direct_udp_and_https_backed_sessions() 
 
     let (udp_socket, mut udp_session) =
         direct_client(server_address, server_public, &udp_profile).await;
+    udp_socket
+        .send_to(&encode_quota_query(&mut udp_session), server_address)
+        .await
+        .unwrap();
+    let expected = SessionEvent::QuotaSample(QuotaUsage {
+        limit_bytes: Some(1_000),
+        used_bytes: 0,
+    });
+    let mut buffer = vec![0_u8; 65_551];
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let (count, _) = udp_socket.recv_from(&mut buffer).await.unwrap();
+            let frame = DataFrame::decode(&buffer[..count]).unwrap();
+            if let event @ SessionEvent::QuotaSample(_) =
+                udp_session.open_data(&frame, Instant::now()).unwrap()
+            {
+                assert_eq!(event, expected);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("UDP quota response");
+
     let (mut websocket, mut https_session) =
         websocket_client(gateway.address, server_public, &https_profile).await;
+    websocket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            encode_quota_query(&mut https_session).into(),
+        ))
+        .await
+        .unwrap();
+    timeout(TEST_TIMEOUT, async {
+        while let Some(message) = websocket.next().await {
+            let message = message.unwrap();
+            let tokio_tungstenite::tungstenite::Message::Binary(bytes) = message else {
+                continue;
+            };
+            let frame = DataFrame::decode(&bytes).unwrap();
+            if let event @ SessionEvent::QuotaSample(_) =
+                https_session.open_data(&frame, Instant::now()).unwrap()
+            {
+                assert_eq!(event, expected);
+                return;
+            }
+        }
+        panic!("WebSocket closed before the quota response");
+    })
+    .await
+    .expect("WebSocket quota response");
+
     udp_socket
         .send_to(
             &encode_ip(&mut udp_session, &ipv4(udp_profile.profile.tunnel_ips[0])),

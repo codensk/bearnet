@@ -79,9 +79,9 @@ mtu = 1420
 retention_days = 30
 websocket_path = "/private-relay"
 "#,
-        database = format!("{:?}", directory.join("control.db")),
-        runtime = format!("{:?}", directory.join("runtime.json")),
-        maintenance = format!("{:?}", directory.join("helper.sock")),
+        database = format_args!("{:?}", directory.join("control.db")),
+        runtime = format_args!("{:?}", directory.join("runtime.json")),
+        maintenance = format_args!("{:?}", directory.join("helper.sock")),
     )
 }
 
@@ -1098,7 +1098,7 @@ fn repeated_and_concurrent_same_step_reauth_have_exactly_one_winner_without_secr
         .service
         .export(repeated.reauth(), PASSPHRASE)
         .unwrap();
-    assert!(first.len() > 0);
+    assert!(!first.is_empty());
     let error = repeated
         .service
         .export(

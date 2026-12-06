@@ -127,18 +127,10 @@ struct CpuSnapshot {
     idle: u64,
 }
 
+#[derive(Default)]
 pub struct SystemHostMetrics {
     #[cfg(target_os = "linux")]
     previous: Mutex<Option<CpuSnapshot>>,
-}
-
-impl Default for SystemHostMetrics {
-    fn default() -> Self {
-        Self {
-            #[cfg(target_os = "linux")]
-            previous: Mutex::new(None),
-        }
-    }
 }
 
 impl HostMetricsSource for SystemHostMetrics {

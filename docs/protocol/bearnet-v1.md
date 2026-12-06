@@ -204,11 +204,22 @@ Versioned Ping/Pong control payloads use the existing data-frame AEAD, session I
 | `sequence` | 8 bytes | Big-endian sender sequence |
 | `nonce` | 8 bytes | Big-endian random 64-bit probe nonce |
 
-Other nonempty control-marker payloads are rejected as invalid control, never forwarded to TUN. An authenticated Ping produces `SessionEvent::Ping`; both client and server respond with a Pong containing the same sequence and nonce. Only an authenticated, replay-valid Pong matching an outstanding sequence and nonce can produce `PathSample`. Forged, wrong-nonce, wrong-sequence, replayed, or late Pongs create no sample and no congestion feedback. Telemetry state resets on generation promotion.
+Unrecognized control-marker payloads are rejected as invalid control and never forwarded to TUN. An authenticated Ping produces `SessionEvent::Ping`; both client and server respond with a Pong containing the same sequence and nonce. Only an authenticated, replay-valid Pong matching an outstanding sequence and nonce can produce `PathSample`. Forged, wrong-nonce, wrong-sequence, replayed, or late Pongs create no sample and no congestion feedback. Telemetry state resets on generation promotion.
 
 The sender binds each nonce to its local monotonic send timestamp. The first Ping is emitted after one second from activation, with subsequent Pings at one-second intervals. Outstanding probes are capped at **64**, timeout is **2 seconds**, and loss history contains the most recent **32** outcomes. Pongs arriving out of order before timeout are successes, not evidence that lower sequences were lost; only timeout marks a missing probe lost. The sample loss fraction is lost outcomes divided by completed outcomes. Valid Pongs feed `on_ack_sample` for delay/loss adaptation, and timeout batches feed `on_loss`; bounded pacing remains in force. A Ping cancelled by encoding failure, local backpressure, or send failure is removed without an outcome, so unsent probes never become network-loss evidence. Control traffic is bounded separately from application IP and is not retransmitted as IP payload.
 
 The client's application-reply `rtt` heuristic remains only a metric, sampled at most once per outbound application datagram, and never drives congestion control. Authenticated telemetry updates RTT and pacing instead. Arbitrary application frames, counter gaps, generation changes, and local ingress/backpressure are not network RTT/loss evidence. `packets_lost` remains exact local send/ingress-drop accounting only.
+
+### User traffic quota
+
+The client can query the quota of the user who owns its authenticated session over either transport. The server uses the latest committed accounting returned by the control service at admission or heartbeat. The counters cover all profiles of the user. The server skips replies when accounting is unavailable or stale.
+
+| Kind | Payload after marker, version and kind |
+| --- | --- |
+| `0x03` quota query | 8-byte query ID |
+| `0x04` quota reply | 8-byte query ID, 8-byte used bytes, 1-byte limit flag, 8-byte limit bytes |
+
+All integers are big-endian. The limit flag is `0` for unlimited or `1` for a finite limit. The reply echoes the query ID. Only a replay-valid response to the latest query within five seconds updates client metrics. The client polls every five seconds when supported, retries every 30 seconds before the first reply and expires a sample after 15 seconds without an update. Legacy servers skip the query and continue handling IP and Ping/Pong. The `.bearnet` v1 file format stays the same.
 
 ## Compatibility vectors
 

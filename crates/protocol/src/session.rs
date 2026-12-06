@@ -2,8 +2,8 @@ use crate::{
     pacing::{CongestionConfig, CongestionController},
     padding::{self, PaddingError, PaddingPolicy, MAX_PADDING_LEN},
     telemetry::{self, ControlMessage, PathProbe, PathTelemetry},
-    DataFrame, HandshakeActivation, HandshakeOutput, ProfileId, ReplayError, ReplayWindow,
-    SessionId,
+    DataFrame, HandshakeActivation, HandshakeOutput, ProfileId, QuotaUsage, ReplayError,
+    ReplayWindow, SessionId,
 };
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -52,6 +52,8 @@ pub enum SessionEvent {
     Keepalive(DataFrame),
     Ping(PathProbe),
     PathSample(crate::PathSample),
+    QuotaRequest(u64),
+    QuotaSample(QuotaUsage),
     TelemetryIgnored,
     Closed,
 }
@@ -105,6 +107,8 @@ pub struct Session {
     limits: SessionLimits,
     congestion: CongestionController,
     telemetry: PathTelemetry,
+    quota_query: Option<(u64, Instant)>,
+    quota_supported: bool,
     last_received: Instant,
     last_sent: Instant,
     closed: bool,
@@ -150,6 +154,8 @@ impl Session {
             limits,
             congestion,
             telemetry: PathTelemetry::default(),
+            quota_query: None,
+            quota_supported: false,
             last_received: now,
             last_sent: now,
             closed: false,
@@ -220,6 +226,40 @@ impl Session {
 
     pub fn seal_pong(&mut self, probe: PathProbe, now: Instant) -> Result<DataFrame, SessionError> {
         self.seal_control(ControlMessage::Pong, probe, now)
+    }
+
+    pub fn next_quota_query(&mut self, now: Instant) -> Result<Option<DataFrame>, SessionError> {
+        let interval = Duration::from_secs(if self.quota_supported { 5 } else { 30 });
+        if self
+            .quota_query
+            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) < interval)
+        {
+            return Ok(None);
+        }
+        let id = self.quota_query.map_or(0, |(id, _)| id.wrapping_add(1));
+        let mut payload = [0; 11];
+        payload[..3].copy_from_slice(&telemetry::QUOTA_REQUEST);
+        payload[3..].copy_from_slice(&id.to_be_bytes());
+        let frame = self.seal(&payload, now)?;
+        self.quota_query = Some((id, now));
+        Ok(Some(frame))
+    }
+
+    pub fn seal_quota(
+        &mut self,
+        id: u64,
+        quota: QuotaUsage,
+        now: Instant,
+    ) -> Result<DataFrame, SessionError> {
+        let mut payload = [0; 28];
+        payload[..3].copy_from_slice(&telemetry::QUOTA_RESPONSE);
+        payload[3..11].copy_from_slice(&id.to_be_bytes());
+        payload[11..19].copy_from_slice(&quota.used_bytes.to_be_bytes());
+        if let Some(limit) = quota.limit_bytes {
+            payload[19] = 1;
+            payload[20..].copy_from_slice(&limit.to_be_bytes());
+        }
+        self.seal(&payload, now)
     }
 
     pub fn expire_path_telemetry(&mut self, now: Instant) -> usize {
@@ -355,7 +395,7 @@ impl Session {
                 });
             }
             if packet.first() == Some(&0) {
-                return Err(SessionError::InvalidControl);
+                return self.open_quota(&packet, now);
             }
             return Ok(SessionEvent::IpPacket(packet));
         }
@@ -367,6 +407,29 @@ impl Session {
             return Err(SessionError::Replay(error));
         }
         Err(SessionError::Authentication)
+    }
+
+    fn open_quota(&mut self, packet: &[u8], now: Instant) -> Result<SessionEvent, SessionError> {
+        if packet.len() == 11 && packet.starts_with(&telemetry::QUOTA_REQUEST) {
+            return Ok(SessionEvent::QuotaRequest(u64::from_be_bytes(
+                packet[3..11].try_into().unwrap(),
+            )));
+        }
+        if packet.len() != 28 || !packet.starts_with(&telemetry::QUOTA_RESPONSE) || packet[19] > 1 {
+            return Err(SessionError::InvalidControl);
+        }
+        let id = u64::from_be_bytes(packet[3..11].try_into().unwrap());
+        if !self.quota_query.is_some_and(|(expected, sent)| {
+            id == expected && now.saturating_duration_since(sent) < Duration::from_secs(5)
+        }) {
+            return Ok(SessionEvent::TelemetryIgnored);
+        }
+        self.quota_supported = true;
+        Ok(SessionEvent::QuotaSample(QuotaUsage {
+            used_bytes: u64::from_be_bytes(packet[11..19].try_into().unwrap()),
+            limit_bytes: (packet[19] == 1)
+                .then(|| u64::from_be_bytes(packet[20..].try_into().unwrap())),
+        }))
     }
 
     pub fn rekey_due(&self, now: Instant) -> bool {

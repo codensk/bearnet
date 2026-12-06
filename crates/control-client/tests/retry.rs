@@ -239,6 +239,7 @@ fn client_rejects_non_loopback_endpoints_and_redacts_its_token() {
     let decision = AuthorizationDecision::Allowed {
         control_session_id: session,
         user_id: user,
+        quota: None,
     };
     assert_eq!(decision.control_session_id(), Some(session));
     assert_eq!(decision.user_id(), Some(user));

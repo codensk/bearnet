@@ -78,6 +78,7 @@ fn allowed(decision: AuthorizationDecision) -> (ControlSessionId, UserId) {
         AuthorizationDecision::Allowed {
             control_session_id,
             user_id,
+            ..
         } => (control_session_id, user_id),
         denied => panic!("expected authorization, got {denied:?}"),
     }

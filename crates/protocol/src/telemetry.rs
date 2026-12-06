@@ -10,6 +10,14 @@ const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_OUTSTANDING: usize = 64;
 const LOSS_WINDOW: usize = 32;
 pub(crate) const CONTROL_PAYLOAD_LEN: usize = 19;
+pub(crate) const QUOTA_REQUEST: [u8; 3] = [0, PROTOCOL_VERSION, 3];
+pub(crate) const QUOTA_RESPONSE: [u8; 3] = [0, PROTOCOL_VERSION, 4];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuotaUsage {
+    pub limit_bytes: Option<u64>,
+    pub used_bytes: u64,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PathProbe {

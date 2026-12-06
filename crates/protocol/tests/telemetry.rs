@@ -1,6 +1,6 @@
 use bearnet_protocol::{
     HandshakeActivation, HandshakeOutput, PathProbe, PathSample, PathTelemetry, ProfileId,
-    PublicKey, Session, SessionError, SessionEvent, SessionId,
+    PublicKey, QuotaUsage, Session, SessionError, SessionEvent, SessionId,
 };
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -76,6 +76,60 @@ fn authenticated_ping_pong_produces_samples_in_both_directions() {
     let (mut client, mut server) = ready_pair(now);
     assert_bidirectional_sample(&mut client, &mut server, now);
     assert_bidirectional_sample(&mut server, &mut client, now + Duration::from_millis(20));
+}
+
+#[test]
+fn quota_replies_are_authenticated_and_bound_to_a_recent_query() {
+    let now = Instant::now();
+    let (mut client, mut server) = ready_pair(now);
+    let quota = QuotaUsage {
+        limit_bytes: Some(500),
+        used_bytes: 123,
+    };
+    let query = client.next_quota_query(now).unwrap().unwrap();
+    let SessionEvent::QuotaRequest(id) = server.open_data(&query, now).unwrap() else {
+        panic!("expected quota query")
+    };
+    let unrelated = server.seal_quota(id + 1, quota, now).unwrap();
+    assert_eq!(
+        client.open_data(&unrelated, now),
+        Ok(SessionEvent::TelemetryIgnored)
+    );
+    let response = server.seal_quota(id, quota, now).unwrap();
+    let mut forged = response.clone();
+    forged.ciphertext[0] ^= 1;
+    assert_eq!(
+        client.open_data(&forged, now),
+        Err(SessionError::Authentication)
+    );
+    assert_eq!(
+        client.open_data(&response, now),
+        Ok(SessionEvent::QuotaSample(quota))
+    );
+    assert!(matches!(
+        client.open_data(&response, now),
+        Err(SessionError::Replay(_))
+    ));
+
+    let next = now + Duration::from_secs(5);
+    let query = client.next_quota_query(next).unwrap().unwrap();
+    let SessionEvent::QuotaRequest(id) = server.open_data(&query, next).unwrap() else {
+        panic!("expected quota query")
+    };
+    let unlimited = QuotaUsage {
+        limit_bytes: None,
+        used_bytes: 200,
+    };
+    let response = server.seal_quota(id, unlimited, next).unwrap();
+    assert_eq!(
+        client.open_data(&response, next),
+        Ok(SessionEvent::QuotaSample(unlimited))
+    );
+    let delayed = server.seal_quota(id, unlimited, next).unwrap();
+    assert_eq!(
+        client.open_data(&delayed, next + Duration::from_secs(5)),
+        Ok(SessionEvent::TelemetryIgnored)
+    );
 }
 
 #[test]

@@ -26,7 +26,7 @@ pub use padding::PaddingPolicy;
 pub use rate_limit::HandshakeRateLimiter;
 pub use replay::{ReplayError, ReplayWindow};
 pub use session::{Session, SessionError, SessionEvent, SessionLimits};
-pub use telemetry::{PathProbe, PathTelemetry, TelemetryError};
+pub use telemetry::{PathProbe, PathTelemetry, QuotaUsage, TelemetryError};
 
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const CIPHER_SUITE: u8 = 1;

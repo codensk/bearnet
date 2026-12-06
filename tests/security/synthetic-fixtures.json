@@ -1,0 +1,48 @@
+{
+  "expires": "2027-01-06",
+  "lines": {
+    "crates/cli/tests/config.rs": [
+      "166f1b7a0687c2c3a3fe620675d338a2d035d14774e47611c147e571b7c3e68d",
+      "166f1b7a0687c2c3a3fe620675d338a2d035d14774e47611c147e571b7c3e68d"
+    ],
+    "crates/control/tests/backup.rs": [
+      "d9deae5da34f43e3fc733f28a7f7e19f647ebf839a8b148e5b6ed4ead2fabe89"
+    ],
+    "crates/control/tests/counters.rs": [
+      "d9deae5da34f43e3fc733f28a7f7e19f647ebf839a8b148e5b6ed4ead2fabe89"
+    ],
+    "crates/control/tests/metrics.rs": [
+      "d9deae5da34f43e3fc733f28a7f7e19f647ebf839a8b148e5b6ed4ead2fabe89"
+    ],
+    "crates/control/tests/profiles.rs": [
+      "d6c751259c47da43e98e6daa1c408adfe395ca4fac9f82551dcaacaaa67ad1f4"
+    ],
+    "crates/gateway/tests/auth.rs": [
+      "17d746ea058a4be2b6d1e7d0632165027af5de826609031d7d15760eadbfb54d"
+    ],
+    "crates/gateway/tests/common/mod.rs": [
+      "d9deae5da34f43e3fc733f28a7f7e19f647ebf839a8b148e5b6ed4ead2fabe89"
+    ],
+    "crates/gateway/tests/fallback.rs": [
+      "88a6eb0de9ee174e9ae6819cc7e4fe91bd9ab45ac2cfce65f005a94b3dd50293",
+      "b9024c8a86ecda2417b7636ead3cfd64a94006df143ca8666d0237a3a515bc35"
+    ],
+    "crates/load/src/main.rs": [
+      "0ac7be2010b01bfa40b5474158e12a534ff847cb1a7d0eef86c9ea97e04e1f4b"
+    ],
+    "tests/decoy/smoke.sh": [
+      "1532365d582ab41dda66e9b86abc9dfed38881ad109945a254bf8695b6ca29b7",
+      "4ff69890003f781229fbcf05ca58d347bb536cf4c0f8ad3de1cc27240d57e35b"
+    ],
+    "tests/e2e/https-active-probe.sh": [
+      "b8d30c8413d94eff9f53b722f528f46e74b1812c1aa6c0fb8954c57a652a9c8d",
+      "a85f2866a5860bd7de829690cfc91081aeadae5842e488711b4145acc25dfa32",
+      "aef7f98d9e2c8164e839d000e73dc8362bf26b2870ae824212f90f8c99dbc324",
+      "18ad6a9b28640f77bcbe3de5b31166a9b9602428fb02a1a56c3380c12ec03ae2",
+      "91c1be747de111d4d29f8abb35ed60b5b59840d9b436defcad3f4a4b646b0b0b",
+      "414a656705f27928c2fcb0ec4c8edbfc7ca730bd9d6245c1e0c699059013c03b",
+      "1536185e8216f8a828b62b9bfd0fe59d536ca2053629a843af805f913a097f24",
+      "f9ae6cf1af6d55c1d2501ca700d153441f24fc8de0bf9368fce051c8d9ed205c"
+    ]
+  }
+}

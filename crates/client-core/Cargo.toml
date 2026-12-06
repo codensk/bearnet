@@ -4,24 +4,33 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+ffi = []
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
 bearnet-protocol = { path = "../protocol" }
+chrono = { version = "0.4", features = ["serde"] }
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
 http = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
 url = "2"
-zeroize = "1"
+uuid = { version = "1", features = ["serde"] }
+zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 rcgen = "0.13"
 tokio = { version = "1", features = ["macros", "net", "io-util", "rt", "sync", "test-util", "time"] }
-uuid = "1"

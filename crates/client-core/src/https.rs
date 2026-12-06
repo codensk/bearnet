@@ -354,7 +354,16 @@ impl HttpsTransport {
         let mut io = HttpsIo::new(socket, https, config.server_addr);
         let output =
             perform_handshake(&mut io, config.server_addr, &config.profile, &metrics).await?;
-        let session = Session::with_limits(output, config.limits, crate::transport::now())?;
+        Self::from_session(config, metrics, io, output)
+    }
+
+    pub(crate) fn from_session(
+        config: ClientConfig,
+        metrics: Arc<SharedMetrics>,
+        io: impl SessionIo,
+        handshake: bearnet_protocol::HandshakeOutput,
+    ) -> Result<Self> {
+        let session = Session::with_limits(handshake, config.limits, crate::transport::now())?;
         let handle = TransportHandle::new(config, session, io, metrics);
         Ok(Self { handle })
     }

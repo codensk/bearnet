@@ -1,8 +1,11 @@
 use crate::TransportMode;
-use bearnet_protocol::Session;
+use bearnet_protocol::{QuotaUsage, Session};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 const NO_RTT: u64 = u64::MAX;
@@ -12,6 +15,7 @@ pub struct ClientMetrics {
     /// Latest authenticated telemetry RTT or application-reply heuristic metric.
     /// Application-reply heuristics are not delivery acknowledgements or congestion feedback.
     pub rtt: Option<Duration>,
+    pub path_rtt: Option<Duration>,
     pub handshake_rtt: Option<Duration>,
     pub tls_handshake_rtt: Option<Duration>,
     pub websocket_reconnects: u64,
@@ -25,12 +29,14 @@ pub struct ClientMetrics {
     pub packets_lost: u64,
     pub reconnects: u64,
     pub transport: TransportMode,
+    pub quota: Option<QuotaUsage>,
 }
 
 impl ClientMetrics {
     pub(crate) fn empty(transport: TransportMode) -> Self {
         Self {
             rtt: None,
+            path_rtt: None,
             handshake_rtt: None,
             tls_handshake_rtt: None,
             websocket_reconnects: 0,
@@ -43,6 +49,7 @@ impl ClientMetrics {
             packets_lost: 0,
             reconnects: 0,
             transport,
+            quota: None,
         }
     }
 
@@ -53,6 +60,7 @@ impl ClientMetrics {
     pub(crate) fn merged(&self, newer: Self) -> Self {
         Self {
             rtt: newer.rtt.or(self.rtt),
+            path_rtt: newer.path_rtt,
             handshake_rtt: newer.handshake_rtt.or(self.handshake_rtt),
             tls_handshake_rtt: newer.tls_handshake_rtt.or(self.tls_handshake_rtt),
             websocket_reconnects: self
@@ -71,12 +79,14 @@ impl ClientMetrics {
             packets_lost: self.packets_lost.saturating_add(newer.packets_lost),
             reconnects: self.reconnects.saturating_add(newer.reconnects),
             transport: self.transport,
+            quota: newer.quota,
         }
     }
 }
 
 pub(crate) struct SharedMetrics {
     rtt_nanos: AtomicU64,
+    path_rtt_nanos: AtomicU64,
     handshake_rtt_nanos: AtomicU64,
     tls_handshake_rtt_nanos: AtomicU64,
     websocket_reconnects: AtomicU64,
@@ -90,6 +100,7 @@ pub(crate) struct SharedMetrics {
     reconnects: AtomicU64,
     transport: TransportMode,
     count_udp_datagrams: bool,
+    quota: Mutex<Option<(QuotaUsage, Instant)>>,
 }
 
 impl SharedMetrics {
@@ -104,6 +115,7 @@ impl SharedMetrics {
     fn with_datagram_accounting(transport: TransportMode, count_udp_datagrams: bool) -> Self {
         Self {
             rtt_nanos: AtomicU64::new(NO_RTT),
+            path_rtt_nanos: AtomicU64::new(NO_RTT),
             handshake_rtt_nanos: AtomicU64::new(NO_RTT),
             tls_handshake_rtt_nanos: AtomicU64::new(NO_RTT),
             websocket_reconnects: AtomicU64::new(0),
@@ -117,17 +129,29 @@ impl SharedMetrics {
             reconnects: AtomicU64::new(0),
             transport,
             count_udp_datagrams,
+            quota: Mutex::new(None),
         }
     }
 
     pub(crate) fn record_handshake_rtt(&self, rtt: Duration) {
         self.handshake_rtt_nanos
             .store(duration_nanos(rtt), Ordering::Relaxed);
+        self.path_rtt_nanos.store(NO_RTT, Ordering::Relaxed);
         self.record_rtt(rtt);
+    }
+
+    pub(crate) fn set_quota(&self, quota: Option<QuotaUsage>) {
+        *self.quota.lock().unwrap() = quota.map(|usage| (usage, crate::transport::now()));
     }
 
     pub(crate) fn record_rtt(&self, rtt: Duration) {
         self.rtt_nanos.store(duration_nanos(rtt), Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_path_rtt(&self, rtt: Duration) {
+        self.path_rtt_nanos
+            .store(duration_nanos(rtt), Ordering::Relaxed);
+        self.record_rtt(rtt);
     }
 
     pub(crate) fn record_tls_handshake_rtt(&self, rtt: Duration) {
@@ -178,6 +202,7 @@ impl SharedMetrics {
     pub(crate) fn snapshot(&self) -> ClientMetrics {
         ClientMetrics {
             rtt: load_duration(&self.rtt_nanos),
+            path_rtt: load_duration(&self.path_rtt_nanos),
             handshake_rtt: load_duration(&self.handshake_rtt_nanos),
             tls_handshake_rtt: load_duration(&self.tls_handshake_rtt_nanos),
             websocket_reconnects: self.websocket_reconnects.load(Ordering::Relaxed),
@@ -190,6 +215,10 @@ impl SharedMetrics {
             packets_lost: self.packets_lost.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
             transport: self.transport,
+            quota: self.quota.lock().unwrap().and_then(|(quota, at)| {
+                (crate::transport::now().saturating_duration_since(at) < Duration::from_secs(15))
+                    .then_some(quota)
+            }),
         }
     }
 }

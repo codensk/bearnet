@@ -1,8 +1,8 @@
 use bearnet_client_core::{ClientConfig, ClientError, ClientProfile, TransportMode, UdpClient};
 use bearnet_protocol::{
     ClientHello, CongestionConfig, CookieIssuer, CookiePolicy, DataFrame, HandshakeOutput,
-    HandshakeStep, IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey, ServerHandshake,
-    ServerHello, Session, SessionError, SessionEvent, SessionLimits,
+    HandshakeStep, IdentityKeyPair, ProfileId, ProfileRegistry, PublicKey, QuotaUsage,
+    ServerHandshake, ServerHello, Session, SessionError, SessionEvent, SessionLimits,
 };
 use std::{
     net::SocketAddr,
@@ -183,6 +183,109 @@ async fn activate_and_reply(
     send_frame(socket, &response, source).await;
 }
 
+#[cfg(feature = "ffi")]
+#[tokio::test(flavor = "current_thread")]
+async fn ffi_exchanges_packets_and_reauthenticates_after_a_network_change() {
+    use bearnet_client_core::ffi::*;
+    use std::ptr::null_mut;
+
+    async fn wait_for_state(handle: BearnetClient, expected: u32) {
+        timeout(TEST_TIMEOUT, async {
+            let mut event = BearnetEvent::default();
+            loop {
+                let result =
+                    unsafe { bearnet_client_read_event(handle, &mut event, null_mut(), 0) };
+                assert!(matches!(result, OK | NO_EVENT));
+                if result == OK && event.kind == EVENT_STATE {
+                    assert_eq!(event.state, expected);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let (socket, _) = bind_server().await;
+    let client_private = [0x53; 32];
+    let client = IdentityKeyPair::from_private(client_private.to_vec()).unwrap();
+    let server = IdentityKeyPair::generate().unwrap();
+    let profile_id = Uuid::from_u128(1);
+    let profile = serde_json::json!({
+        "format_version": 1,
+        "profile_id": profile_id,
+        "identity_private_key": hex::encode(client_private),
+        "server_public_key": hex::encode(server.public_key().as_bytes()),
+        "udp_endpoint": socket.local_addr().unwrap().to_string(),
+        "tunnel_ips": ["10.88.0.2"],
+        "mtu": 1280
+    })
+    .to_string();
+    let registry = Registry {
+        server,
+        client_public: client.public_key(),
+        profile_id: ProfileId(profile_id),
+    };
+    let server = tokio::spawn(async move {
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        for reply in [b"first".as_slice(), b"second"] {
+            let (mut session, source) =
+                accept_client(&socket, &mut handshake, &registry, SessionLimits::default()).await;
+            activate_and_reply(&socket, &mut session, source, b"packet", reply).await;
+        }
+    });
+
+    let mut handle = 0;
+    assert_eq!(
+        unsafe { bearnet_client_new(profile.as_ptr(), profile.len(), 0, &mut handle) },
+        OK
+    );
+    assert_eq!(bearnet_client_start(handle), OK);
+    wait_for_state(handle, CONNECTING).await;
+    for reply in [b"first".as_slice(), b"second"] {
+        wait_for_state(handle, UDP_ACTIVE).await;
+        assert_eq!(
+            unsafe { bearnet_client_write_ip(handle, b"packet".as_ptr(), b"packet".len()) },
+            OK
+        );
+        timeout(TEST_TIMEOUT, async {
+            let mut event = BearnetEvent::default();
+            loop {
+                let result =
+                    unsafe { bearnet_client_read_event(handle, &mut event, null_mut(), 0) };
+                if result == BUFFER_TOO_SMALL {
+                    assert_eq!(event.packet_length as usize, reply.len());
+                    let mut buffer = [0; 16];
+                    assert_eq!(
+                        unsafe {
+                            bearnet_client_read_event(
+                                handle,
+                                &mut event,
+                                buffer.as_mut_ptr(),
+                                buffer.len(),
+                            )
+                        },
+                        OK
+                    );
+                    assert_eq!(&buffer[..event.packet_length as usize], reply);
+                    break;
+                }
+                assert!(matches!(result, OK | NO_EVENT));
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if reply == b"first" {
+            assert_eq!(bearnet_client_network_changed(handle), OK);
+            wait_for_state(handle, RECONNECTING).await;
+        }
+    }
+    assert_eq!(bearnet_client_free(handle), OK);
+    server.await.unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn handshake_rtt_and_transport_metrics_are_measured() {
     let (socket, _alternate) = bind_server().await;
@@ -202,6 +305,44 @@ async fn handshake_rtt_and_transport_metrics_are_measured() {
 
     client.close().await;
     server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn quota_is_delivered_as_metrics_and_expires_without_a_reply() {
+    let (socket, _alternate) = bind_server().await;
+    let limits = SessionLimits::default();
+    let (config, registry) = config(socket.local_addr().unwrap(), limits);
+    let quota = QuotaUsage {
+        limit_bytes: Some(1_000),
+        used_bytes: 250,
+    };
+    let server = tokio::spawn(async move {
+        let mut handshake = ServerHandshake::new(CookiePolicy::AllowCookieless);
+        let (mut session, source) = accept_client(&socket, &mut handshake, &registry, limits).await;
+        loop {
+            let (frame, _) = recv_frame(&socket).await;
+            if let SessionEvent::QuotaRequest(id) = session.open_data(&frame, now()).unwrap() {
+                let response = session.seal_quota(id, quota, now()).unwrap();
+                send_frame(&socket, &response, source).await;
+                return;
+            }
+        }
+    });
+    let client = connect(config).await;
+    assert_eq!(client.metrics().quota, None);
+    timeout(TEST_TIMEOUT, async {
+        while client.metrics().quota.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("authenticated quota was not published");
+    assert_eq!(client.metrics().quota, Some(quota));
+    server.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    assert_eq!(client.metrics().quota, None);
+    client.close().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -770,15 +911,19 @@ async fn authenticated_ping_pong_drives_production_delay_adaptation() {
                     let pong = session.seal_pong(probe, now()).unwrap();
                     send_frame(&socket, &pong, source).await;
                 }
+                SessionEvent::QuotaRequest(_) => {}
                 event => panic!("expected server telemetry, got {event:?}"),
             }
         }
         assert!(server_sample, "client did not answer the server ping");
         for _ in 0..3 {
-            let (ping, _) = recv_frame(&socket).await;
-            let probe = match session.open_data(&ping, now()).unwrap() {
-                SessionEvent::Ping(probe) => probe,
-                event => panic!("expected client ping, got {event:?}"),
+            let probe = loop {
+                let (ping, _) = recv_frame(&socket).await;
+                match session.open_data(&ping, now()).unwrap() {
+                    SessionEvent::Ping(probe) => break probe,
+                    SessionEvent::QuotaRequest(_) => {}
+                    event => panic!("expected client ping, got {event:?}"),
+                }
             };
             let pong = session.seal_pong(probe, now()).unwrap();
             send_frame(&socket, &pong, source).await;

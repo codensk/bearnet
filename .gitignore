@@ -10,3 +10,11 @@
 /web/playwright-report/
 tests/e2e/.runtime/
 tests/load/.runtime/
+/apps/macos/.tools/
+/apps/macos/.build/
+/apps/macos/Artifacts/
+/apps/macos/BearNet.xcodeproj/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+/sbom-output/

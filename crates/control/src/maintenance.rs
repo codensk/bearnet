@@ -1,13 +1,14 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
 const MAX_REQUEST_BYTES: usize = 256;
+#[cfg(target_os = "linux")]
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -62,6 +63,7 @@ enum MaintenanceOperation {
     Rollback,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 struct MaintenanceRequest {
     operation: MaintenanceOperation,
@@ -73,7 +75,9 @@ struct MaintenanceRequest {
 
 #[derive(Clone, Debug)]
 pub struct MaintenanceService {
+    #[cfg(target_os = "linux")]
     socket_path: PathBuf,
+    #[cfg(target_os = "linux")]
     timeout: Duration,
 }
 
@@ -83,8 +87,12 @@ impl MaintenanceService {
     }
 
     pub fn with_timeout(path: impl AsRef<std::path::Path>, timeout: Duration) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (path, timeout);
         Self {
+            #[cfg(target_os = "linux")]
             socket_path: path.as_ref().to_path_buf(),
+            #[cfg(target_os = "linux")]
             timeout,
         }
     }

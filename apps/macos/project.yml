@@ -1,0 +1,155 @@
+name: BearNet
+options:
+  minimumXcodeGenVersion: 2.49.0
+  deploymentTarget:
+    macOS: '14.0'
+  createIntermediateGroups: true
+configs:
+  Debug: debug
+  Preview: debug
+  Release: release
+configFiles:
+  Debug: Config/Development.xcconfig
+  Preview: Config/Preview.xcconfig
+  Release: Config/Release.xcconfig
+settings:
+  base:
+    ARCHS: arm64 x86_64
+    ONLY_ACTIVE_ARCH: NO
+    SWIFT_VERSION: '6.0'
+    MARKETING_VERSION: '0.1.0'
+    CURRENT_PROJECT_VERSION: '19'
+    DEVELOPMENT_LANGUAGE: ru
+    BEARNET_BUNDLE_IDENTIFIER: '${BEARNET_BUNDLE_IDENTIFIER}'
+    BEARNET_PROVIDER_GROUP: $(DEVELOPMENT_TEAM).$(BEARNET_BUNDLE_IDENTIFIER)
+targets:
+  BearNet:
+    type: application
+    platform: macOS
+    sources:
+      - Sources/App
+      - Sources/Tunnel/CoreClient.swift
+      - Sources/Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BEARNET_BUNDLE_IDENTIFIER)
+        INFOPLIST_FILE: Sources/App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: Sources/App/BearNet.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(BEARNET_APP_PROFILE)
+      configs:
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Sources/App/BearNet.DeveloperID.entitlements
+    dependencies:
+      - target: BearNetTunnel
+        embed: true
+        link: false
+      - target: BearNetGuard
+        embed: true
+        link: false
+      - framework: Artifacts/BearNetCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+  BearNetTunnel:
+    type: system-extension
+    platform: macOS
+    sources:
+      - Sources/Tunnel
+      - Sources/Shared
+    dependencies:
+      - framework: Artifacts/BearNetCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BEARNET_BUNDLE_IDENTIFIER).tunnel
+        PRODUCT_NAME: $(PRODUCT_BUNDLE_IDENTIFIER)
+        INFOPLIST_FILE: Sources/Tunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/Tunnel/Tunnel.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(BEARNET_TUNNEL_PROFILE)
+      configs:
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Sources/Tunnel/Tunnel.DeveloperID.entitlements
+  BearNetGuard:
+    type: system-extension
+    platform: macOS
+    sources:
+      - Sources/Guard
+      - Sources/Shared/RoutingPolicy.swift
+      - Sources/Shared/GuardPolicy.swift
+      - Sources/Shared/GuardPacketPolicy.swift
+      - Sources/Shared/GuardFlowIdentity.swift
+      - Sources/Shared/DNSRoutingTable.swift
+      - Sources/Shared/IPPacket.swift
+    dependencies:
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BEARNET_BUNDLE_IDENTIFIER).guard
+        PRODUCT_NAME: $(PRODUCT_BUNDLE_IDENTIFIER)
+        INFOPLIST_FILE: Sources/Guard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/Guard/Guard.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(BEARNET_GUARD_PROFILE)
+      configs:
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Sources/Guard/Guard.DeveloperID.entitlements
+  BearNetAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/AppTests
+      - path: Fixtures/test-profile.bearnet
+        buildPhase: resources
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(BEARNET_BUNDLE_IDENTIFIER).tests
+    dependencies:
+      - target: BearNet
+  BearNetCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/CoreTests
+      - Sources/Tunnel/CoreClient.swift
+      - Sources/Tunnel/NativeHTTPSTransport.swift
+      - Sources/Shared/Profile.swift
+      - path: Fixtures/test-profile.bearnet
+        buildPhase: resources
+      - path: Fixtures/localhost.cer
+        buildPhase: resources
+      - path: Fixtures/tls-test-ca.cer
+        buildPhase: resources
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(BEARNET_BUNDLE_IDENTIFIER).coretests
+    dependencies:
+      - framework: Artifacts/BearNetCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+schemes:
+  BearNet:
+    build:
+      targets:
+        BearNet: all
+    run:
+      config: Preview
+    test:
+      config: Preview
+      targets:
+        - BearNetAppTests
+        - BearNetCoreTests
+    archive:
+      config: Release
+  BearNetCoreTests:
+    build:
+      targets:
+        BearNetCoreTests: [test]
+    test:
+      config: Preview
+      targets:
+        - BearNetCoreTests

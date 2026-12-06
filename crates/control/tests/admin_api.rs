@@ -1611,6 +1611,7 @@ fn helper_status(request: &Value, state: &str, receipt: Option<(&str, &str)>) ->
     response
 }
 
+#[cfg(target_os = "linux")]
 fn insert_maintenance_operation(fixture: &Fixture, id: Uuid, state: &str) {
     let completed_at = (state != "pending").then_some("2026-01-01T00:01:00Z");
     let connection = Connection::open(&fixture.database_path).unwrap();
@@ -1624,6 +1625,7 @@ fn insert_maintenance_operation(fixture: &Fixture, id: Uuid, state: &str) {
         .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn maintenance_operation_state(database_path: &std::path::Path, id: Uuid) -> String {
     let connection = Connection::open(database_path).unwrap();
     connection

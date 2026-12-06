@@ -28,6 +28,8 @@ fn is_fatal_https(error: &ClientError) -> bool {
 pub type TransportFuture =
     Pin<Box<dyn Future<Output = Result<Box<dyn Transport>>> + Send + 'static>>;
 
+type CloseFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 #[doc(hidden)]
 pub trait TransportFactory: Send + Sync + 'static {
     fn connect(self: Arc<Self>, kind: TransportKind, config: ClientConfig) -> TransportFuture;
@@ -100,6 +102,7 @@ pub(crate) struct AutoClient {
     config: ClientConfig,
     factory: Arc<dyn TransportFactory>,
     active: Option<Box<dyn Transport>>,
+    retiring: Option<CloseFuture>,
     candidate: Option<PendingConnection>,
     state: ConnectionState,
     events: watch::Sender<ClientEvent>,
@@ -121,6 +124,7 @@ impl AutoClient {
             config,
             factory,
             active: None,
+            retiring: None,
             candidate: None,
             state: ConnectionState::Connecting,
             events,
@@ -158,12 +162,14 @@ impl AutoClient {
             None => {
                 let mut metrics = self.retired_metrics;
                 metrics.pacing_rate_bytes_per_second = 0;
+                metrics.quota = None;
                 metrics
             }
         }
     }
 
     pub(crate) async fn send_ip(&mut self, packet: &[u8]) -> Result<()> {
+        self.finish_retirement().await;
         if self.state == ConnectionState::Closed {
             return Err(self.closed_error());
         }
@@ -219,6 +225,7 @@ impl AutoClient {
 
     pub(crate) async fn recv_ip(&mut self) -> Result<Vec<u8>> {
         loop {
+            self.finish_retirement().await;
             if self.state == ConnectionState::Closed {
                 return Err(self.closed_error());
             }
@@ -297,7 +304,8 @@ impl AutoClient {
     pub(crate) async fn close(mut self) {
         self.candidate = None;
         self.retry_at = None;
-        let _ = self.close_active().await;
+        let _ = self.retire_active();
+        self.finish_retirement().await;
         self.transition(ConnectionState::Closed);
     }
 
@@ -309,13 +317,7 @@ impl AutoClient {
     }
 
     fn clone_config(&self) -> ClientConfig {
-        ClientConfig {
-            profile: self.config.profile.clone(),
-            server_addr: self.config.server_addr,
-            mode: self.config.mode,
-            https: self.config.https.clone(),
-            limits: self.config.limits,
-        }
+        self.config.clone()
     }
 
     fn transition(&mut self, state: ConnectionState) {
@@ -344,13 +346,25 @@ impl AutoClient {
             Ok(transport) => {
                 if self.active.is_some() {
                     self.transition(ConnectionState::Reconnecting);
-                    if let Some(error) = self.close_active().await {
-                        transport.close().await;
+                    if let Some(error) = self.retire_active() {
                         self.terminal_error = Some(error);
                         self.transition(ConnectionState::Blocked);
                         self.schedule_retry();
+                        self.finish_retirement().await;
+                        transport.close().await;
                         return;
                     }
+                    // A receive poll may be interrupted by a send or metrics tick.
+                    // Keep both the authenticated candidate and old shutdown future.
+                    self.candidate = Some(PendingConnection {
+                        kind,
+                        future: Box::pin(async move { Ok(transport) }),
+                    });
+                    self.finish_retirement().await;
+                    let (_, result) = self.await_candidate().await;
+                    self.candidate = None;
+                    self.install(result.expect("authenticated candidate"));
+                    return;
                 }
                 self.install(transport);
             }
@@ -420,7 +434,7 @@ impl AutoClient {
         fatal: bool,
     ) -> Option<ClientError> {
         self.transition(ConnectionState::Reconnecting);
-        let retained = self.close_active().await;
+        let retained = self.retire_active();
         self.retry_at = None;
         if fatal || retained.is_some() {
             self.https_fatal = true;
@@ -455,7 +469,7 @@ impl AutoClient {
         self.terminal_error.take().unwrap_or(ClientError::Closed)
     }
 
-    async fn close_active(&mut self) -> Option<ClientError> {
+    fn retire_active(&mut self) -> Option<ClientError> {
         let mut active = self.active.take()?;
         let kind = active.kind();
         self.retired_metrics.absorb(active.metrics());
@@ -466,7 +480,14 @@ impl AutoClient {
             self.https_fatal = true;
             self.candidate = None;
         }
-        active.close().await;
+        self.retiring = Some(active.close());
         error
+    }
+
+    async fn finish_retirement(&mut self) {
+        if let Some(closing) = &mut self.retiring {
+            closing.await;
+            self.retiring = None;
+        }
     }
 }

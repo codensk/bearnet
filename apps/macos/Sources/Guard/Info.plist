@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>ru</string>
+    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleName</key><string>BearNet Guard</string>
+    <key>CFBundlePackageType</key><string>SYSX</string>
+    <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>Расширение BearNet для фильтрации сетевых соединений.</string>
+    <key>BearNetProviderGroup</key><string>$(BEARNET_PROVIDER_GROUP)</string>
+    <key>NetworkExtension</key>
+    <dict>
+        <key>NEMachServiceName</key><string>$(BEARNET_PROVIDER_GROUP).guard</string>
+        <key>NEProviderClasses</key>
+        <dict>
+            <key>com.apple.networkextension.filter-packet</key><string>$(PRODUCT_MODULE_NAME).GuardProvider</string>
+            <key>com.apple.networkextension.filter-data</key><string>$(PRODUCT_MODULE_NAME).GuardSocketProvider</string>
+        </dict>
+    </dict>
+</dict>
+</plist>

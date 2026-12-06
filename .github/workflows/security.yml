@@ -1,0 +1,38 @@
+name: Security checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-and-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0,cargo-cyclonedx@0.5.10,gitleaks@8.30.1
+      - run: cargo audit
+      - run: npm --prefix web audit --audit-level=high
+      - run: scripts/security/secret-scan.sh
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y bats shellcheck
+          shellcheck scripts/security/*.sh scripts/test-fuzz.sh
+          bats tests/security/artifact_scan.bats
+      - run: |
+          mkdir sbom-output
+          scripts/security/sbom.sh sbom-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dependency-sboms
+          path: sbom-output/*.cdx.json
+          if-no-files-found: error

@@ -1,0 +1,68 @@
+[package]
+name = "bearnet-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bearnet-protocol = { path = "../crates/protocol" }
+bearnet-client-core = { path = "../crates/client-core" }
+bearnet-gateway = { path = "../crates/gateway" }
+libfuzzer-sys = "0.4"
+# Match the parser used by Axum's gateway WebSocket.
+tungstenite = { version = "0.29", default-features = false }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "client_hello"
+path = "fuzz_targets/client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_hello"
+path = "fuzz_targets/server_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "data_frame"
+path = "fuzz_targets/data_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "noise_handshake"
+path = "fuzz_targets/noise_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket_message"
+path = "fuzz_targets/websocket_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profile_file"
+path = "fuzz_targets/profile_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_state"
+path = "fuzz_targets/session_state.rs"
+test = false
+doc = false
+bench = false

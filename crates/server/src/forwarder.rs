@@ -309,11 +309,12 @@ impl Forwarder {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        match event {
+        let reply = match event {
             SessionEvent::Keepalive(_) => {
                 counters
                     .keepalives_in
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
             }
             SessionEvent::IpPacket(packet) => {
                 let Some(info) = ip_packet_info(&packet) else {
@@ -345,31 +346,38 @@ impl Forwarder {
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                return;
             }
-            SessionEvent::Ping(probe) => {
-                let frame = match state.session.seal_pong(probe, now) {
-                    Ok(frame) => frame,
-                    Err(_) => return,
-                };
-                let mut encoded = Vec::new();
-                if frame.encode(&mut encoded).is_err() {
+            SessionEvent::Ping(probe) => state.session.seal_pong(probe, now),
+            SessionEvent::QuotaRequest(id) => {
+                let Some(quota) = entry.quota(now) else {
                     return;
-                }
-                let outbound = OutboundDatagram {
-                    peer: state.peer,
-                    bytes: encoded,
-                    not_before: None,
                 };
-                if self.udp_sink.try_send(outbound).is_err() {
-                    counters
-                        .queue_drops
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+                state.session.seal_quota(id, quota, now)
             }
             SessionEvent::PathSample(sample) => {
                 state.session.congestion_mut().on_ack_sample(sample);
+                return;
             }
-            SessionEvent::TelemetryIgnored | SessionEvent::Rekey | SessionEvent::Closed => {}
+            SessionEvent::QuotaSample(_)
+            | SessionEvent::TelemetryIgnored
+            | SessionEvent::Rekey
+            | SessionEvent::Closed => return,
+        };
+        let Ok(frame) = reply else { return };
+        let mut encoded = Vec::new();
+        if frame.encode(&mut encoded).is_err() {
+            return;
+        }
+        let outbound = OutboundDatagram {
+            peer: state.peer,
+            bytes: encoded,
+            not_before: None,
+        };
+        if self.udp_sink.try_send(outbound).is_err() {
+            counters
+                .queue_drops
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 

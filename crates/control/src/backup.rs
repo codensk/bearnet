@@ -383,10 +383,7 @@ impl BackupService {
         validate_passphrase(passphrase, &admin_reauth.password)?;
         let receipt = self.auth.reauthenticate(&admin_reauth)?;
         self.restart_required.store(true, Ordering::Release);
-        let old_connection = match self.retire_and_lock_for_restore() {
-            Ok(connection) => connection,
-            Err(error) => return Err(error),
-        };
+        let old_connection = self.retire_and_lock_for_restore()?;
         let result = match self.restore_validated(archive, passphrase, &receipt, &old_connection) {
             Ok(prepared) => self.install_prepared(prepared, old_connection),
             Err(error) => {

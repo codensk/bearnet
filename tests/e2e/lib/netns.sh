@@ -13,7 +13,7 @@ require_root() {
 }
 
 require_capabilities() {
-    local effective=${1^^}
+    local effective=$1
     if (((16#$effective & 4096) == 0)); then
         netns_error "missing required capability CAP_NET_ADMIN"
         return 1

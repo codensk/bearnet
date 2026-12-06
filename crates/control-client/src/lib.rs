@@ -95,10 +95,18 @@ pub enum AuthorizationDecision {
     Allowed {
         control_session_id: ControlSessionId,
         user_id: UserId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quota: Option<SessionQuota>,
     },
     Denied {
         reason: DenyReason,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionQuota {
+    pub limit_bytes: Option<u64>,
+    pub used_bytes: u64,
 }
 
 impl AuthorizationDecision {

@@ -1,72 +1,19 @@
 use bearnet_cli::{drive_tunnel, DriveError};
 use bearnet_client_core::{
-    BearNetClient, ClientConfig, ClientError, ClientProfile, HttpsConfig, HttpsConfigError,
-    TransportMode,
+    parse_profile, BearNetClient, ClientConfig, ClientError, ProfileError, TransportMode,
+    MAX_PROFILE_SIZE,
 };
-use bearnet_protocol::{IdentityKeyPair, PaddingPolicy, PublicKey, SessionLimits};
-use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use std::{
     ffi::OsString,
     fmt, fs,
     io::{self, Read},
-    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use uuid::Uuid;
+use zeroize::Zeroizing;
 
-const PROFILE_VERSION: u32 = 1;
-const MAX_PROFILE_SIZE: u64 = 1024 * 1024;
-const MIN_MTU: u32 = 1280;
-const MAX_MTU: u32 = 65_517;
-const MAX_PADDING: u16 = 1_024;
 const USAGE: &str =
     "usage: bearnet-cli connect --profile <path> --tun <name> [--mode auto|https-only|udp-only]";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProfileFile {
-    format_version: u32,
-    profile_id: Uuid,
-    identity_private_key: String,
-    server_public_key: String,
-    udp_endpoint: String,
-    #[serde(default)]
-    https_endpoint: Option<String>,
-    #[serde(default)]
-    websocket_path: Option<String>,
-    #[serde(default)]
-    https_credential: Option<String>,
-    #[serde(default)]
-    certificate_sha256: Option<String>,
-    tunnel_ips: Vec<IpAddr>,
-    mtu: u32,
-    #[serde(default)]
-    transport_mode: Option<ProfileTransportMode>,
-    #[serde(default)]
-    padding: Option<u16>,
-    #[serde(default)]
-    expires_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum ProfileTransportMode {
-    Auto,
-    UdpOnly,
-    HttpsOnly,
-}
-
-impl From<ProfileTransportMode> for TransportMode {
-    fn from(mode: ProfileTransportMode) -> Self {
-        match mode {
-            ProfileTransportMode::Auto => Self::Auto,
-            ProfileTransportMode::UdpOnly => Self::UdpOnly,
-            ProfileTransportMode::HttpsOnly => Self::HttpsOnly,
-        }
-    }
-}
 
 struct ConnectOptions {
     profile: PathBuf,
@@ -78,17 +25,7 @@ struct ConnectOptions {
 enum CliError {
     Usage,
     ProfileIo { path: PathBuf, error: io::Error },
-    ProfileTooLarge,
-    ProfileJson,
-    ProfileVersion,
-    ProfileExpired,
-    InvalidEndpoint,
-    InvalidMtu,
-    InvalidPadding,
-    InvalidIdentity,
-    InvalidServerKey,
-    IncompleteHttps,
-    Https(HttpsConfigError),
+    Profile(ProfileError),
     Tun(io::Error),
     Client(ClientError),
 }
@@ -100,23 +37,7 @@ impl fmt::Display for CliError {
             Self::ProfileIo { path, error } => {
                 write!(formatter, "cannot read profile {}: {error}", path.display())
             }
-            Self::ProfileTooLarge => formatter.write_str("profile exceeds 1 MiB"),
-            Self::ProfileJson => formatter.write_str("profile JSON is invalid"),
-            Self::ProfileVersion => formatter.write_str("unsupported profile version"),
-            Self::ProfileExpired => formatter.write_str("profile has expired"),
-            Self::InvalidEndpoint => formatter.write_str("UDP endpoint is not a socket address"),
-            Self::InvalidMtu => {
-                write!(formatter, "MTU must be in {MIN_MTU}..={MAX_MTU}")
-            }
-            Self::InvalidPadding => formatter.write_str("profile padding exceeds 1024 bytes"),
-            Self::InvalidIdentity => {
-                formatter.write_str("profile identity is not a 32-byte hex key")
-            }
-            Self::InvalidServerKey => {
-                formatter.write_str("server public key is not a 32-byte hex key")
-            }
-            Self::IncompleteHttps => formatter.write_str("HTTPS settings are incomplete"),
-            Self::Https(error) => error.fmt(formatter),
+            Self::Profile(error) => error.fmt(formatter),
             Self::Tun(error) => write!(formatter, "cannot open TUN device: {error}"),
             Self::Client(error) => write!(formatter, "connection failed: {error}"),
         }
@@ -180,23 +101,6 @@ fn parse_connect(arguments: Vec<OsString>) -> Result<Option<ConnectOptions>, Cli
     }))
 }
 
-fn decode_key(value: &str, identity: bool) -> Result<[u8; 32], CliError> {
-    let decoded = hex::decode(value).map_err(|_| {
-        if identity {
-            CliError::InvalidIdentity
-        } else {
-            CliError::InvalidServerKey
-        }
-    })?;
-    decoded.try_into().map_err(|_| {
-        if identity {
-            CliError::InvalidIdentity
-        } else {
-            CliError::InvalidServerKey
-        }
-    })
-}
-
 fn load_profile(
     path: &Path,
     mode_override: Option<TransportMode>,
@@ -205,101 +109,14 @@ fn load_profile(
         path: path.to_path_buf(),
         error,
     })?;
-    let mut bytes = Vec::new();
-    io::Read::take(&file, MAX_PROFILE_SIZE + 1)
+    let mut bytes = Zeroizing::new(Vec::new());
+    io::Read::take(&file, MAX_PROFILE_SIZE as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| CliError::ProfileIo {
             path: path.to_path_buf(),
             error,
         })?;
-    if bytes.len() as u64 > MAX_PROFILE_SIZE {
-        return Err(CliError::ProfileTooLarge);
-    }
-    let profile: ProfileFile = serde_json::from_slice(&bytes).map_err(|_| CliError::ProfileJson)?;
-    if profile.format_version != PROFILE_VERSION {
-        return Err(CliError::ProfileVersion);
-    }
-    if profile.profile_id.is_nil() || profile.tunnel_ips.is_empty() {
-        return Err(CliError::ProfileJson);
-    }
-    if !(MIN_MTU..=MAX_MTU).contains(&profile.mtu) {
-        return Err(CliError::InvalidMtu);
-    }
-    if profile
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= Utc::now())
-    {
-        return Err(CliError::ProfileExpired);
-    }
-    if profile.padding.is_some_and(|padding| padding > MAX_PADDING) {
-        return Err(CliError::InvalidPadding);
-    }
-    let mode = mode_override
-        .or(profile.transport_mode.map(TransportMode::from))
-        .unwrap_or(TransportMode::UdpOnly);
-    let limits = SessionLimits {
-        padding: match profile.padding {
-            None | Some(0) => PaddingPolicy::Disabled,
-            Some(max_padding) => PaddingPolicy::Randomized { max_padding },
-        },
-        ..SessionLimits::default()
-    };
-    let server_addr: SocketAddr = profile
-        .udp_endpoint
-        .parse()
-        .map_err(|_| CliError::InvalidEndpoint)?;
-    if server_addr.port() == 0 {
-        return Err(CliError::InvalidEndpoint);
-    }
-    let https_present = profile.https_endpoint.is_some()
-        || profile.websocket_path.is_some()
-        || profile.https_credential.is_some()
-        || profile.certificate_sha256.is_some();
-    let https_complete = profile.https_endpoint.is_some()
-        && profile.websocket_path.is_some()
-        && profile.https_credential.is_some();
-    if (https_present && !https_complete) || (mode != TransportMode::UdpOnly && !https_complete) {
-        return Err(CliError::IncompleteHttps);
-    }
-    let https = if https_complete {
-        Some(
-            HttpsConfig::new(
-                profile
-                    .https_endpoint
-                    .as_deref()
-                    .expect("complete HTTPS endpoint"),
-                profile
-                    .websocket_path
-                    .as_deref()
-                    .expect("complete HTTPS path"),
-                profile
-                    .https_credential
-                    .as_deref()
-                    .expect("complete HTTPS credential"),
-                profile.certificate_sha256.as_deref(),
-            )
-            .map_err(CliError::Https)?,
-        )
-    } else {
-        None
-    };
-    let identity =
-        IdentityKeyPair::from_private(decode_key(&profile.identity_private_key, true)?.to_vec())
-            .map_err(|_| CliError::InvalidIdentity)?;
-    let server_public_key = PublicKey::from_bytes(decode_key(&profile.server_public_key, false)?);
-    Ok((
-        ClientConfig {
-            profile: ClientProfile {
-                identity,
-                server_public_key,
-            },
-            server_addr,
-            mode,
-            https,
-            limits,
-        },
-        profile.mtu,
-    ))
+    parse_profile(&bytes, mode_override).map_err(CliError::Profile)
 }
 
 struct TunDevice {

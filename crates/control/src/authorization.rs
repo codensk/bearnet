@@ -3,7 +3,9 @@ use crate::{
     ControlDb, ControlSessionId, DataPlaneEventCounters, Error, EventCounters, MetricsService,
     Result, User, UserId,
 };
-use bearnet_control_client::{AuthorizationDecision, DenyReason, Heartbeat, OpenSession};
+use bearnet_control_client::{
+    AuthorizationDecision, DenyReason, Heartbeat, OpenSession, SessionQuota,
+};
 use bearnet_protocol::ProfileId;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -11,6 +13,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const CONTROL_SESSION_LEASE_SECONDS: i64 = 20;
+
+fn session_quota(user: &User) -> SessionQuota {
+    SessionQuota {
+        limit_bytes: user.quota_bytes,
+        used_bytes: user.used_bytes,
+    }
+}
 
 #[derive(Clone)]
 pub struct AuthorizationService {
@@ -90,6 +99,7 @@ impl AuthorizationService {
             return Ok(AuthorizationDecision::Allowed {
                 control_session_id: ControlSessionId(parse_uuid(&control_session_id)?),
                 user_id,
+                quota: Some(session_quota(&user)),
             });
         }
         let association = transaction
@@ -137,6 +147,7 @@ impl AuthorizationService {
         Ok(AuthorizationDecision::Allowed {
             control_session_id,
             user_id,
+            quota: Some(session_quota(&user)),
         })
     }
 
@@ -179,6 +190,7 @@ impl AuthorizationService {
         Ok(AuthorizationDecision::Allowed {
             control_session_id: request.control_session_id,
             user_id: session.user_id,
+            quota: Some(session_quota(&user)),
         })
     }
 

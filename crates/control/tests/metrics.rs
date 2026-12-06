@@ -1148,8 +1148,8 @@ fn insert_rollup(
             rusqlite::params![
                 timestamp.timestamp(),
                 stored_seconds,
-                bytes_in,
-                bytes_in / 2
+                i64::try_from(bytes_in).unwrap(),
+                i64::try_from(bytes_in / 2).unwrap()
             ],
         )
         .unwrap();

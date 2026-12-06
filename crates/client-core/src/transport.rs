@@ -1,4 +1,4 @@
-use crate::{metrics::SharedMetrics, ClientConfig, ClientMetrics, ClientProfile};
+use crate::{metrics::SharedMetrics, ClientConfig, ClientMetrics, ClientProfile, TransportMode};
 use async_trait::async_trait;
 use bearnet_protocol::{
     ClientHandshake, DataFrame, Error as ProtocolError, HandshakeOutput, ServerHello, Session,
@@ -397,6 +397,7 @@ fn disconnect_io<I: SessionIo>(
     if !io.disconnect() {
         return false;
     }
+    metrics.set_quota(None);
     if pending.take().is_some() {
         metrics.add_packets_lost(1);
     }
@@ -426,6 +427,7 @@ async fn run_owner<I: SessionIo>(
     let mut last_sent_at: Option<Instant> = None;
     let mut transport_backoff = RetryBackoff::default();
     let mut transport_retry_at = None;
+    let mut last_path_response = now();
     let mut timer = tokio::time::interval(KEEPALIVE_TICK);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut buffer = vec![0; MAX_DATAGRAM_LEN];
@@ -433,6 +435,15 @@ async fn run_owner<I: SessionIo>(
 
     loop {
         metrics.refresh_pacing_rate(&session);
+        if config.mode == TransportMode::Auto
+            && (session.is_closed()
+                || io.is_disconnected()
+                || now().saturating_duration_since(last_path_response)
+                    >= config.limits.idle_timeout)
+        {
+            // AutoClient owns recovery so it can authenticate an alternate transport.
+            break;
+        }
         if session.is_closed() && pending.take().is_some() {
             metrics.add_packets_lost(1);
         }
@@ -640,10 +651,13 @@ async fn run_owner<I: SessionIo>(
                                 }
                             }
                             SessionEvent::PathSample(sample) => {
+                                last_path_response = received_at;
                                 session.congestion_mut().on_ack_sample(sample);
-                                metrics.record_rtt(sample.rtt);
+                                metrics.record_path_rtt(sample.rtt);
                             }
+                            SessionEvent::QuotaSample(quota) => metrics.set_quota(Some(quota)),
                             SessionEvent::Keepalive(_)
+                            | SessionEvent::QuotaRequest(_)
                             | SessionEvent::TelemetryIgnored
                             | SessionEvent::Rekey
                             | SessionEvent::Closed => {}
@@ -709,6 +723,7 @@ async fn run_owner<I: SessionIo>(
                     match Session::with_limits(output, config.limits, now()) {
                         Ok(fresh) => {
                             session = fresh;
+                            metrics.set_quota(None);
                             metrics.add_reconnect();
                         }
                         Err(error) => {
@@ -831,14 +846,18 @@ async fn run_owner<I: SessionIo>(
                 }
                 if !io.is_disconnected() {
                     if let Ok(Some(frame)) = session.next_path_ping(sampled_at) {
-                        let mut encoded = Vec::new();
-                        if frame.encode(&mut encoded).is_err() {
-                            session.cancel_path_ping();
-                        } else {
+                        let quota = session.next_quota_query(sampled_at).ok().flatten();
+                        for (frame, is_ping) in [(Some(frame), true), (quota, false)] {
+                            let Some(frame) = frame else { continue };
+                            let mut encoded = Vec::new();
+                            if frame.encode(&mut encoded).is_err() {
+                                if is_ping { session.cancel_path_ping(); }
+                                continue;
+                            }
                             match io.send_to(&encoded, active_path).await {
                                 Ok(sent) => metrics.add_bytes_out(sent),
                                 Err(_) => {
-                                    session.cancel_path_ping();
+                                    if is_ping { session.cancel_path_ping(); }
                                     metrics.add_packets_lost(1);
                                     disconnect_io(
                                         &mut io,
@@ -849,6 +868,7 @@ async fn run_owner<I: SessionIo>(
                                         &mut transport_backoff,
                                         &metrics,
                                     );
+                                    break;
                                 }
                             }
                         }

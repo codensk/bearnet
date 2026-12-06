@@ -8,6 +8,7 @@ pub struct ClientProfile {
     pub server_public_key: PublicKey,
 }
 
+#[derive(Clone)]
 pub struct ClientConfig {
     pub profile: ClientProfile,
     pub server_addr: SocketAddr,

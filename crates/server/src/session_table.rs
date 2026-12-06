@@ -1,9 +1,9 @@
 use bearnet_control_client::{
     AuthorizationDecision, ControlClient, ControlSessionId, DenyReason, Heartbeat, OpenSession,
-    SessionTransport,
+    SessionQuota, SessionTransport,
 };
 use bearnet_protocol::{
-    HandshakeOutput, ProfileId, Session, SessionError, SessionId, SessionLimits,
+    HandshakeOutput, ProfileId, QuotaUsage, Session, SessionError, SessionId, SessionLimits,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex, RwLock as AsyncRwLock},
@@ -55,6 +55,7 @@ struct ControlSession {
     ip_bytes_in: AtomicU64,
     ip_bytes_out: AtomicU64,
     blocked: AtomicBool,
+    quota: RwLock<Option<(SessionQuota, Instant)>>,
     sync: Mutex<ControlSync>,
 }
 
@@ -67,6 +68,20 @@ struct ControlSync {
 }
 
 impl SessionEntry {
+    pub(crate) fn quota(&self, now: Instant) -> Option<QuotaUsage> {
+        let control = self.control.as_ref()?;
+        if control.blocked.load(Ordering::Acquire) {
+            return None;
+        }
+        let (quota, sampled_at) = (*control.quota.read().ok()?)?;
+        (now.saturating_duration_since(sampled_at) < Duration::from_secs(15)).then_some(
+            QuotaUsage {
+                limit_bytes: quota.limit_bytes,
+                used_bytes: quota.used_bytes,
+            },
+        )
+    }
+
     pub(crate) fn control_blocked(&self) -> bool {
         self.control
             .as_ref()
@@ -290,13 +305,16 @@ impl SessionTable {
                     .map_err(|_| SessionTableError::ControlUnavailable)?;
                 match decision {
                     AuthorizationDecision::Allowed {
-                        control_session_id, ..
+                        control_session_id,
+                        quota,
+                        ..
                     } => Some(Arc::new(ControlSession {
                         id: control_session_id,
                         client: client.clone(),
                         ip_bytes_in: AtomicU64::new(0),
                         ip_bytes_out: AtomicU64::new(0),
                         blocked: AtomicBool::new(false),
+                        quota: RwLock::new(quota.map(|quota| (quota, Instant::now()))),
                         sync: Mutex::new(ControlSync::default()),
                     })),
                     AuthorizationDecision::Denied { reason } => {
@@ -528,12 +546,13 @@ impl SessionTable {
         });
         sync.pending = Some(request.clone());
         match control.client.heartbeat(request.clone()).await {
-            Ok(AuthorizationDecision::Allowed { .. }) => {
+            Ok(AuthorizationDecision::Allowed { quota, .. }) => {
                 sync.confirmed_in = sync.confirmed_in.saturating_add(request.ip_bytes_in_delta);
                 sync.confirmed_out = sync
                     .confirmed_out
                     .saturating_add(request.ip_bytes_out_delta);
                 sync.pending = None;
+                *control.quota.write().unwrap() = quota.map(|quota| (quota, Instant::now()));
                 control.blocked.store(false, Ordering::Release);
             }
             Ok(AuthorizationDecision::Denied { .. }) => {

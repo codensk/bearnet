@@ -204,6 +204,7 @@ impl FakeFactory {
             events: Arc::clone(&self.events),
             metrics: ClientMetrics {
                 rtt: None,
+                path_rtt: None,
                 handshake_rtt: None,
                 tls_handshake_rtt: None,
                 websocket_reconnects: 0,
@@ -216,6 +217,7 @@ impl FakeFactory {
                 packets_lost: 0,
                 reconnects: 0,
                 transport: config.mode,
+                quota: None,
             },
         }))
     }

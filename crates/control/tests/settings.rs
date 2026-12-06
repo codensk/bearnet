@@ -1,7 +1,9 @@
+#[cfg(target_os = "linux")]
+use bearnet_control::MaintenanceService;
 use bearnet_control::{
-    spawn_schedulers, AuditService, AvailablePorts, ControlConfig, ControlDb, Error,
-    MaintenanceService, PortChecker, PortProtocol, Result, RetentionReport, RollupTask,
-    SettingsHelper, SettingsInput, SettingsService, ValidatedSettings,
+    spawn_schedulers, AuditService, AvailablePorts, ControlConfig, ControlDb, Error, PortChecker,
+    PortProtocol, Result, RetentionReport, RollupTask, SettingsHelper, SettingsInput,
+    SettingsService, ValidatedSettings,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -396,7 +398,7 @@ impl SettingsHelper for RecordingHelper {
             let state: String = connection
                 .query_row(
                     "SELECT state FROM settings_revisions WHERE revision = ?1",
-                    [revision],
+                    [i64::try_from(revision).unwrap()],
                     |row| row.get(0),
                 )
                 .unwrap();
@@ -468,7 +470,7 @@ fn apply_persists_pending_before_render_then_commits_one_active_revision_and_aud
     assert!(fixture.helper.observed_pending.load(Ordering::SeqCst));
     assert_eq!(fixture.helper.calls(), vec!["render:2", "reload:2"]);
     let connection = Connection::open(&fixture.database_path).unwrap();
-    let states: Vec<(u64, String)> = connection
+    let states: Vec<(i64, String)> = connection
         .prepare("SELECT revision, state FROM settings_revisions ORDER BY revision")
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -639,7 +641,7 @@ fn helper_failure_marks_pending_failed_keeps_active_revision_and_rolls_back() {
         vec!["render:2", "reload:2", "rollback:2"]
     );
     let connection = Connection::open(&fixture.database_path).unwrap();
-    let states: Vec<(u64, String)> = connection
+    let states: Vec<(i64, String)> = connection
         .prepare("SELECT revision, state FROM settings_revisions ORDER BY revision")
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -652,7 +654,7 @@ fn helper_failure_marks_pending_failed_keeps_active_revision_and_rolls_back() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn fake_maintenance_peer(
     listener: tokio::net::UnixListener,
     expected: Vec<&'static str>,
