@@ -43,6 +43,17 @@
       "414a656705f27928c2fcb0ec4c8edbfc7ca730bd9d6245c1e0c699059013c03b",
       "1536185e8216f8a828b62b9bfd0fe59d536ca2053629a843af805f913a097f24",
       "f9ae6cf1af6d55c1d2501ca700d153441f24fc8de0bf9368fce051c8d9ed205c"
+    ],
+    "crates/gateway/tests/production_cli.rs": [
+      "e22186ee59520c49c720ac93ab31a2aeb6efe25a940488505fe3cc92e4c22683"
+    ],
+    "installer/tests/log.bats": [
+      "ef5fe4c45b6354be13f3035612f18020dbdc881e8e4ed952162b1b7d48e459fd",
+      "47dfb58f828e78dc9d12bbd69765b033b183ec511693eeb5bd3172600c9de166"
+    ],
+    "installer/tests/vm_runner.bats": [
+      "c8fe0eb9cb9e10ecb896cf57beaa28f4779162d9ddeb41a278bd3d587a46b9a6",
+      "c8fe0eb9cb9e10ecb896cf57beaa28f4779162d9ddeb41a278bd3d587a46b9a6"
     ]
   }
 }

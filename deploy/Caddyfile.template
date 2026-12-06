@@ -1,6 +1,7 @@
 {
 	admin off
 	auto_https disable_redirects
+@BEARNET_ACME_CONFIG@
 	log {
 		format filter {
 			request>headers delete
@@ -15,7 +16,8 @@ import caddy/decoy.snippet
 import caddy/admin.snippet
 
 @BEARNET_SITE_ADDRESS@ {
-    @BEARNET_TLS_CONFIG@
+	@BEARNET_TLS_CONFIG@
+@BEARNET_BIND_CONFIG@
 	log {
 		output discard
 	}
@@ -36,3 +38,5 @@ import caddy/admin.snippet
 
 	import bearnet_decoy @BEARNET_DECOY_URL@
 }
+
+@BEARNET_ADMIN_SITE@

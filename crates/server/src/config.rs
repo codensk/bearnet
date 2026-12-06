@@ -89,6 +89,8 @@ impl PublicConfig {
 
 pub struct ServerConfig {
     pub listen_addr: SocketAddr,
+    pub relay_listen_addr: Option<SocketAddr>,
+    pub runtime_path: Option<PathBuf>,
     pub tun_name: String,
     pub queue_capacity: NonZeroUsize,
     pub shard_count: NonZeroUsize,
@@ -97,6 +99,7 @@ pub struct ServerConfig {
     pub control: Option<ControlClient>,
     pub(crate) identity: Arc<IdentityKeyPair>,
     pub(crate) public: Arc<PublicConfig>,
+    pub(crate) runtime_revision: u64,
 }
 
 impl ServerConfig {
@@ -116,8 +119,15 @@ impl ServerConfig {
         if bytes.len() as u64 > MAX_CONFIG_SIZE {
             return Err(ConfigError::TooLarge);
         }
-        let text = String::from_utf8(bytes).map_err(|_| ConfigError::InvalidToml)?;
-        let raw: RawConfig = toml::from_str(&text).map_err(|_| ConfigError::InvalidToml)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| ConfigError::InvalidToml)?;
+        Self::parse(text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        if text.len() as u64 > MAX_CONFIG_SIZE {
+            return Err(ConfigError::TooLarge);
+        }
+        let raw: RawConfig = toml::from_str(text).map_err(|_| ConfigError::InvalidToml)?;
         if raw.version != CONFIG_VERSION {
             return Err(ConfigError::UnsupportedVersion);
         }
@@ -145,6 +155,9 @@ impl ServerConfig {
             })
             .collect::<Result<Vec<_>, ConfigError>>()?;
         let mut config = Self::new(raw.listen_addr, raw.tun_name, identity, profiles)?;
+        config.relay_listen_addr = raw.relay_listen_addr;
+        config.runtime_path = raw.runtime_path;
+        config.validate()?;
         if let Some(capacity) = raw.queue_capacity {
             config.queue_capacity = NonZeroUsize::new(capacity)
                 .ok_or(ConfigError::InvalidRuntimeOption("queue_capacity"))?;
@@ -175,6 +188,8 @@ impl ServerConfig {
         validate_tun_name(&tun_name)?;
         Ok(Self {
             listen_addr,
+            relay_listen_addr: None,
+            runtime_path: None,
             tun_name,
             queue_capacity: NonZeroUsize::new(DEFAULT_QUEUE_CAPACITY)
                 .expect("default queue capacity is nonzero"),
@@ -185,11 +200,27 @@ impl ServerConfig {
             control: None,
             identity: Arc::new(identity),
             public: Arc::new(PublicConfig::new(profiles)?),
+            runtime_revision: 0,
         })
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        validate_resource_values(self.queue_capacity.get(), self.shard_count.get())
+        validate_resource_values(self.queue_capacity.get(), self.shard_count.get())?;
+        if self.relay_listen_addr.is_some_and(|address| {
+            !address.ip().is_loopback()
+                || address.port() == 0
+                || address.port() == self.listen_addr.port()
+        }) {
+            return Err(ConfigError::InvalidRuntimeOption("relay_listen_addr"));
+        }
+        if self
+            .runtime_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty() || path.file_name().is_none())
+        {
+            return Err(ConfigError::InvalidRuntimeOption("runtime_path"));
+        }
+        Ok(())
     }
 
     pub fn server_public_key(&self) -> PublicKey {
@@ -317,6 +348,8 @@ impl From<bearnet_protocol::Error> for ConfigError {
 struct RawConfig {
     version: u32,
     listen_addr: SocketAddr,
+    relay_listen_addr: Option<SocketAddr>,
+    runtime_path: Option<PathBuf>,
     tun_name: String,
     queue_capacity: Option<usize>,
     shard_count: Option<usize>,

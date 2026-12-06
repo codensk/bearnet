@@ -47,7 +47,8 @@ for finding in json.loads(Path(sys.argv[2]).read_text()):
     start, end = finding["StartLine"], finding["EndLine"]
     lines = (snapshot / path).read_bytes().splitlines()[start - 1:end]
     signature = hashlib.sha256(b"\n".join(lines)).hexdigest()
-    if finding["RuleID"] == "generic-api-key" and signature in accepted.get(path.as_posix(), []):
+    if (signature in accepted.get(path.as_posix(), []) and
+        finding["RuleID"] in {"generic-api-key", "private-key"}):
         continue
     print(f'{path}:{start} ({finding["RuleID"]})', file=sys.stderr)
     unexpected += 1

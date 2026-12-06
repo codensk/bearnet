@@ -96,7 +96,13 @@ func verify(_ bundle: URL, providers: Set<String>, isHost: Bool) {
         let install = "com.apple.developer.system-extension.install"
         let groups = "com.apple.security.application-groups"
         let expected: Set<String> = isHost ? [network, install] : [network, groups]
-        guard Set(entitlements.keys) == expected,
+        let applicationID = "com.apple.application-identifier"
+        let teamID = "com.apple.developer.team-identifier"
+        let bundleID = Bundle(url: bundle)?.bundleIdentifier
+        let expectedApplicationID = bundleID.map { "\(CommandLine.arguments[3]).\($0)" }
+        guard Set(entitlements.keys).subtracting([applicationID, teamID]) == expected,
+              entitlements[applicationID] == nil || entitlements[applicationID] as? String == expectedApplicationID,
+              entitlements[teamID] == nil || entitlements[teamID] as? String == CommandLine.arguments[3],
               isHost || entitlements[groups] as? [String] == [group] else {
             FileHandle.standardError.write(Data("Unexpected distribution entitlements in \(bundle.lastPathComponent)\n".utf8))
             exit(1)

@@ -1,0 +1,6 @@
+.git
+.superpowers
+**/target
+
+web/node_modules
+web/dist

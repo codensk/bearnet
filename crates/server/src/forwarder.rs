@@ -28,6 +28,7 @@ pub struct Forwarder {
     session_limits: SessionLimits,
     tun_sink: mpsc::Sender<Vec<u8>>,
     udp_sink: mpsc::Sender<OutboundDatagram>,
+    relay_udp_sink: Option<mpsc::Sender<OutboundDatagram>>,
     control: Arc<Mutex<()>>,
     transport: SessionTransport,
     metrics_source_id: uuid::Uuid,
@@ -38,12 +39,22 @@ pub struct OutboundDatagram {
     pub peer: SocketAddr,
     pub bytes: Vec<u8>,
     pub not_before: Option<TokioInstant>,
+    pub handshake: bool,
+    pub cookie_challenge: bool,
+    pub response_source: Option<IpAddr>,
 }
 
 pub type ForwarderParts = (
     Forwarder,
     mpsc::Receiver<Vec<u8>>,
     mpsc::Receiver<OutboundDatagram>,
+);
+
+type ForwarderReceivers<Relay> = (
+    Forwarder,
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<OutboundDatagram>,
+    Relay,
 );
 
 impl Forwarder {
@@ -55,9 +66,37 @@ impl Forwarder {
         config: ServerConfig,
         transport: SessionTransport,
     ) -> Result<ForwarderParts, ConfigError> {
+        let (forwarder, tun_rx, udp_rx, _) = Self::new_inner(config, transport, false)?;
+        Ok((forwarder, tun_rx, udp_rx))
+    }
+
+    pub(crate) fn new_dual(
+        config: ServerConfig,
+    ) -> Result<ForwarderReceivers<mpsc::Receiver<OutboundDatagram>>, ConfigError> {
+        let (forwarder, tun_rx, udp_rx, relay_rx) =
+            Self::new_inner(config, SessionTransport::Udp, true)?;
+        Ok((
+            forwarder,
+            tun_rx,
+            udp_rx,
+            relay_rx.expect("dual forwarder always has a relay receiver"),
+        ))
+    }
+
+    fn new_inner(
+        config: ServerConfig,
+        transport: SessionTransport,
+        dual: bool,
+    ) -> Result<ForwarderReceivers<Option<mpsc::Receiver<OutboundDatagram>>>, ConfigError> {
         config.validate()?;
         let (tun_sink, tun_rx) = mpsc::channel(config.queue_capacity.get());
         let (udp_sink, udp_rx) = mpsc::channel(config.queue_capacity.get());
+        let (relay_udp_sink, relay_rx) = if dual {
+            let (sender, receiver) = mpsc::channel(config.queue_capacity.get());
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
         let table = match &config.control {
             Some(control) => SessionTable::with_control_and_transport(
                 config.shard_count,
@@ -75,11 +114,12 @@ impl Forwarder {
             table,
             tun_sink,
             udp_sink,
+            relay_udp_sink,
             control: Arc::new(Mutex::new(())),
             transport,
             metrics_source_id: uuid::Uuid::new_v4(),
         };
-        Ok((forwarder, tun_rx, udp_rx))
+        Ok((forwarder, tun_rx, udp_rx, relay_rx))
     }
 
     pub fn table(&self) -> &SessionTable {
@@ -165,14 +205,38 @@ impl Forwarder {
             .await;
     }
 
-    pub(crate) fn queue_response(&self, shard: usize, peer: SocketAddr, bytes: Vec<u8>) {
+    pub(crate) fn queue_response_with_transport(
+        &self,
+        shard: usize,
+        peer: SocketAddr,
+        bytes: Vec<u8>,
+        transport: SessionTransport,
+        cookie_challenge: bool,
+        response_source: Option<IpAddr>,
+    ) {
         let response = OutboundDatagram {
             peer,
             bytes,
             not_before: None,
+            handshake: true,
+            cookie_challenge,
+            response_source,
         };
-        if self.udp_sink.try_send(response).is_err() {
+        if self.sink(transport).try_send(response).is_err() {
             self.record_queue_drop(shard);
+            crate::report_handshake_rejection("response-queue");
+        } else {
+            crate::report_handshake_transition(
+                crate::HandshakeTransition::HandshakeResponseQueued,
+                transport,
+            );
+        }
+    }
+
+    fn sink(&self, transport: SessionTransport) -> &mpsc::Sender<OutboundDatagram> {
+        match transport {
+            SessionTransport::Https => self.relay_udp_sink.as_ref().unwrap_or(&self.udp_sink),
+            SessionTransport::Udp => &self.udp_sink,
         }
     }
 
@@ -181,6 +245,18 @@ impl Forwarder {
         output: HandshakeOutput,
         peer: SocketAddr,
         now: Instant,
+    ) -> Result<SessionId, SessionTableError> {
+        self.accept_handshake_with_transport(output, peer, now, self.transport, None)
+            .await
+    }
+
+    pub(crate) async fn accept_handshake_with_transport(
+        &self,
+        output: HandshakeOutput,
+        peer: SocketAddr,
+        now: Instant,
+        transport: SessionTransport,
+        response_source: Option<IpAddr>,
     ) -> Result<SessionId, SessionTableError> {
         let _control = self.control.lock().await;
         let profile_id = output.profile_id;
@@ -196,7 +272,14 @@ impl Forwarder {
         let reconnect = self.table.active_session_id(profile_id).await.is_some();
         let result = self
             .table
-            .accept(output, peer, profile.tunnel_ips, self.session_limits, now)
+            .accept_with_transport(
+                output,
+                peer,
+                profile.tunnel_ips,
+                self.session_limits,
+                now,
+                (transport, response_source),
+            )
             .await;
         let counters = self.metrics.shard(0);
         match result {
@@ -373,8 +456,11 @@ impl Forwarder {
             peer: state.peer,
             bytes: encoded,
             not_before: None,
+            handshake: false,
+            cookie_challenge: false,
+            response_source: state.response_source,
         };
-        if self.udp_sink.try_send(outbound).is_err() {
+        if self.sink(state.transport).try_send(outbound).is_err() {
             counters
                 .queue_drops
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -428,8 +514,11 @@ impl Forwarder {
             peer: state.peer,
             bytes: encoded,
             not_before: Some(not_before.into()),
+            handshake: false,
+            cookie_challenge: false,
+            response_source: state.response_source,
         };
-        match self.udp_sink.try_send(outbound) {
+        match self.sink(state.transport).try_send(outbound) {
             Ok(()) => {
                 entry.record_ip_out(packet_len);
                 state.session.congestion_mut().on_sent(encoded_len, now);
@@ -494,9 +583,12 @@ impl Forwarder {
                         peer: state.peer,
                         bytes: encoded,
                         not_before: None,
+                        handshake: false,
+                        cookie_challenge: false,
+                        response_source: state.response_source,
                     };
                     let counters = self.metrics.shard(self.table.shard_index(frame.session_id));
-                    match self.udp_sink.try_send(outbound) {
+                    match self.sink(state.transport).try_send(outbound) {
                         Ok(()) => {
                             counters
                                 .keepalives_out
@@ -534,8 +626,11 @@ impl Forwarder {
                 peer: state.peer,
                 bytes: encoded,
                 not_before: None,
+                handshake: false,
+                cookie_challenge: false,
+                response_source: state.response_source,
             };
-            if self.udp_sink.try_send(outbound).is_err() {
+            if self.sink(state.transport).try_send(outbound).is_err() {
                 state.session.cancel_path_ping();
                 counters
                     .queue_drops

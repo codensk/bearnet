@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+source /opt/bearnet/installer/lib/caddy.sh
+if [[ $# -ne 1 ]]; then
+    exit 2
+fi
+render_and_validate_caddy "$1"

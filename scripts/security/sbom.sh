@@ -15,7 +15,19 @@ cargo cyclonedx --manifest-path "$stage/Cargo.toml" --format json --spec-version
 cmp Cargo.lock "$stage/Cargo.lock"
 find "$stage/crates" -name '*.cdx.json' -exec mv {} "$stage/" \;
 npm --prefix web sbom --sbom-format cyclonedx --package-lock-only --omit=dev >"$stage/bearnet-web.cdx.json"
-for report in "$stage"/*.cdx.json; do
-    python3 -m json.tool "$report" >/dev/null
-done
+python3 - "$stage" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+reports = sorted(stage.glob("*.cdx.json"))
+if len(reports) < 2:
+    raise SystemExit("Rust or web SBOM is missing")
+for report in reports:
+    contents = report.read_text().replace(f"path+{stage.as_uri()}/", "path+bearnet:///")
+    if json.loads(contents)["bomFormat"] != "CycloneDX":
+        raise SystemExit("Unexpected SBOM format")
+    report.write_text(contents)
+PY
 mv "$stage"/*.cdx.json "$output/"

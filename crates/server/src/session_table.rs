@@ -114,6 +114,8 @@ impl SessionEntry {
 pub(crate) struct SessionState {
     pub session: Session,
     pub peer: SocketAddr,
+    pub response_source: Option<IpAddr>,
+    pub transport: SessionTransport,
     pub tunnel_ips: Vec<IpAddr>,
     pub limits: SessionLimits,
     pub aliases: HashMap<SessionId, Alias>,
@@ -254,6 +256,26 @@ impl SessionTable {
         limits: SessionLimits,
         now: Instant,
     ) -> Result<SessionId, SessionTableError> {
+        self.accept_with_transport(
+            output,
+            peer,
+            tunnel_ips,
+            limits,
+            now,
+            (self.inner.transport, None),
+        )
+        .await
+    }
+
+    pub(crate) async fn accept_with_transport(
+        &self,
+        output: HandshakeOutput,
+        peer: SocketAddr,
+        tunnel_ips: Vec<IpAddr>,
+        limits: SessionLimits,
+        now: Instant,
+        (transport, response_source): (SessionTransport, Option<IpAddr>),
+    ) -> Result<SessionId, SessionTableError> {
         let _control = self.inner.lifecycle.lock().await;
         let session_id = output.session_id;
         let profile_id = output.profile_id;
@@ -276,6 +298,8 @@ impl SessionTable {
                 return Err(SessionTableError::ProfilePending);
             }
             state.session.rotate(output, now)?;
+            state.transport = transport;
+            state.response_source = response_source;
             state.aliases.insert(
                 session_id,
                 Alias {
@@ -299,7 +323,7 @@ impl SessionTable {
                     .open(OpenSession {
                         profile_id,
                         request_id: Uuid::new_v4(),
-                        transport: self.inner.transport,
+                        transport,
                     })
                     .await
                     .map_err(|_| SessionTableError::ControlUnavailable)?;
@@ -324,11 +348,19 @@ impl SessionTable {
             }
             None => None,
         };
+        if control.is_some() {
+            crate::report_handshake_transition(
+                crate::HandshakeTransition::ControlSessionOpened,
+                transport,
+            );
+        }
         let entry = Arc::new(SessionEntry {
             home_shard: self.shard_index(session_id),
             state: Mutex::new(SessionState {
                 session,
                 peer,
+                response_source,
+                transport,
                 tunnel_ips,
                 limits,
                 aliases: HashMap::from([(

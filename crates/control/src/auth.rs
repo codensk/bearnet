@@ -123,6 +123,14 @@ impl AdminAuthService {
     }
 
     pub fn bootstrap_begin(&self, username: &str) -> Result<BootstrapBegin> {
+        self.begin_bootstrap(username, false)
+    }
+
+    pub(crate) fn reissue_pending_bootstrap(&self) -> Result<BootstrapBegin> {
+        self.begin_bootstrap("admin", true)
+    }
+
+    fn begin_bootstrap(&self, username: &str, reissue: bool) -> Result<BootstrapBegin> {
         let (username, normalized_username) = prepare_username(username)?;
         let bootstrap_token = random_token(32)?;
         let initial_password = random_token(24)?;
@@ -136,9 +144,10 @@ impl AdminAuthService {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = repository::single_admin(&transaction)? {
             let replaceable = existing.totp_pending
-                && existing
-                    .bootstrap_expires_at
-                    .is_some_and(|expiry| expiry <= now);
+                && (reissue
+                    || existing
+                        .bootstrap_expires_at
+                        .is_some_and(|expiry| expiry <= now));
             if !replaceable {
                 return Err(Error::BootstrapUnavailable);
             }

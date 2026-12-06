@@ -1,0 +1,33 @@
+[Unit]
+Description=BearNet control panel
+After=bearnet-helper.service
+Requires=bearnet-helper.service
+
+[Service]
+Type=notify
+User=bearnet-control
+Group=bearnet-control
+SupplementaryGroups=bearnet-config bearnet-runtime bearnet-server
+ExecStart=/opt/bearnet/bin/bearnet-control --config /etc/bearnet/control.toml
+Restart=always
+RestartSec=1s
+NoNewPrivileges=no
+CapabilityBoundingSet=
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadOnlyPaths=/etc/bearnet/control.toml
+ReadWritePaths=/var/lib/bearnet /var/lib/bearnet-runtime
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

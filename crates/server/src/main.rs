@@ -17,9 +17,18 @@ fn parse_config(arguments: Vec<OsString>) -> Result<Option<std::path::PathBuf>, 
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
     let config = match parse_config(std::env::args_os().skip(1).collect()) {
         Ok(Some(path)) => match ServerConfig::load(path) {
-            Ok(config) => config,
+            Ok(mut config) => {
+                if let Err(error) = config.load_runtime_snapshot().await {
+                    eprintln!("bearnet-server: {error}");
+                    return ExitCode::from(1);
+                }
+                config
+            }
             Err(error) => {
                 eprintln!("bearnet-server: {error}");
                 return ExitCode::from(1);
@@ -36,7 +45,7 @@ async fn main() -> ExitCode {
     tokio::pin!(running);
     let result = tokio::select! {
         result = &mut running => result,
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_signal() => {
             shutdown.cancel();
             running.await
         }
@@ -48,4 +57,25 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }

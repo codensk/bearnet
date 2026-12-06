@@ -7,7 +7,7 @@ from pathlib import Path
 
 PUBLIC_METADATA = {
     "README.md", "install.sh", "keys/bearnet-release-public.asc",
-    "manifest.json", "manifest.json.asc", "SHA256SUMS", "RELEASE-NOTES.md",
+    "manifest.json", "manifest.json.asc", "SHA256SUMS", "SHA256SUMS.asc", "RELEASE-NOTES.md",
 }
 LINUX_PACKAGES = {"bearnet-linux-x86_64.tar.gz", "bearnet-linux-arm64.tar.gz"}
 LINUX_MEMBERS = {f"bearnet/bearnet-{name}" for name in ("server", "control", "gateway", "helper")}
@@ -73,6 +73,8 @@ def scan_tree(root, public):
             if public and relative != "keys":
                 raise ValueError("unexpected directory in public release")
             continue
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("expected a regular file")
         if public and relative in LINUX_PACKAGES:
             scan_archive(path)
         elif public and MAC_PACKAGE.fullmatch(relative):

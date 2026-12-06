@@ -19,8 +19,9 @@ jobs:
           node-version: '24'
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit@0.23.0,cargo-cyclonedx@0.5.10,gitleaks@8.30.1
+          tool: cargo-audit@0.23.0,cargo-cyclonedx@0.5.10,cargo-deny@0.22.3,gitleaks@8.30.1
       - run: cargo audit
+      - run: cargo deny --locked check licenses sources
       - run: npm --prefix web audit --audit-level=high
       - run: scripts/security/secret-scan.sh
       - run: |
@@ -28,6 +29,8 @@ jobs:
           sudo apt-get install -y bats shellcheck
           shellcheck scripts/security/*.sh scripts/test-fuzz.sh
           bats tests/security/artifact_scan.bats
+          tests/docs/check-links.sh
+          tests/docs/check-examples.sh
       - run: |
           mkdir sbom-output
           scripts/security/sbom.sh sbom-output

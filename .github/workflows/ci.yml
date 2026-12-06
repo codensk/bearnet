@@ -19,8 +19,15 @@ jobs:
         with:
           tool: cargo-nextest
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo nextest run
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Run Rust tests with Linux service fixture permissions
+        run: |
+          for group in bearnet-control bearnet-server bearnet-gateway caddy; do
+            getent group "$group" >/dev/null || sudo groupadd --system "$group"
+          done
+          sudo install -d -m 0755 /artifacts
+          sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            cargo nextest run --workspace --all-features --locked
 
   protocol-fuzz:
     runs-on: ubuntu-latest

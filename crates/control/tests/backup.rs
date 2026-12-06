@@ -526,6 +526,35 @@ fn export_uses_online_backup_and_archive_round_trip_preserves_public_node_state(
 }
 
 #[test]
+fn full_node_backup_refreshes_the_archived_profile_set_for_runtime_config() {
+    let fixture = Fixture::new_with_server_config(true);
+    fixture.write_server_config(
+        SERVER_PRIVATE,
+        "backup-test-service-token-at-least-32-bytes",
+    );
+    let path = fixture.server_config_path.as_ref().unwrap();
+    let config = std::fs::read_to_string(path).unwrap();
+    let runtime_path = toml::Value::try_from(&fixture.runtime_path).unwrap();
+    let config = format!("runtime_path = {runtime_path}\n{config}");
+    std::fs::write(path, &config).unwrap();
+    let issued = fixture.create_profile("Profile issued after server config was rendered", 9_000);
+    assert!(ServerConfig::load(path).unwrap().public_config().is_empty());
+
+    let archive = fixture.export();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), config);
+    let payload = decrypt_payload(&archive, PASSPHRASE);
+    let (_, server) = decode_payload(&payload)
+        .into_iter()
+        .find(|(name, _)| name == "server.toml")
+        .unwrap();
+    let parsed = ServerConfig::parse(std::str::from_utf8(&server).unwrap()).unwrap();
+    let profiles = parsed.public_config();
+    let profile = profiles.profile(issued.profile.id).unwrap();
+    assert_eq!(profile.public_key, issued.profile.public_key);
+    assert_eq!(profile.tunnel_ips, issued.profile.tunnel_ips);
+}
+
+#[test]
 fn full_node_archive_restores_dependent_identity_token_options_and_public_profiles() {
     let fixture = Fixture::new_full_node();
     let archived_server = std::fs::read(fixture.server_config_path.as_ref().unwrap()).unwrap();

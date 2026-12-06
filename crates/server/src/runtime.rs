@@ -1,7 +1,13 @@
-use crate::{ConfigError, Forwarder, PublicConfig, StaticProfile};
+use crate::{ConfigError, Forwarder, PublicConfig, ServerConfig, StaticProfile};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::{collections::HashSet, fmt, io, net::IpAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt, io,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -20,6 +26,15 @@ impl ServerRuntimeReloader {
             forwarder,
             revision,
         }
+    }
+
+    pub async fn load(path: impl AsRef<Path>) -> Result<(u64, PublicConfig), RuntimeReloadError> {
+        let bytes = tokio::fs::read(path.as_ref())
+            .await
+            .map_err(RuntimeReloadError::Io)?;
+        let snapshot: RuntimeSnapshot =
+            serde_json::from_slice(&bytes).map_err(|_| RuntimeReloadError::InvalidSnapshot)?;
+        snapshot.into_public_config()
     }
 
     pub async fn run(mut self, shutdown: CancellationToken) {
@@ -49,6 +64,18 @@ impl ServerRuntimeReloader {
             .await?;
         self.revision = revision;
         Ok(true)
+    }
+}
+
+impl ServerConfig {
+    pub async fn load_runtime_snapshot(&mut self) -> Result<(), RuntimeReloadError> {
+        let Some(path) = self.runtime_path.clone() else {
+            return Ok(());
+        };
+        let (revision, public) = ServerRuntimeReloader::load(path).await?;
+        self.public = std::sync::Arc::new(public);
+        self.runtime_revision = revision;
+        Ok(())
     }
 }
 

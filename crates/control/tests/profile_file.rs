@@ -242,6 +242,35 @@ fn runtime_snapshot_is_root_only_strict_and_atomically_replaced() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn runtime_atomic_replacement_preserves_shared_read_only_owner_group_and_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("runtime.json");
+    RuntimeSnapshot {
+        revision: 0,
+        profiles: vec![],
+    }
+    .write_atomic(&path)
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&path).unwrap();
+
+    RuntimeSnapshot {
+        revision: 1,
+        profiles: vec![],
+    }
+    .write_atomic(&path)
+    .unwrap();
+
+    let after = fs::metadata(&path).unwrap();
+    assert_eq!(after.permissions().mode() & 0o777, 0o640);
+    assert_eq!(after.uid(), before.uid());
+    assert_eq!(after.gid(), before.gid());
+    assert_eq!(RuntimeSnapshot::load(path).unwrap().revision, 1);
+}
+
 #[test]
 fn issuer_rejects_invalid_endpoints_mtu_padding_and_redacts_private_paths() {
     let directory = tempdir().unwrap();

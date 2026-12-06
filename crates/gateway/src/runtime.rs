@@ -6,13 +6,15 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, io,
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_RUNTIME_BYTES: u64 = 1024 * 1024;
 
 pub struct GatewayRuntimeReloader {
     path: PathBuf,
@@ -29,6 +31,13 @@ impl GatewayRuntimeReloader {
         }
     }
 
+    pub async fn load(
+        path: impl AsRef<Path>,
+    ) -> Result<(u64, HashMap<[u8; 32], ProfileId>), RuntimeReloadError> {
+        let bytes = read_snapshot(path.as_ref()).await?;
+        parse_snapshot(&bytes)
+    }
+
     pub async fn run(mut self, shutdown: CancellationToken) {
         loop {
             let _ = self.reload_once().await;
@@ -42,12 +51,8 @@ impl GatewayRuntimeReloader {
     }
 
     async fn reload_once(&mut self) -> Result<bool, RuntimeReloadError> {
-        let bytes = tokio::fs::read(&self.path)
-            .await
-            .map_err(RuntimeReloadError::Io)?;
-        let snapshot: RuntimeSnapshot =
-            serde_json::from_slice(&bytes).map_err(|_| RuntimeReloadError::InvalidSnapshot)?;
-        let (revision, credential_hashes) = snapshot.into_credential_hashes()?;
+        let bytes = read_snapshot(&self.path).await?;
+        let (revision, credential_hashes) = parse_snapshot(&bytes)?;
         if revision <= self.revision {
             return Ok(false);
         }
@@ -55,6 +60,54 @@ impl GatewayRuntimeReloader {
         self.revision = revision;
         Ok(true)
     }
+}
+
+async fn read_snapshot(path: &Path) -> Result<Vec<u8>, RuntimeReloadError> {
+    let file = open_snapshot(path).await?;
+    let metadata = file.metadata().await.map_err(RuntimeReloadError::Io)?;
+    if !metadata.is_file() || metadata.len() > MAX_RUNTIME_BYTES {
+        return Err(RuntimeReloadError::InvalidSnapshot);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_RUNTIME_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(RuntimeReloadError::Io)?;
+    if bytes.len() as u64 > MAX_RUNTIME_BYTES {
+        return Err(RuntimeReloadError::InvalidSnapshot);
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+async fn open_snapshot(path: &Path) -> Result<tokio::fs::File, RuntimeReloadError> {
+    tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .map_err(RuntimeReloadError::Io)
+}
+
+#[cfg(not(unix))]
+async fn open_snapshot(path: &Path) -> Result<tokio::fs::File, RuntimeReloadError> {
+    if tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(RuntimeReloadError::Io)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(RuntimeReloadError::InvalidSnapshot);
+    }
+    tokio::fs::File::open(path)
+        .await
+        .map_err(RuntimeReloadError::Io)
+}
+
+fn parse_snapshot(bytes: &[u8]) -> Result<(u64, HashMap<[u8; 32], ProfileId>), RuntimeReloadError> {
+    let snapshot: RuntimeSnapshot =
+        serde_json::from_slice(bytes).map_err(|_| RuntimeReloadError::InvalidSnapshot)?;
+    snapshot.into_credential_hashes()
 }
 
 #[derive(Debug)]

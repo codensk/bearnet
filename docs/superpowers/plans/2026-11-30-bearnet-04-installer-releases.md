@@ -13,7 +13,7 @@
 
 ## Global Constraints
 
-- Supported targets are supported Ubuntu LTS and Debian stable on Linux `x86_64` and `arm64`; unsupported systems stop with a specific message.
+- The initial release supports Ubuntu 24.04 LTS and Debian 13 stable on Linux `x86_64` and `arm64`. The installer reports an error for other releases. Servers require a public IPv4 address and outbound HTTPS over IPv4. IPv6-only acceptance is deferred until servers without IPv4 are in scope.
 - Private source remains in `codensk/bearnet`; public `codensk/bearnet-releases` contains only installer, signatures, checksums, public key and binary artifacts.
 - Domain is optional; domain flow checks DNS and automates ACME. No-domain admin uses self-signed HTTPS and displays its fingerprint; open HTTP login is unsupported.
 - Installer is interactive, Russian-language, idempotent, logged, secret-redacting and safe to rerun by individual stage.
@@ -26,7 +26,7 @@
 - Hostnames, decoy URLs, paths and manifest values containing spaces, newlines, glob characters or shell substitutions must remain inert data; pinned by Tasks 1 and 4.
 - Bootstrap passwords, TOTP material, profile contents and private keys must never enter logs or terminal scrollback accidentally; pinned by Tasks 1 and 5.
 - Repeated installation, failed ACME and occupied ports must resume without duplicate NAT/firewall rules or overwritten working credentials; pinned by Tasks 4–6.
-- Reboot, IPv6-only host, stopped Caddy and failed update must preserve or restore a coherent service/firewall state; pinned by Tasks 5–7.
+- Reboot, stopped Caddy and failed update must preserve or restore a coherent service and firewall state (Tasks 5–7).
 
 ---
 
@@ -79,7 +79,7 @@ git commit -m "feat: add safe BearNet installer foundation"
 
 - [ ] **Step 1: Write failing platform fixture tests**
 
-Cover supported Ubuntu LTS and Debian stable fixtures, non-LTS Ubuntu, old Debian, unknown OS, `x86_64`, `aarch64`, unsupported CPU, missing root, no systemd, wrong clock, low disk/RAM warning, IPv4-only, IPv6-only and missing outbound HTTPS.
+Cover the supported Ubuntu 24.04 LTS and Debian 13 stable fixtures, other Ubuntu and Debian releases, unknown OS, `x86_64`, `aarch64`, unsupported CPU, missing root, no systemd, wrong clock, low disk/RAM warning, IPv4-only and missing outbound HTTPS. Keep the IPv6 fallback unit test for future IPv6-only support.
 
 - [ ] **Step 2: Run preflight tests to verify failure**
 
@@ -271,7 +271,7 @@ git commit -m "feat: add BearNet update and rollback"
 
 - [ ] **Step 1: Add matrix preflight and expected-failure assertions**
 
-For every OS × `x86_64`/`arm64` combination, require explicit results for fresh install, rerun, no domain, DNS correction, ACME retry, port conflict, reboot, update, rollback and restore. A missing runner/artifact must produce `UNVERIFIED`, never `PASS`.
+For Ubuntu 24.04 LTS and Debian 13 on `x86_64` and `arm64`, require explicit results for fresh install, rerun, installation with and without a domain, DNS correction, ACME retry, port conflict, reboot, update, rollback and restore. This yields 44 required checks. A missing runner or artifact produces `UNVERIFIED`.
 
 - [ ] **Step 2: Run static checks before the full matrix**
 

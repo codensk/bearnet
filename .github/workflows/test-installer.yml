@@ -1,0 +1,58 @@
+name: Installer and release pipeline tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install declared test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bats shellcheck gnupg gpgv python3 openssl curl
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - name: Install pinned Caddy through the production package boundary
+        run: |
+          sudo bash -Eeuo pipefail -c '
+            source installer/lib/common.sh
+            source installer/lib/redact.sh
+            source installer/lib/log.sh
+            source installer/lib/state.sh
+            source installer/lib/ui.sh
+            source installer/lib/packages.sh
+            install_packages
+          '
+      - name: Install pinned Pebble fixtures
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.6.0
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.6.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo mkdir -p /opt/pebble/test
+          sudo cp -R "$(go env GOPATH)/pkg/mod/github.com/letsencrypt/pebble/v2@v2.6.0/test/certs" /opt/pebble/test/
+          sudo chmod -R a+rX /opt/pebble
+      - name: Run installer tests in an isolated network namespace
+        run: |
+          sudo env "PATH=$PATH" unshare --net -- bash -Eeuo pipefail -c '
+            ip link set lo up
+            exec bats installer/tests
+          '
+
+      - name: Run local signed release and dry-run publish tests
+        run: tests/release/test-pipeline.sh
+      - name: Check changed shell boundaries
+        run: |
+          shellcheck installer/install.sh installer/lib/*.sh scripts/release/*.sh release-public/install.sh
+          shellcheck installer/tests/download.bats installer/tests/preflight.bats tests/release/test-pipeline.sh
+          shellcheck tests/vm/*.sh tests/vm/scenarios/*.sh
+      - name: Install isolated pinned workflow linter
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+      - name: Validate workflows
+        run: actionlint .github/workflows/*.yml

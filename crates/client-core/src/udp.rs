@@ -24,8 +24,14 @@ impl UdpTransport {
         let socket = UdpSocket::bind(bind_address).await?;
         let metrics = Arc::new(SharedMetrics::new(config.mode));
         let mut io = UdpIo { socket };
-        let output =
-            perform_handshake(&mut io, config.server_addr, &config.profile, &metrics).await?;
+        let output = perform_handshake(
+            &mut io,
+            config.server_addr,
+            &config.profile,
+            &metrics,
+            TransportKind::Udp,
+        )
+        .await?;
         let session = Session::with_limits(output, config.limits, crate::transport::now())?;
         let handle = TransportHandle::new(config, session, io, metrics);
         Ok(Self { handle })

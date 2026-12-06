@@ -165,6 +165,9 @@ impl Fixture {
             maintenance_socket: directory.path().join("missing-helper.sock"),
             certificate_sha256: None,
             server_config_path: None,
+            gateway_config_path: None,
+            caddy_config_path: None,
+            public_addresses: vec![],
             settings: settings(),
         };
         std::fs::write(&config_path, toml::to_string(&control_config).unwrap()).unwrap();
@@ -1048,6 +1051,96 @@ async fn production_admin_router_keeps_proxy_https_policy() {
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 }
 
+struct SlowSettingsHelper {
+    events: Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>>,
+}
+
+impl SettingsHelper for SlowSettingsHelper {
+    fn render_config(
+        &self,
+        _revision: u64,
+        _settings: &ValidatedSettings,
+    ) -> bearnet_control::Result<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(("entered", std::time::Instant::now()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        self.events
+            .lock()
+            .unwrap()
+            .push(("finished", std::time::Instant::now()));
+        Ok(())
+    }
+
+    fn reload(&self, _revision: u64) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+
+    fn rollback(&self, _revision: u64) -> bearnet_control::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_http_apply_uses_a_blocking_bridge_without_stalling_tokio() {
+    let fixture = Fixture::new();
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut services = fixture.services.clone();
+    services.settings = Arc::new(
+        SettingsService::new(
+            fixture.db.clone(),
+            settings(),
+            Arc::new(AvailablePorts),
+            Arc::new(SlowSettingsHelper {
+                events: events.clone(),
+            }),
+        )
+        .unwrap(),
+    );
+    let app = admin_router_with_mode(services, AdminHttpMode::LoopbackTest);
+    let heartbeat_events = events.clone();
+    let heartbeat = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        heartbeat_events
+            .lock()
+            .unwrap()
+            .push(("heartbeat", std::time::Instant::now()));
+    });
+    tokio::task::yield_now().await;
+    let mut changed = settings();
+    changed.mtu = 1400;
+
+    let response = send(
+        &app,
+        fixture.auth(
+            request(
+                Method::PUT,
+                "/api/v1/settings",
+                Some(json!({"expected_revision": 1, "settings": changed})),
+            ),
+            true,
+        ),
+    )
+    .await;
+    heartbeat.await.unwrap();
+
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let events = events.lock().unwrap();
+    let finished = events
+        .iter()
+        .find_map(|(name, at)| (*name == "finished").then_some(*at))
+        .unwrap();
+    let heartbeat = events
+        .iter()
+        .find_map(|(name, at)| (*name == "heartbeat").then_some(*at))
+        .unwrap();
+    assert!(
+        heartbeat < finished,
+        "Tokio heartbeat stalled behind helper: {events:?}"
+    );
+}
+
 #[test]
 fn settings_fixture_uses_nonproduction_coherent_values() {
     let parsed =
@@ -1647,12 +1740,13 @@ async fn maintenance_recovery_timeout_after_actual_apply_reconciles_exact_receip
     let app = maintenance_test_app(&fixture, &socket_path, std::time::Duration::from_millis(50));
     let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let peer_applied = applied.clone();
+    let (resume_peer, resume) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let (stream, request) = accept_helper_request(&listener).await;
         assert_eq!(request["operation"], "apply_update");
         peer_applied.store(true, std::sync::atomic::Ordering::SeqCst);
         let first_id = request["operation_id"].as_str().unwrap().to_owned();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        resume.await.unwrap();
         drop(stream);
 
         let (mut stream, request) = accept_helper_request(&listener).await;
@@ -1701,6 +1795,7 @@ async fn maintenance_recovery_timeout_after_actual_apply_reconciles_exact_receip
     assert!(applied.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.json()["code"], "maintenance_recovery_required");
+    resume_peer.send(()).unwrap();
     let connection = Connection::open(&fixture.database_path).unwrap();
     let (id, state): (String, String) = connection
         .query_row("SELECT id, state FROM maintenance_operations", [], |row| {

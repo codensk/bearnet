@@ -11,6 +11,14 @@
 **Spec:** `docs/superpowers/specs/2026-11-30-bearnet-design.md`
 **Depends on:** all BearNet implementation plans 01–05.
 
+## Evidence for 6 December 2026
+
+- Seven local fuzz targets completed 60 seconds each with AddressSanitizer. The Rust integration suite includes replay-window and authenticated rekey properties.
+- RustSec findings in Snow, Curve25519 and bundled SQLite were addressed by dependency updates. Source and artifact checks, dependency SBOMs and entitlement checks are available from `scripts/security`.
+- An isolated Linux ARM64 UDP smoke run completed with 100 profiles. The reference UDP/HTTPS benchmarks and the 24-hour soak remain `UNVERIFIED`.
+- The development macOS build 20 contains separate arm64 and x86_64 slices and passes the artifact content scan. Developer ID signing, notarization and a live Intel run remain open.
+- See the [verification report](../../security/verification-report.md) for commands, results and release blockers.
+
 ## Global Constraints
 
 - No production/stable release before independent protocol and implementation audit; public artifacts before that are labeled beta/unaudited.

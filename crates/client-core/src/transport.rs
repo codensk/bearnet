@@ -349,6 +349,7 @@ pub(crate) async fn perform_handshake<I: SessionIo>(
     server_addr: SocketAddr,
     profile: &ClientProfile,
     metrics: &SharedMetrics,
+    transport: TransportKind,
 ) -> Result<HandshakeOutput> {
     let mut exchange = HandshakeExchange::new(profile, server_addr)?;
     let started = exchange.started;
@@ -357,6 +358,12 @@ pub(crate) async fn perform_handshake<I: SessionIo>(
         'attempts: loop {
             let sent = io.send_to(&exchange.request, exchange.target).await?;
             metrics.add_bytes_out(sent);
+            if exchange.retried && sent == exchange.request.len() {
+                crate::report_client_cookie_transition(
+                    crate::ClientCookieTransition::ProofSent,
+                    transport,
+                );
+            }
             loop {
                 let (len, source) = io.recv_from(&mut buffer).await?;
                 metrics.add_bytes_in(len);
@@ -367,6 +374,10 @@ pub(crate) async fn perform_handshake<I: SessionIo>(
                     continue;
                 };
                 if hello.noise_message.is_empty() {
+                    crate::report_client_cookie_transition(
+                        crate::ClientCookieTransition::ChallengeReceived,
+                        transport,
+                    );
                     if exchange.retried {
                         return Err(ClientError::Protocol(ProtocolError::InvalidCookie));
                     }

@@ -107,6 +107,8 @@ Unmeasured reverse throughput is `null` with `reverse_status: "not-measured"`. M
 
 ## Real-host distributed and formal procedure
 
+`tests/load/run-reference.sh` wraps the existing distributed UDP runner and requires a synchronized clock. Supply `--config`, `--nic` and `--role` on each reference host. `--dry-run` checks prerequisites and leaves throughput `UNVERIFIED`. The existing HTTPS smoke harness remains the entry point for small HTTPS runs. The distributed HTTPS measurement remains pending.
+
 Use three dedicated, freshly provisioned Linux hosts: client, BearNet server, and Internet endpoint. Each needs the repository, built workspace binaries, the same formal TOML, and the namespace-test capabilities/prerequisites. Start from `udp-100.toml`, but set:
 
 - `mode = "distributed"` and `duration_seconds = 900`;

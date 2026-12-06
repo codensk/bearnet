@@ -15,6 +15,7 @@ pub mod retention;
 mod runtime;
 pub mod scheduler;
 pub mod settings;
+mod settings_renderer;
 mod totp;
 
 pub use http::production_router;
@@ -55,6 +56,8 @@ pub use retention::{RetentionReport, RetentionService, DEFAULT_RETENTION_DAYS};
 pub use runtime::{RuntimeProfile, RuntimeSnapshot};
 pub use scheduler::{spawn_schedulers, RetentionTask, RollupTask, SchedulerHandles};
 pub use settings::{
-    AvailablePorts, ControlConfig, PortChecker, PortProtocol, SettingsHelper, SettingsInput,
-    SettingsService, SettingsView, SystemPortChecker, UnavailableSettingsHelper, ValidatedSettings,
+    AvailablePorts, ControlConfig, MaintenanceSettingsHelper, PortChecker, PortProtocol,
+    SettingsHelper, SettingsInput, SettingsService, SettingsView, SystemPortChecker,
+    UnavailableSettingsHelper, ValidatedSettings,
 };
+pub use settings_renderer::SettingsRenderer;

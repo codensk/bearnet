@@ -61,8 +61,14 @@ impl TransportFactory for Factory {
             timeout(OPEN_TIMEOUT, io.ready())
                 .await
                 .map_err(|_| ClientError::ConnectTimeout)??;
-            let handshake =
-                perform_handshake(&mut io, config.server_addr, &config.profile, &metrics).await?;
+            let handshake = perform_handshake(
+                &mut io,
+                config.server_addr,
+                &config.profile,
+                &metrics,
+                crate::TransportKind::Https,
+            )
+            .await?;
             Ok(Box::new(HttpsTransport::from_session(
                 config, metrics, io, handshake,
             )?) as Box<dyn crate::Transport>)
