@@ -9,7 +9,7 @@ case "$ARCH" in x86_64) SERIAL=ttyS0 ;; arm64) SERIAL=ttyAMA0 ;; *) exit 2 ;; es
 INSTALL_BUDGET=480
 if [[ $TARGET == ubuntu-26.04/arm64 ]]; then
     # needrestart scans installed kernels after APT, which is slow under ARM TCG.
-    INSTALL_BUDGET=1080
+    INSTALL_BUDGET=1440
 fi
 case "$SCENARIO" in
     fresh-install|update-rollback|fresh-no-domain|fresh-domain|acme-retry|port-conflict|ipv6-only|restore) ;;
