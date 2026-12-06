@@ -62,10 +62,12 @@ Expected: FAIL wherever state transitions or bounds are not yet enforced; captur
 
 Keep each target bounded by input size and execution operations. Treat panics, excessive allocation, unexpected response amplification and invalid state acceptance as defects. Add every discovered reproducer to normal tests before applying its fix.
 
-- [ ] **Step 4: Run time-bounded fuzzing and full regression**
+- [x] **Step 4: Run time-bounded fuzzing and full regression**
 
 Run: `scripts/test-fuzz.sh --time-per-target 60 && cargo nextest run --workspace`
 Expected: all targets complete without crash/hang/OOM; all regression tests PASS. Record corpus and command versions without claiming that fuzzing proves security.
+
+Local verification used `cargo test --workspace --all-features --locked` in the Linux ARM64 container for the full regression. The CI job uses nextest.
 
 - [ ] **Step 5: Commit**
 

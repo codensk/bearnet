@@ -25,9 +25,12 @@ jobs:
           for group in bearnet-control bearnet-server bearnet-gateway caddy; do
             getent group "$group" >/dev/null || sudo groupadd --system "$group"
           done
+          id bearnet-control >/dev/null 2>&1 || sudo useradd --system --gid bearnet-control --no-create-home --shell /usr/sbin/nologin bearnet-control
           sudo install -d -m 0755 /artifacts
           sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
-            cargo nextest run --workspace --all-features --locked
+            cargo nextest run --workspace --exclude bearnet-helper --all-features --locked
+          sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            cargo test -p bearnet-helper --locked
 
   protocol-fuzz:
     runs-on: ubuntu-latest
