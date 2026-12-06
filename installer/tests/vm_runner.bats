@@ -570,10 +570,10 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     rows = list(csv.DictReader(stream, delimiter="\t"))
 targets = {
     f"{os_version}/{arch}"
-    for os_version in ("ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04", "debian-13")
+    for os_version in ("ubuntu-24.04", "debian-13")
     for arch in ("x86_64", "arm64")
 }
-checks = set("fresh-install rerun no-domain reboot fresh-domain dns-correction acme-retry port-conflict ipv6-only update rollback restore".split())
+checks = set("fresh-install rerun no-domain reboot fresh-domain dns-correction acme-retry port-conflict update rollback restore".split())
 assert {(row["target"], row["check"]) for row in rows} == {(t, c) for t in targets for c in checks}
 assert len(rows) == len(targets) * len(checks)
 assert all(row["result"] == "UNVERIFIED" for row in rows)
@@ -581,7 +581,9 @@ PY
 
     run "$matrix" --preflight --target debian-13/arm64 --target debian-13/arm64
     [ "$status" -eq 2 ]
-    run "$matrix" --preflight --target ubuntu-20.04/x86_64
+    run "$matrix" --preflight --target ubuntu-22.04/x86_64
+    [ "$status" -eq 2 ]
+    run "$matrix" --preflight --target ubuntu-26.04/arm64
     [ "$status" -eq 2 ]
 }
 

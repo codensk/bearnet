@@ -44,16 +44,16 @@ SCRIPT
     [[ $output == *"неподдерживаемая ОС"* ]]
 }
 
-@test "Ubuntu 22.04 LTS is an explicit supported target" {
-    assert_supported_os ubuntu-22.04 ubuntu 22.04
+@test "Ubuntu 22.04 LTS is outside the initial release" {
+    assert_rejected_os ubuntu-22.04
 }
 
 @test "Ubuntu 24.04 LTS is an explicit supported target" {
     assert_supported_os ubuntu-24.04 ubuntu 24.04
 }
 
-@test "Ubuntu 26.04 LTS is an explicit supported target" {
-    assert_supported_os ubuntu-26.04 ubuntu 26.04
+@test "Ubuntu 26.04 LTS is outside the initial release" {
+    assert_rejected_os ubuntu-26.04
 }
 
 @test "Debian 13 stable is an explicit supported target" {

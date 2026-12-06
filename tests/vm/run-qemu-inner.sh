@@ -8,10 +8,9 @@ ARCH=${TARGET##*/}
 case "$ARCH" in x86_64) SERIAL=ttyS0 ;; arm64) SERIAL=ttyAMA0 ;; *) exit 2 ;; esac
 INSTALL_BUDGET=480
 # needrestart scans installed kernels after APT, which is slow under ARM TCG.
-case "$TARGET" in
-    ubuntu-24.04/arm64) INSTALL_BUDGET=900 ;;
-    ubuntu-26.04/arm64) INSTALL_BUDGET=1440 ;;
-esac
+if [[ $TARGET == ubuntu-24.04/arm64 ]]; then
+    INSTALL_BUDGET=900
+fi
 case "$SCENARIO" in
     fresh-install|update-rollback|fresh-no-domain|fresh-domain|acme-retry|port-conflict|ipv6-only|restore) ;;
     *) exit 2 ;;

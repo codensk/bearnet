@@ -5,7 +5,7 @@ umask 077
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 # shellcheck source=/dev/null
 source "$ROOT/tests/vm/matrix-config.sh"
-scenarios=(fresh-no-domain fresh-domain acme-retry port-conflict ipv6-only restore)
+scenarios=(fresh-no-domain fresh-domain acme-retry port-conflict restore)
 targets=()
 run=1
 while (($#)); do

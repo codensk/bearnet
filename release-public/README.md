@@ -4,6 +4,8 @@ BearNet releases remain **beta and unaudited**. Public installation is currently
 
 ## Linux installation
 
+The initial release supports Ubuntu 24.04 LTS and Debian 13 stable on `x86_64` and `arm64`. The server requires a public IPv4 address, outbound HTTPS over IPv4, access to APT repositories, systemd, and root or sudo. IPv6 can be configured alongside IPv4.
+
 Once the public channel opens, run the bootstrap from an interactive Linux SSH session:
 
 ```sh
@@ -11,8 +13,6 @@ bash -o pipefail -c 'curl -fsSL --proto "=https" --proto-redir "=https" https://
 ```
 
 The published entry point must be generated for the signed release with the pinned production fingerprint and public URL. It keeps the terminal available for installer questions and verifies the signed Linux manifest before any binary runs. The installer asks for the VPN and admin ports, public IP addresses, optional domain and an HTTPS decoy URL. Without a domain, compare the entire SHA-256 certificate fingerprint displayed in SSH with the certificate presented by the panel before logging in.
-
-Only OS and architecture pairs that passed the complete clean-VM matrix can be marked supported.
 
 ## Public/private boundary
 

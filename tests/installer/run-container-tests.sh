@@ -10,10 +10,10 @@ fi
 os_name=$1
 os_version=$2
 case "$os_name:$os_version" in
-    ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:13)
+    ubuntu:24.04|debian:13)
         ;;
     *)
-        printf 'Ошибка: неподдерживаемая ОС %s %s; разрешены Ubuntu 22.04/24.04/26.04 и Debian 13.\n' \
+        printf 'Ошибка: неподдерживаемая ОС %s %s; разрешены Ubuntu 24.04 LTS и Debian 13.\n' \
             "$os_name" "$os_version" >&2
         exit 21
         ;;

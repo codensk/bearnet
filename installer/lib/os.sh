@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-BEARNET_SUPPORTED_UBUNTU_VERSIONS=(22.04 24.04 26.04)
+BEARNET_SUPPORTED_UBUNTU_VERSIONS=(24.04)
 BEARNET_SUPPORTED_DEBIAN_VERSIONS=(13)
 
 bearnet_os_release_value() {
@@ -48,7 +48,7 @@ detect_platform() {
     local supported=0
 
     if [[ ! -r $release_file ]]; then
-        log_error "Ошибка: неподдерживаемая ОС; не удалось прочитать $release_file. Поддерживаются Ubuntu 22.04/24.04/26.04 LTS и Debian 13 stable."
+        log_error "Ошибка: неподдерживаемая ОС; не удалось прочитать $release_file. Поддерживаются Ubuntu 24.04 LTS и Debian 13 stable."
         return 21
     fi
     if ! os_id="$(bearnet_os_release_value "$release_file" ID)"; then
@@ -73,7 +73,7 @@ detect_platform() {
             ;;
     esac
     if ((supported == 0)); then
-        log_error "Ошибка: неподдерживаемая ОС $os_id $os_version. Поддерживаются Ubuntu 22.04/24.04/26.04 LTS и Debian 13 stable."
+        log_error "Ошибка: неподдерживаемая ОС $os_id $os_version. Поддерживаются Ubuntu 24.04 LTS и Debian 13 stable."
         return 21
     fi
 
