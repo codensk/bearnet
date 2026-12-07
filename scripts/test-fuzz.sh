@@ -15,6 +15,8 @@ umask 077
 python3 fuzz/seeds/generate.py
 cargo +nightly fuzz --version
 rustc +nightly --version
+host_target=$(rustc +nightly --version --verbose | sed -n 's/^host: //p')
+[[ -n $host_target ]]
 lock_checksum=$(shasum -a 256 fuzz/Cargo.lock)
 for target in client_hello server_hello data_frame noise_handshake websocket_message profile_file session_state; do
     case "$target" in
@@ -25,7 +27,7 @@ for target in client_hello server_hello data_frame noise_handshake websocket_mes
     esac
     echo "Fuzzing $target for $duration seconds"
     mkdir -p "fuzz/artifacts/$target"
-    cargo +nightly fuzz run "$target" "fuzz/corpus/$target" -- \
+    cargo +nightly fuzz run --target "$host_target" "$target" "fuzz/corpus/$target" -- \
         -max_total_time="$duration" -timeout=5 -rss_limit_mb=1024 \
         -malloc_limit_mb=16 -max_len="$max_len" \
         >"fuzz/artifacts/$target/run.log" 2>&1 || {
