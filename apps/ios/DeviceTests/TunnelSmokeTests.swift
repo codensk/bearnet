@@ -39,49 +39,76 @@ final class TunnelSmokeTests: XCTestCase {
 
         let metadata = try ProfileParser.validatedMetadata(data)
         let modes: [ProfileTransport?] = metadata.httpsEndpoint == nil ? [nil, .udpOnly] : [.udpOnly, .httpsOnly]
-        for mode in modes {
+        let rules = ["198.51.100.0/24", "2001:db8::/64", "example.com"]
+        let bypass = try RoutingPolicy.parse(mode: .bypass, rules: rules)
+        let only = try RoutingPolicy.parse(mode: .only, rules: rules)
+        let scenarios = modes.map { ($0, RoutingPolicy.fullTunnel) } + [(.udpOnly, bypass), (.udpOnly, only)]
+        for (mode, routing) in scenarios {
             let transport = mode?.rawValue ?? "profile"
-            print("BearNet device test: connecting with \(transport)")
-            try await controller.connect(profile, transport: mode)
-            try await waitForStatus(connected: true, controller: controller, transport: transport)
+            let scenario = "\(transport), \(routing.mode.rawValue)"
+            print("BearNet device test: connecting with \(scenario)")
+            try await controller.connect(profile, transport: mode, routing: routing)
+            try await waitForStatus(connected: true, controller: controller, scenario: scenario)
             XCTAssertEqual(controller.selectedID, profile.id)
-            let active = try await activeTransport(for: profile.id)
+            let active = try await verifyTunnel(for: profile.id, routing: routing)
             XCTAssertEqual(active, mode ?? .udpOnly)
             controller.disconnect()
-            try await waitForStatus(connected: false, controller: controller, transport: transport)
-            print("BearNet device test: \(transport) connected and disconnected")
+            try await waitForStatus(connected: false, controller: controller, scenario: scenario)
+            print("BearNet device test: \(scenario) connected and disconnected")
         }
         #endif
     }
 
     @MainActor
-    private func activeTransport(for id: UUID) async throws -> ProfileTransport? {
+    private func verifyTunnel(for id: UUID, routing: RoutingPolicy) async throws -> ProfileTransport? {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let manager = try XCTUnwrap(managers.first { manager in
             let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol
             return configuration?.providerConfiguration?[IOSProfileStore.profileIDKey] as? String == id.uuidString
         })
+        let configuration = try XCTUnwrap(manager.protocolConfiguration as? NETunnelProviderProtocol)
+        let saved = try XCTUnwrap(configuration.providerConfiguration?[IOSRoutingPlan.configurationKey] as? Data)
+        XCTAssertEqual(try RoutingPolicy.decode(saved), routing)
+        XCTAssertEqual(configuration.includeAllNetworks, !routing.isSplit)
         let session = try XCTUnwrap(manager.connection as? NETunnelProviderSession)
-        let data: Data? = try await withCheckedThrowingContinuation { continuation in
-            do {
-                try session.sendProviderMessage(TunnelStatus.request) { continuation.resume(returning: $0) }
-            } catch { continuation.resume(throwing: error) }
+        let deadline = ContinuousClock.now + .seconds(12)
+        while true {
+            let data = try await message(IOSRoutingStatus.request, to: session)
+            let status = try JSONDecoder().decode(IOSRoutingStatus.self, from: data)
+            XCTAssertEqual(status.mode, routing.mode)
+            if routing.domains.isEmpty || status.resolvedAddressCount > 0 { break }
+            guard ContinuousClock.now < deadline else {
+                XCTFail("The device did not install routes for the test domain.")
+                break
+            }
+            try await Task.sleep(for: .milliseconds(200))
         }
-        return try JSONDecoder().decode(TunnelStatus.self, from: XCTUnwrap(data)).transport
+        let data = try await message(TunnelStatus.request, to: session)
+        return try JSONDecoder().decode(TunnelStatus.self, from: data).transport
     }
 
     @MainActor
-    private func waitForStatus(connected: Bool, controller: VPNController, transport: String) async throws {
+    private func message(_ request: Data, to session: NETunnelProviderSession) async throws -> Data {
+        let data: Data? = try await withCheckedThrowingContinuation { continuation in
+            do {
+                try session.sendProviderMessage(request) { continuation.resume(returning: $0) }
+            } catch { continuation.resume(throwing: error) }
+        }
+        return try XCTUnwrap(data)
+    }
+
+    @MainActor
+    private func waitForStatus(connected: Bool, controller: VPNController, scenario: String) async throws {
         let deadline = ContinuousClock.now + .seconds(35)
         while ContinuousClock.now < deadline {
             controller.updateStatus()
             if connected ? controller.status == .connected : controller.isIdle { return }
             try await Task.sleep(for: .milliseconds(200))
         }
-        throw SmokeError.connectionState(transport: transport, status: controller.status.rawValue)
+        throw SmokeError.connectionState(scenario: scenario, status: controller.status.rawValue)
     }
 
     private enum SmokeError: Error {
-        case connectionState(transport: String, status: Int)
+        case connectionState(scenario: String, status: Int)
     }
 }

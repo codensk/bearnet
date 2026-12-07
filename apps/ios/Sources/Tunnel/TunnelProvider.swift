@@ -16,9 +16,22 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private final class Session: @unchecked Sendable {
         let client: CoreClient
         let https: IOSHTTPSRelay?
-        let settings: NEPacketTunnelNetworkSettings
-        let allowsIPv4: Bool
-        let allowsIPv6: Bool
+        let routing: RoutingPolicy
+        let remoteAddress: String
+        let mtu: Int
+        let ipv4: [String]
+        let ipv6: [String]
+        let resolvers: [String]
+        let outerAddresses: [String]
+        let dnsSource: IPAddress?
+        var dns: DNSRoutingTable
+        var appliedPlan: IOSRoutingPlan?
+        var appliedDNSAddresses: [String] = []
+        var pendingDNSAnswers: [NEPacket] = []
+        var initialDNSDeadline: DispatchTime?
+        var nextRouteCheck = DispatchTime.now()
+        var allowsIPv4: Bool { !ipv4.isEmpty }
+        var allowsIPv6: Bool { !ipv6.isEmpty }
         let deadline = DispatchTime.now() + .seconds(28)
         let monitor = NWPathMonitor()
         let timer: DispatchSourceTimer
@@ -28,38 +41,65 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         var transport: ProfileTransport?
         var active: Bool { transport != nil }
         var installingRoutes = false
+        var hasPathProof = false
         var interfaces: Set<String>?
 
-        init(client: CoreClient, metadata: ProfileParser.Metadata, https: IOSHTTPSRelay?, queue: DispatchQueue,
+        init(client: CoreClient, metadata: ProfileParser.Metadata, https: IOSHTTPSRelay?,
+             routing: RoutingPolicy, transport: ProfileTransport?, queue: DispatchQueue,
              completion: @escaping @Sendable (Error?) -> Void) {
             self.client = client
             self.https = https
+            self.routing = routing
             self.completion = completion
             timer = DispatchSource.makeTimerSource(queue: queue)
-
-            let ipv4 = metadata.tunnelIPs.filter { !$0.contains(":") }
-            let ipv6 = metadata.tunnelIPs.filter { $0.contains(":") }
-            allowsIPv4 = !ipv4.isEmpty
-            allowsIPv6 = !ipv6.isEmpty
+            mtu = metadata.mtu
+            ipv4 = metadata.tunnelIPs.filter { !$0.contains(":") }
+            ipv6 = metadata.tunnelIPs.filter { $0.contains(":") }
 
             let separator = metadata.udpEndpoint.lastIndex(of: ":") ?? metadata.udpEndpoint.endIndex
-            let host = metadata.udpEndpoint[..<separator].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: host)
+            remoteAddress = metadata.udpEndpoint[..<separator].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            let effectiveTransport = transport ?? metadata.transport ?? .udpOnly
+            let httpsHost = metadata.httpsEndpoint.flatMap { URL(string: $0)?.host }
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) }
+            outerAddresses = [
+                effectiveTransport == .httpsOnly ? nil : remoteAddress,
+                effectiveTransport == .udpOnly ? nil : httpsHost
+            ].compactMap { $0 }
+
+            let dnsServers = RoutingPolicy.resolvers(tunnelIPs: metadata.tunnelIPs)
+            resolvers = dnsServers
+            dnsSource = (ipv4.first ?? ipv6.first).flatMap(IPAddress.init)
+            dns = DNSRoutingTable(domains: routing.domains, resolvers: dnsServers)
+        }
+
+        func settings(for plan: IOSRoutingPlan) -> NEPacketTunnelNetworkSettings {
+            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remoteAddress)
             // Capture both address families, including when the profile only forwards one.
             let v4 = ipv4.isEmpty ? ["192.0.2.1"] : ipv4
             let v6 = ipv6.isEmpty ? ["fd00:6265:6172:6e65::1"] : ipv6
             let ipv4Settings = NEIPv4Settings(addresses: v4, subnetMasks: v4.map { _ in "255.255.255.255" })
             let ipv6Settings = NEIPv6Settings(addresses: v6, networkPrefixLengths: v6.map { _ in 128 })
-            ipv4Settings.includedRoutes = [.default()]
-            ipv6Settings.includedRoutes = [.default()]
+            func ipv4Routes(_ prefixes: Set<IPPrefix>) -> [NEIPv4Route] {
+                prefixes.filter { $0.address.isIPv4 }.sorted { $0.description < $1.description }.map {
+                    NEIPv4Route(destinationAddress: $0.address.description, subnetMask: $0.ipv4Mask)
+                }
+            }
+            func ipv6Routes(_ prefixes: Set<IPPrefix>) -> [NEIPv6Route] {
+                prefixes.filter { !$0.address.isIPv4 }.sorted { $0.description < $1.description }.map {
+                    NEIPv6Route(destinationAddress: $0.address.description, networkPrefixLength: NSNumber(value: $0.length))
+                }
+            }
+            ipv4Settings.includedRoutes = (plan.includesDefaultRoutes ? [.default()] : []) + ipv4Routes(plan.included)
+            ipv6Settings.includedRoutes = (plan.includesDefaultRoutes ? [.default()] : []) + ipv6Routes(plan.included)
+            ipv4Settings.excludedRoutes = ipv4Routes(plan.excluded)
+            ipv6Settings.excludedRoutes = ipv6Routes(plan.excluded)
             settings.ipv4Settings = ipv4Settings
             settings.ipv6Settings = ipv6Settings
-            let dnsServers = allowsIPv4 ? ["1.1.1.1", "1.0.0.1"] : ["2606:4700:4700::1111", "2606:4700:4700::1001"]
-            let dns = NEDNSSettings(servers: dnsServers)
-            dns.matchDomains = [""]
-            settings.dnsSettings = dns
-            settings.mtu = NSNumber(value: metadata.mtu)
-            self.settings = settings
+            let dnsSettings = NEDNSSettings(servers: resolvers)
+            dnsSettings.matchDomains = [""]
+            settings.dnsSettings = dnsSettings
+            settings.mtu = NSNumber(value: mtu)
+            return settings
         }
 
         func supports(_ packet: Data) -> Bool {
@@ -84,6 +124,7 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         let transport = (configuration?.providerConfiguration?[TunnelStatus.transportOption] as? String)
             .flatMap(ProfileTransport.init(rawValue:))
+        let routingData = configuration?.providerConfiguration?[IOSRoutingPlan.configurationKey] as? Data
         queue.async {
             do {
                 if let current = self.session { self.finish(current, error: Failure.stopped) }
@@ -91,6 +132,7 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 var profile = try store.secretMaterial(for: profileID)
                 defer { profile.resetBytes(in: 0..<profile.count) }
                 let metadata = try ProfileParser.validatedMetadata(profile)
+                let routing = try routingData.map(RoutingPolicy.decode) ?? .fullTunnel
                 let configuration = try IOSHTTPSRelay.configuration(for: profile, metadata: metadata)
                 let mode = switch transport {
                 case .udpOnly: BEARNET_MODE_UDP_ONLY
@@ -101,8 +143,8 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 let client = try CoreClient(profile: profile, mode: mode | (configuration == nil ? 0 : BEARNET_NATIVE_HTTPS))
                 let https = configuration.map { IOSHTTPSRelay(client: client, configuration: $0, queue: self.queue) }
                 try client.start()
-                let session = Session(client: client, metadata: metadata, https: https, queue: self.queue,
-                                      completion: completionHandler)
+                let session = Session(client: client, metadata: metadata, https: https, routing: routing,
+                                      transport: transport, queue: self.queue, completion: completionHandler)
                 self.session = session
                 self.startPolling(session)
             } catch {
@@ -121,11 +163,20 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
         queue.async {
-            guard messageData == TunnelStatus.request, let session = self.session else {
+            guard let session = self.session else {
                 completionHandler?(nil)
                 return
             }
-            completionHandler?(try? JSONEncoder().encode(TunnelStatus(transport: session.transport)))
+            switch messageData {
+            case TunnelStatus.request:
+                completionHandler?(try? JSONEncoder().encode(TunnelStatus(transport: session.transport)))
+            case IOSRoutingStatus.request:
+                let status = IOSRoutingStatus(mode: session.routing.mode,
+                                              resolvedAddressCount: session.appliedDNSAddresses.count)
+                completionHandler?(try? JSONEncoder().encode(status))
+            default:
+                completionHandler?(nil)
+            }
         }
     }
 
@@ -175,14 +226,26 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     case .httpsActive: .httpsOnly
                     default: nil
                     }
-                    if !session.active { incoming.removeAll(keepingCapacity: true) }
+                    if !session.active {
+                        session.hasPathProof = false
+                        session.pendingDNSAnswers.removeAll()
+                        incoming.removeAll(keepingCapacity: true)
+                    }
                     if session.ready { reasserting = !session.active }
                 case .metrics(let metrics):
-                    if session.active, metrics.pathRTTNanoseconds != nil { installRoutes(for: session) }
+                    if session.active, metrics.pathRTTNanoseconds != nil { session.hasPathProof = true }
                 case .packet(let packet):
-                    guard session.ready, session.active, session.supports(packet) else { continue }
+                    guard session.active, session.supports(packet) else { continue }
+                    let answer = session.dns.observeAnswer(packet, now: .now)
+                    if answer != .unrelated { session.nextRouteCheck = .now() }
+                    guard session.ready, answer != .internalReply else { continue }
                     let family = sa_family_t(packet.first.map { $0 >> 4 } == 4 ? AF_INET : AF_INET6)
-                    incoming.append(NEPacket(data: packet, protocolFamily: family))
+                    let object = NEPacket(data: packet, protocolFamily: family)
+                    if answer == .waitForRoutes {
+                        if session.pendingDNSAnswers.count < 64 { session.pendingDNSAnswers.append(object) }
+                    } else {
+                        incoming.append(object)
+                    }
                 }
             }
         } catch {
@@ -190,12 +253,45 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         if !incoming.isEmpty { _ = packetFlow.writePacketObjects(incoming) }
+        if !session.ready || session.routing.isSplit { updateRoutes(for: session) }
     }
 
-    private func installRoutes(for session: Session) {
-        guard !session.ready, !session.installingRoutes else { return }
+    private func updateRoutes(for session: Session) {
+        guard session.active, session.hasPathProof, !session.installingRoutes else { return }
+        let uptime = DispatchTime.now()
+        let now = Date.now
+
+        if session.nextRouteCheck <= uptime {
+            session.nextRouteCheck = uptime + .milliseconds(250)
+            if let source = session.dnsSource, !session.routing.domains.isEmpty {
+                for query in session.dns.lookupPackets(source: source, now: now) {
+                    try? session.client.write(query)
+                }
+            }
+        } else if session.ready {
+            return
+        }
+
+        if !session.ready {
+            if session.initialDNSDeadline == nil { session.initialDNSDeadline = uptime + .milliseconds(1_500) }
+            if let deadline = session.initialDNSDeadline, uptime < deadline, session.dns.hasPendingLookups { return }
+        }
+
+        let addresses = session.dns.mappings(at: now).map(\.address)
+        if session.appliedPlan != nil, session.appliedDNSAddresses == addresses {
+            releaseDNSAnswers(for: session)
+            return
+        }
+        let plan = IOSRoutingPlan(policy: session.routing, mappedAddresses: addresses,
+                                  resolvers: session.resolvers, outerAddresses: session.outerAddresses)
+        if session.appliedPlan == plan {
+            session.appliedDNSAddresses = addresses
+            releaseDNSAnswers(for: session)
+            return
+        }
+
         session.installingRoutes = true
-        setTunnelNetworkSettings(session.settings) { [weak self, weak session] error in
+        setTunnelNetworkSettings(session.settings(for: plan)) { [weak self, weak session] error in
             guard let self, let session else { return }
             self.queue.async {
                 guard self.session === session else { return }
@@ -203,12 +299,24 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     self.fail(session, error: error)
                     return
                 }
-                session.ready = true
-                self.reasserting = !session.active
-                session.finishStarting(nil)
-                self.readPackets(for: session)
+                session.appliedPlan = plan
+                session.appliedDNSAddresses = addresses
+                session.installingRoutes = false
+                session.nextRouteCheck = .now()
+                if !session.ready {
+                    session.ready = true
+                    self.reasserting = !session.active
+                    session.finishStarting(nil)
+                    self.readPackets(for: session)
+                }
             }
         }
+    }
+
+    private func releaseDNSAnswers(for session: Session) {
+        guard !session.pendingDNSAnswers.isEmpty else { return }
+        _ = packetFlow.writePacketObjects(session.pendingDNSAnswers)
+        session.pendingDNSAnswers.removeAll(keepingCapacity: true)
     }
 
     private func readPackets(for session: Session) {
@@ -219,7 +327,12 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 guard self.session === session else { return }
                 if session.active {
                     for packet in payloads where session.supports(packet) {
-                        try? session.client.write(packet)
+                        do {
+                            try session.client.write(packet)
+                            session.dns.observeQuery(packet, now: .now)
+                        } catch {
+                            // The core accounts for backpressure.
+                        }
                     }
                 }
                 self.readPackets(for: session)

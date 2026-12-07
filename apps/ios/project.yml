@@ -9,7 +9,7 @@ settings:
     SWIFT_VERSION: '6.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     MARKETING_VERSION: '0.1.0'
-    CURRENT_PROJECT_VERSION: '2'
+    CURRENT_PROJECT_VERSION: '3'
     DEVELOPMENT_LANGUAGE: ru
     BEARNET_IOS_BUNDLE_IDENTIFIER: com.codensk.bearnet.ios
     CODE_SIGN_STYLE: Automatic
@@ -23,6 +23,7 @@ targetTemplates:
       - Sources/Shared
       - ../macos/Sources/Shared/Profile.swift
       - ../macos/Sources/Shared/ProfileParser.swift
+      - ../macos/Sources/Shared/RoutingPolicy.swift
       - ../macos/Sources/App/KeychainProfileStore.swift
       - ../macos/Sources/App/LatencyProbe.swift
       - ../macos/Sources/Tunnel/CoreClient.swift
@@ -62,6 +63,9 @@ targets:
       - Sources/Shared
       - ../macos/Sources/Shared/Profile.swift
       - ../macos/Sources/Shared/ProfileParser.swift
+      - ../macos/Sources/Shared/RoutingPolicy.swift
+      - ../macos/Sources/Shared/DNSRoutingTable.swift
+      - ../macos/Sources/Shared/IPPacket.swift
       - ../macos/Sources/App/KeychainProfileStore.swift
       - ../macos/Sources/Tunnel/CoreClient.swift
       - ../macos/Sources/Tunnel/NativeHTTPSTransport.swift

@@ -17,7 +17,7 @@ private struct ProfilesScreen: View {
     @State private var editing: ProfileSummary?
     @State private var renaming = false
     @State private var name = ""
-    @State private var transportChoices: TransportChoices?
+    @State private var sheet: ProfileSheet?
     @State private var transports: [UUID: ProfileTransport] = [:]
     @State private var errorMessage: String?
     @State private var probe: LatencyProbe?
@@ -69,7 +69,9 @@ private struct ProfilesScreen: View {
             }
             .navigationTitle("BearNet")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Маршрутизация", systemImage: "gearshape") { sheet = .routing }
+                        .labelStyle(.iconOnly)
                     Button("Импортировать профиль", systemImage: "plus") { importing = true }
                         .labelStyle(.iconOnly)
                 }
@@ -95,20 +97,25 @@ private struct ProfilesScreen: View {
                 reloadProfiles()
             } catch { showProfileError(error) }
         }
-        .sheet(item: $transportChoices) { choices in
-            NavigationStack {
-                List {
-                    transportOption("Из профиля", value: nil, for: choices.profile)
-                    transportOption("UDP", value: .udpOnly, for: choices.profile)
-                    if choices.supportsHTTPS {
-                        transportOption("Авто", value: .auto, for: choices.profile)
-                        transportOption("HTTPS", value: .httpsOnly, for: choices.profile)
+        .sheet(item: $sheet) { item in
+            switch item {
+            case .routing:
+                RoutingSettingsScreen(isConnected: !vpn.isIdle)
+            case .transport(let choices):
+                NavigationStack {
+                    List {
+                        transportOption("Из профиля", value: nil, for: choices.profile)
+                        transportOption("UDP", value: .udpOnly, for: choices.profile)
+                        if choices.supportsHTTPS {
+                            transportOption("Авто", value: .auto, for: choices.profile)
+                            transportOption("HTTPS", value: .httpsOnly, for: choices.profile)
+                        }
                     }
+                    .navigationTitle("Транспорт")
+                    .navigationBarTitleDisplayMode(.inline)
                 }
-                .navigationTitle("Транспорт")
-                .navigationBarTitleDisplayMode(.inline)
+                .presentationDetents([.medium, .large])
             }
-            .presentationDetents([.medium, .large])
         }
         .alert("Переименовать профиль", isPresented: $renaming) {
             TextField("Имя", text: $name)
@@ -172,7 +179,13 @@ private struct ProfilesScreen: View {
             if VPNController.available {
                 Button("Подключить") {
                     Task {
-                        do { try await vpn.connect(profile, transport: transports[profile.id]) }
+                        let routing: RoutingPolicy
+                        do { routing = try RoutingPolicy.load() }
+                        catch {
+                            errorMessage = "Не удалось прочитать правила маршрутизации."
+                            return
+                        }
+                        do { try await vpn.connect(profile, transport: transports[profile.id], routing: routing) }
                         catch { errorMessage = "Не удалось запустить VPN. Проверьте профиль и разрешение iOS." }
                     }
                 }
@@ -196,10 +209,21 @@ private struct ProfilesScreen: View {
         .padding(.vertical, 6)
     }
 
-    private struct TransportChoices: Identifiable {
+    private enum ProfileSheet: Identifiable {
+        case routing
+        case transport(TransportChoices)
+
+        var id: String {
+            switch self {
+            case .routing: "routing"
+            case .transport(let choices): choices.profile.id.uuidString
+            }
+        }
+    }
+
+    private struct TransportChoices {
         let profile: ProfileSummary
         let supportsHTTPS: Bool
-        var id: UUID { profile.id }
     }
 
     private func chooseTransport(for profile: ProfileSummary) {
@@ -207,14 +231,14 @@ private struct ProfilesScreen: View {
             var bytes = try requireStore().secretMaterial(for: profile.id)
             defer { bytes.resetBytes(in: 0..<bytes.count) }
             let metadata = try ProfileParser.validatedMetadata(bytes)
-            transportChoices = TransportChoices(profile: profile, supportsHTTPS: metadata.httpsEndpoint != nil)
+            sheet = .transport(TransportChoices(profile: profile, supportsHTTPS: metadata.httpsEndpoint != nil))
         } catch { showProfileError(error) }
     }
 
     private func transportOption(_ title: String, value: ProfileTransport?, for profile: ProfileSummary) -> some View {
         Button {
             setTransport(value, for: profile)
-            transportChoices = nil
+            sheet = nil
         } label: {
             HStack {
                 Text(title)
