@@ -660,11 +660,6 @@ trust.write_text(re.sub(r'production_fingerprint="[A-F0-9]*"', f'production_fing
 keys = test_root / "installer/keys"
 keys.mkdir(exist_ok=True)
 (keys / "bearnet-release-public.asc").write_text("synthetic-pinned-key")
-embed.TEMPLATE.write_text(re.sub(
-    r"RELEASE_BASE_URL='[^']*'",
-    "RELEASE_BASE_URL='https://github.com/codensk/bearnet-releases/releases/download'",
-    embed.TEMPLATE.read_text(),
-))
 try:
     embed.build("1.2.3", "B" * 40)
 except ValueError:
@@ -674,6 +669,7 @@ else:
 script = embed.build("1.2.3", pin)
 assert script == embed.build("1.2.3", pin)
 assert "readonly RELEASE_VERSION='1.2.3'" in script
+assert "readonly RELEASE_BASE_URL='https://github.com/codensk/bearnet/releases/download'" in script
 payload = re.search(r"<<'BEARNET_INSTALLER_PAYLOAD'\n(.+?)\nBEARNET_INSTALLER_PAYLOAD", script, re.S)[1]
 archive = base64.b64decode(payload)
 assert hashlib.sha256(archive).hexdigest() in script
