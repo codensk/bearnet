@@ -6,7 +6,7 @@ verify_manifest() (
   local max_input_bytes=65536
   local keyring
   local expected_fingerprint
-  local production_fingerprint=""
+  local production_fingerprint="6ED357E9FD15AE79DED85A7889F98DD7DE908F30"
   local script_dir
   local gnupg_home
   local status_file

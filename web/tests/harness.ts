@@ -117,7 +117,7 @@ database_path = ${JSON.stringify(path.join(directory, 'control.db'))}
 runtime_path = ${JSON.stringify(runtimePath)}
 service_token = ${JSON.stringify(serviceToken)}
 server_identity_private_key = "${'11'.repeat(32)}"
-maintenance_socket = ${JSON.stringify(path.join(directory, 'helper.sock'))}
+maintenance_socket = "/run/bearnet/helper.sock"
 
 [settings]
 admin_port = ${backendPort}

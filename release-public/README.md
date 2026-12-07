@@ -1,6 +1,6 @@
 # BearNet public releases
 
-BearNet releases remain **beta and unaudited**. Public installation is currently unavailable: the production release URL and trusted signing fingerprint have not been provisioned. `install.sh` intentionally fails closed and does not download or execute artifacts in this state.
+BearNet releases are **beta and unaudited**. The installation command requires a published beta and its generated, versioned bootstrap.
 
 ## Linux installation
 

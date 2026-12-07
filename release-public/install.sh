@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 readonly RELEASE_VERSION=''
-readonly RELEASE_BASE_URL=''
+readonly RELEASE_BASE_URL='https://github.com/codensk/bearnet-releases/releases/download'
 readonly INSTALLER_SHA256=''
 
 main() (

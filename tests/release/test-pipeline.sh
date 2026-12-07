@@ -5,11 +5,12 @@ umask 077
 
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 BUILD_SCRIPT="$PROJECT_ROOT/scripts/release/build-binaries.sh"
-SIGN_SCRIPT="$PROJECT_ROOT/scripts/release/sign-manifest.sh"
 PUBLISH_SCRIPT="$PROJECT_ROOT/scripts/release/publish-public.sh"
 PUBLIC_INSTALLER="$PROJECT_ROOT/release-public/install.sh"
 VERIFY_LIB="$PROJECT_ROOT/installer/lib/verify.sh"
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/bearnet-release-pipeline.XXXXXXXX")
+SIGN_SOURCE="$TEST_ROOT/sign-source"
+SIGN_SCRIPT="$SIGN_SOURCE/scripts/release/sign-manifest.sh"
 TEST_SIGNING_HOME="$TEST_ROOT/signing-home"
 TEST_PUBLIC_KEY="$TEST_ROOT/test-public.asc"
 TEST_PASSPHRASE="ephemeral-pipeline-passphrase"
@@ -21,6 +22,13 @@ cleanup() {
     rm -rf -- "$TEST_ROOT"
 }
 trap cleanup EXIT
+
+# Keep the disposable signing identity independent of the production pin.
+mkdir -p "$SIGN_SOURCE/scripts/release" "$SIGN_SOURCE/installer/lib"
+cp "$PROJECT_ROOT/scripts/release/"{sign-manifest.sh,embed-installer.py} "$SIGN_SOURCE/scripts/release/"
+cp -R "$PROJECT_ROOT/release-public" "$SIGN_SOURCE/release-public"
+sed -E 's/production_fingerprint="[A-F0-9]*"/production_fingerprint=""/' \
+    "$VERIFY_LIB" > "$SIGN_SOURCE/installer/lib/verify.sh"
 
 mkdir -p "$TEST_SIGNING_HOME"
 chmod 700 "$TEST_SIGNING_HOME"
@@ -648,13 +656,14 @@ for relative in ("installer", "deploy", "release-public", "scripts"):
     shutil.copytree(root / relative, test_root / relative)
 pin = "A" * 40
 trust = test_root / "installer/lib/verify.sh"
-trust.write_text(trust.read_text().replace('production_fingerprint=""', f'production_fingerprint="{pin}"'))
+trust.write_text(re.sub(r'production_fingerprint="[A-F0-9]*"', f'production_fingerprint="{pin}"', trust.read_text()))
 keys = test_root / "installer/keys"
 keys.mkdir(exist_ok=True)
 (keys / "bearnet-release-public.asc").write_text("synthetic-pinned-key")
-embed.TEMPLATE.write_text(embed.TEMPLATE.read_text().replace(
-    "RELEASE_BASE_URL=''",
+embed.TEMPLATE.write_text(re.sub(
+    r"RELEASE_BASE_URL='[^']*'",
     "RELEASE_BASE_URL='https://github.com/codensk/bearnet-releases/releases/download'",
+    embed.TEMPLATE.read_text(),
 ))
 try:
     embed.build("1.2.3", "B" * 40)

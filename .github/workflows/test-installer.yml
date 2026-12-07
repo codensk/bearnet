@@ -3,6 +3,7 @@ name: Installer and release pipeline tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,17 +33,32 @@ jobs:
           '
       - name: Install pinned Pebble fixtures
         run: |
+          export GOBIN="$RUNNER_TEMP/pebble-bin"
           go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.6.0
           go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.6.0
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo "$GOBIN" >> "$GITHUB_PATH"
           sudo mkdir -p /opt/pebble/test
           sudo cp -R "$(go env GOPATH)/pkg/mod/github.com/letsencrypt/pebble/v2@v2.6.0/test/certs" /opt/pebble/test/
           sudo chmod -R a+rX /opt/pebble
+      - name: Prepare service permissions on the disposable runner
+        run: |
+          sudo bash -Eeuo pipefail -c '
+            source installer/lib/common.sh
+            source installer/lib/redact.sh
+            source installer/lib/log.sh
+            source installer/lib/services.sh
+            create_service_users
+            for unit in server gateway control helper; do
+              install -m 755 /usr/bin/true "/opt/bearnet/bin/bearnet-$unit"
+            done
+            install -D -m 700 installer/bearnetctl.sh /opt/bearnet/installer/bearnetctl.sh
+          '
       - name: Run installer tests in an isolated network namespace
         run: |
-          sudo env "PATH=$PATH" unshare --net -- bash -Eeuo pipefail -c '
+          sudo env "PATH=$PATH" LC_ALL=C.UTF-8 unshare --net -- bash -Eeuo pipefail -c '
             ip link set lo up
-            exec bats installer/tests
+            command -v pebble pebble-challtestsrv
+            exec bats --print-output-on-failure installer/tests
           '
 
       - name: Run local signed release and dry-run publish tests
@@ -56,3 +72,34 @@ jobs:
         run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
       - name: Validate workflows
         run: actionlint .github/workflows/*.yml
+
+  vm:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ubuntu-24.04/x86_64
+            runner: ubuntu-24.04
+          - target: debian-13/x86_64
+            runner: ubuntu-24.04
+          - target: ubuntu-24.04/arm64
+            runner: ubuntu-24.04-arm
+          - target: debian-13/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      BEARNET_VM_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install, upgrade and roll back in clean VMs
+        run: |
+          export BEARNET_VM_REPORT_ROOT="$RUNNER_TEMP/bearnet-acceptance"
+          tests/vm/run-matrix.sh --target "$BEARNET_VM_TARGET"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vm-results-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/bearnet-acceptance/**/results.tsv
+          if-no-files-found: error
