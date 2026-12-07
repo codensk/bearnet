@@ -91,6 +91,17 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BEARNET_IOS_BUNDLE_IDENTIFIER).tests
         GENERATE_INFOPLIST_FILE: YES
+  BearNetDeviceTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - DeviceTests
+    dependencies:
+      - target: BearNet
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BEARNET_IOS_BUNDLE_IDENTIFIER).devicetests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   BearNet:
     build:
@@ -102,3 +113,9 @@ schemes:
         BearNetPreview: all
     test:
       targets: [BearNetIOSTests]
+  BearNetDeviceCheck:
+    build:
+      targets:
+        BearNet: all
+    test:
+      targets: [BearNetDeviceTests]
