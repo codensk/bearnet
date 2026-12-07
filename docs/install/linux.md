@@ -19,9 +19,9 @@
 
 ```bash
 curl -fL --proto '=https' --proto-redir '=https' \
-  -o bearnet-install.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install-r3.sh &&
-  printf '%s  %s\n' '88e0e1c07fdae98fe0f2b27719f1156f878df76c4dd6cc6e097303847b9158aa' bearnet-install.sh | sha256sum --check &&
-  sudo bash bearnet-install.sh
+  -o bearnet-install-r4.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install-r4.sh &&
+  printf '%s  %s\n' '90c97e659de43618d3d20cff6582a238367d19e9bad6aebbef85e8acad166daa' bearnet-install-r4.sh | sha256sum --check &&
+  sudo bash bearnet-install-r4.sh
 ```
 
 Команда сверяет SHA-256 установщика перед запуском. Установщик сам выбирает архив для вашей архитектуры, проверяет подпись манифеста OpenPGP и сверяет размер и SHA-256 архива.
@@ -51,6 +51,8 @@ openssl s_client -connect 'IP_СЕРВЕРА:9443' -servername localhost </dev/n
 Для IPv6 используйте `[IP_СЕРВЕРА]:9443`. Сравнивайте все 64 шестнадцатеричных символа. При несовпадении закройте страницу до выяснения причины. Настройте доверие только к проверенному сертификату для этого подключения.
 
 ## Вход в веб-панель
+
+После успешной установки адрес веб-панели и команда первого входа появятся в SSH-сеансе.
 
 1. В SSH-сеансе выполните `sudo cat /root/bearnet-bootstrap` и добавьте `totp_secret` в приложение-аутентификатор.
 2. Выполните `sudo bearnetctl confirm-bootstrap`, задайте пароль администратора и введите шестизначный код.

@@ -103,3 +103,22 @@ PY_BOOTSTRAP
 verify_install() {
     verify_install_services && verify_install_https && verify_install_bootstrap
 }
+
+print_install_summary() {
+    log_info "Сервер BearNet установлен. Службы проверены."
+    local panel_url
+    if panel_url=$(python3 - "$BEARNET_CONFIG_ROOT/control.toml" <<'PY'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as config:
+    print(tomllib.load(config)["settings"]["panel_url"])
+PY
+    ); then
+        printf 'Веб-панель доступна по адресу %s/\n' "${panel_url%/}"
+    fi
+    if [[ -f $BEARNET_BOOTSTRAP_PATH ]]; then
+        printf 'Для первого входа добавьте totp_secret из %s в аутентификатор.\n' "$BEARNET_BOOTSTRAP_PATH"
+        printf '%s\n' 'Задайте пароль командой bearnetctl confirm-bootstrap и войдите как admin.'
+    fi
+}

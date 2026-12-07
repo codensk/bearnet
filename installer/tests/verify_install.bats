@@ -51,6 +51,23 @@ SCRIPT
     [[ $output != *one-time-private* ]]
 }
 
+@test "install summary shows the configured panel URL and first login command without the bootstrap secret" {
+    make_verify_fixture
+    cat >>"$TEST_SCRIPT" <<'SCRIPT'
+mkdir -p "$BEARNET_CONFIG_ROOT"
+cat >"$BEARNET_CONFIG_ROOT/control.toml" <<'TOML'
+[settings]
+panel_url = "https://[2001:db8::10]:19543"
+TOML
+print_install_summary
+SCRIPT
+    run_script
+    [ "$status" -eq 0 ]
+    [[ $output == *'Веб-панель доступна по адресу https://[2001:db8::10]:19543/'* ]]
+    [[ $output == *'bearnetctl confirm-bootstrap'* ]]
+    [[ $output != *one-time-private* ]]
+}
+
 @test "verification targets the public VPN HTTPS endpoint rather than an authenticated admin route" {
     make_script <<'SCRIPT'
 source "$INSTALLER_LIB_DIR/verify_install.sh"

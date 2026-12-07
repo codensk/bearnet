@@ -84,7 +84,7 @@ main() {
             sha256sum)
         log_info "BEARNET_CERTIFICATE_SHA256=${certificate_digest%% *}"
     fi
-    log_info "BearNet production services установлены и проверены; bootstrap-секрет находится только в $BEARNET_BOOTSTRAP_PATH."
+    print_install_summary
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

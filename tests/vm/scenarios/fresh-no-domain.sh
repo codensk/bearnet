@@ -5,6 +5,8 @@ verify_no_domain() {
     fingerprint=$(openssl x509 -in /etc/bearnet/bearnet-self-signed.pem -outform DER | sha256sum)
     fingerprint=${fingerprint%% *}
     grep -Fq "BEARNET_CERTIFICATE_SHA256=$fingerprint" "$PRIVATE/install-output.log"
+    grep -Fxq "Веб-панель доступна по адресу https://$VM_PUBLIC_ADDRESS:9443/" "$PRIVATE/install-output.log"
+    grep -Fq 'bearnetctl confirm-bootstrap' "$PRIVATE/install-output.log"
     grep -Fxq "certificate_sha256 = \"$fingerprint\"" /etc/bearnet/control.toml
     served=$(timeout 10s openssl s_client -connect "$VM_PUBLIC_ADDRESS:9443" \
         -servername localhost -verify_hostname localhost -verify_return_error \
