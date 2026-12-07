@@ -18,3 +18,6 @@ tests/load/.runtime/
 /fuzz/corpus/
 /fuzz/target/
 /sbom-output/
+/apps/ios/.build/
+/apps/ios/Artifacts/
+/apps/ios/BearNet.xcodeproj/

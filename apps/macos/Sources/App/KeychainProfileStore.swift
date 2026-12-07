@@ -3,9 +3,11 @@ import Security
 
 struct KeychainProfileStore {
     private let service: String
+    private let accessGroup: String?
 
-    init(bundleIdentifier: String) {
+    init(bundleIdentifier: String, accessGroup: String? = nil) {
         service = bundleIdentifier + ".profiles.v1"
+        self.accessGroup = accessGroup
     }
 
     func list() throws -> [ProfileSummary] {
@@ -87,7 +89,9 @@ struct KeychainProfileStore {
         var item = itemQuery(summary.id)
         item[kSecAttrGeneric as String] = try JSONEncoder().encode(summary)
         item[kSecValueData as String] = contents
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        item[kSecAttrAccessible as String] = accessGroup == nil
+            ? kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         try check(SecItemAdd(item as CFDictionary, nil))
     }
 
@@ -97,12 +101,14 @@ struct KeychainProfileStore {
     }
 
     private var baseQuery: [String: Any] {
-        [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecUseDataProtectionKeychain as String: true,
             kSecAttrService as String: service,
             kSecAttrSynchronizable as String: false
         ]
+        if let accessGroup { query[kSecAttrAccessGroup as String] = accessGroup }
+        return query
     }
 
     private func itemQuery(_ id: UUID) -> [String: Any] {

@@ -28,7 +28,17 @@ enum LatencyProbe: Equatable, Sendable {
         case .auto: BEARNET_MODE_AUTO
         case nil: BEARNET_MODE_PROFILE
         }
+        #if os(iOS)
+        let queue = DispatchQueue(label: "com.codensk.bearnet.ios.probe")
+        let configuration = try metadata.httpsEndpoint.map { _ in
+            try JSONDecoder().decode(NativeHTTPSTransport.Configuration.self, from: bytes)
+        }
+        let client = try CoreClient(profile: bytes, mode: mode | (configuration == nil ? 0 : BEARNET_NATIVE_HTTPS))
+        let relay = configuration.map { IOSHTTPSRelay(client: client, configuration: $0, queue: queue) }
+        defer { queue.sync { relay?.cancel() } }
+        #else
         let client = try CoreClient(profile: bytes, mode: mode)
+        #endif
         try client.start()
         defer { try? client.stop() }
         var buffer = [UInt8](repeating: 0, count: CoreClient.packetCapacity)
@@ -37,6 +47,9 @@ enum LatencyProbe: Equatable, Sendable {
         var active: ProfileTransport?
         while clock.now < deadline {
             try Task.checkCancellation()
+            #if os(iOS)
+            try queue.sync { try relay?.poll() }
+            #endif
             while let event = try client.readEvent(into: &buffer) {
                 switch event {
                 case .state(.udpActive, _): active = .udpOnly
@@ -58,6 +71,7 @@ enum LatencyProbe: Equatable, Sendable {
     }
 
     private static func icmp(_ endpoint: String) async throws -> Self {
+        #if os(macOS)
         guard let separator = endpoint.lastIndex(of: ":") else { return .noResponse }
         let host = endpoint[..<separator].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         // ProfileParser guarantees a numeric socket address.
@@ -84,5 +98,8 @@ enum LatencyProbe: Equatable, Sendable {
               let milliseconds = Double(token), milliseconds.isFinite, (0..<10_000).contains(milliseconds)
         else { return .noResponse }
         return .reachable(milliseconds: max(1, UInt64(milliseconds.rounded())))
+        #else
+        return .noResponse
+        #endif
     }
 }
