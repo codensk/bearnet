@@ -28,6 +28,32 @@ final class RoutingPolicyTests: XCTestCase {
         XCTAssertThrowsError(try RoutingPolicy.parse(mode: .bypass, rules: Array(repeating: "x.example", count: 65)))
     }
 
+    func testBypassRemovesExcludedAddressesFromScopedTunnelPrefixes() throws {
+        let excluded = ["167.172.54.177", "198.51.100.0/24", "2001:db8:1::42", "2001:db8:2::/48"]
+        let internet = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
+        let exclusions = try excluded.map { try XCTUnwrap(IPPrefix($0)) }
+        let included = try internet.flatMap { try XCTUnwrap(IPPrefix($0)).excluding(exclusions) }
+        for address in excluded + ["198.51.100.255", "2001:db8:2:ffff::1"] {
+            let ip = try XCTUnwrap(IPPrefix(address)).address
+            XCTAssertFalse(included.contains { $0.contains(ip) }, address)
+        }
+        for address in ["1.1.1.1", "167.172.54.176", "198.51.101.0", "2001:db8:1::43", "2001:db8:3::"] {
+            let ip = try XCTUnwrap(IPAddress(address))
+            XCTAssertEqual(included.filter { $0.contains(ip) }.count, 1, address)
+        }
+    }
+
+    func testResolverAddressStaysInTunnelWithinABroadBypassRule() throws {
+        let resolver = try XCTUnwrap(IPPrefix("1.1.1.1"))
+        let bypass = try XCTUnwrap(IPPrefix("1.0.0.0/8"))
+        let exclusions = bypass.excluding([resolver])
+        let included = try XCTUnwrap(IPPrefix("0.0.0.0/1")).excluding(exclusions)
+        XCTAssertFalse(exclusions.contains { $0.contains(resolver.address) })
+        XCTAssertTrue(included.contains { $0.contains(resolver.address) })
+        XCTAssertFalse(included.contains { $0.contains(IPAddress("1.1.1.2")!) })
+        XCTAssertTrue(bypass.excluding([bypass]).isEmpty)
+    }
+
     @MainActor
     func testMigratesMatchingProfilePoliciesAndSavesOneGlobalPolicy() throws {
         let suite = "BearNet.RoutingPolicyTests.\(UUID())"
@@ -148,19 +174,49 @@ final class RoutingPolicyTests: XCTestCase {
             let record: [UInt8] = [192, 12, 0, 1, 0, 1, 0, 0, 0, ttl, 0, 4, 203, 0, 113, last]
             return udpPacket(source: "1.1.1.1", destination: "192.0.2.5", sourcePort: 53, destinationPort: port, body: answer + record)
         }
-        XCTAssertFalse(table.observeAnswer(reply(), now: start))
+        XCTAssertEqual(table.observeAnswer(reply(), now: start), .unrelated)
         table.observeQuery(query, now: start)
-        XCTAssertFalse(table.observeAnswer(reply(port: 51001), now: start))
-        XCTAssertTrue(table.observeAnswer(reply(), now: start))
+        XCTAssertEqual(table.observeAnswer(reply(port: 51001), now: start), .unrelated)
+        XCTAssertEqual(table.observeAnswer(reply(), now: start), .waitForRoutes)
         XCTAssertEqual(table.mappings(at: start).map(\.address), ["203.0.113.1"])
         XCTAssertTrue(table.mappings(at: start + 3).isEmpty)
 
         table.observeQuery(query, now: start + 1)
-        XCTAssertTrue(table.observeAnswer(reply(last: 2), now: start + 1))
+        XCTAssertEqual(table.observeAnswer(reply(last: 2), now: start + 1), .waitForRoutes)
         XCTAssertEqual(table.mappings(at: start + 1).map(\.address), ["203.0.113.2"])
         table.observeQuery(query, now: start + 2)
-        XCTAssertTrue(table.observeAnswer(reply(last: 3, ttl: 0), now: start + 2))
+        XCTAssertEqual(table.observeAnswer(reply(last: 3, ttl: 0), now: start + 2), .waitForRoutes)
         XCTAssertTrue(table.mappings(at: start + 2).isEmpty)
+    }
+
+    func testConfiguredDomainIsResolvedWithoutABrowserQuery() throws {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let source = try XCTUnwrap(IPAddress("192.0.2.5"))
+        var table = DNSRoutingTable(domains: [try XCTUnwrap(DomainRule("example.com"))], resolvers: ["1.1.1.1"])
+        let queries = table.lookupPackets(source: source, now: start)
+        XCTAssertEqual(queries.count, 2)
+        XCTAssertTrue(table.hasPendingLookups)
+        XCTAssertTrue(table.lookupPackets(source: source, now: start).isEmpty)
+        let query = try XCTUnwrap(queries.first)
+        let (port, payload) = try query.withUnsafeBytes { bytes in
+            let packet = try XCTUnwrap(IPPacket(bytes))
+            XCTAssertEqual(packet.destination.description, "1.1.1.1")
+            let ports = try XCTUnwrap(packet.ports(bytes))
+            XCTAssertEqual(ports.destination, 53)
+            return (ports.source, try XCTUnwrap(packet.udpPayload(bytes)))
+        }
+        var answer = Array(payload)
+        answer[2] = 0x81
+        answer[3] = 0x80
+        answer[7] = 1
+        answer += [192, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 203, 0, 113, 1]
+        let reply = udpPacket(source: "1.1.1.1", destination: source.description, sourcePort: 53,
+                              destinationPort: port, body: answer)
+        XCTAssertEqual(table.observeAnswer(reply, now: start), .internalReply)
+        XCTAssertEqual(table.mappings(at: start).map(\.address), ["203.0.113.1"])
+        XCTAssertTrue(table.lookupPackets(source: source, now: start + 4).isEmpty)
+        XCTAssertEqual(table.lookupPackets(source: source, now: start + 6).count, 1)
+        XCTAssertTrue(table.mappings(at: start + 10).isEmpty)
     }
 
     private func udpPacket(source: String, destination: String, sourcePort: UInt16, destinationPort: UInt16,

@@ -40,7 +40,13 @@ final class GuardSocketProvider: NEFilterDataProvider, @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.codensk.bearnet.guard.sockets")
-    private var requirements: Requirements?
+    private struct Rules {
+        let requirements: Requirements
+        let endpoints: Set<GuardEndpoint>
+        let addresses: Set<String>
+    }
+
+    private var rules: Rules?
     private var refresh: DispatchSourceTimer?
 
     override func startFilter(completionHandler: @escaping @Sendable (Error?) -> Void) {
@@ -51,12 +57,18 @@ final class GuardSocketProvider: NEFilterDataProvider, @unchecked Sendable {
                 }
                 let policy = try GuardPolicy.decode(data)
                 let store = try GuardStore()
-                self.requirements = try Requirements()
-                let settings = NEFilterSettings(rules: policy.endpoints.map(Self.rule), defaultAction: .allow)
+                let endpoints = Set(policy.endpoints.map {
+                    GuardEndpoint(address: Self.socketAddress(IPAddress($0.address)!), port: $0.port,
+                                  protocolNumber: $0.protocolNumber)
+                })
+                // Match each host once in macOS and match its port and protocol here.
+                let addresses = Set(endpoints.map(\.address))
+                self.rules = try Rules(requirements: Requirements(), endpoints: endpoints, addresses: addresses)
+                let settings = NEFilterSettings(rules: addresses.sorted().map(Self.rule), defaultAction: .allow)
                 self.apply(settings) { error in
                     self.queue.async {
                         if let error {
-                            self.requirements = nil
+                            self.rules = nil
                             completionHandler(error)
                             return
                         }
@@ -80,15 +92,17 @@ final class GuardSocketProvider: NEFilterDataProvider, @unchecked Sendable {
         queue.async {
             self.refresh?.cancel()
             self.refresh = nil
-            self.requirements = nil
+            self.rules = nil
             completionHandler()
         }
     }
 
     override func handleNewFlow(_ flow: NEFilterFlow) -> NEFilterNewFlowVerdict {
         guard let socket = flow as? NEFilterSocketFlow else { return .drop() }
-        let requirements = queue.sync { self.requirements }
-        guard let requirements else { return .drop() }
+        guard let rules = queue.sync(execute: { self.rules }), let endpoint = Self.endpoint(for: socket),
+              rules.addresses.contains(endpoint.address) else { return .drop() }
+        guard rules.endpoints.contains(endpoint) else { return .allow() }
+        let requirements = rules.requirements
         let allowed = GuardFlowIdentity.allows(
             source: socket.sourceAppAuditToken, process: socket.sourceProcessAuditToken,
             protocolNumber: socket.socketProtocol,
@@ -98,18 +112,37 @@ final class GuardSocketProvider: NEFilterDataProvider, @unchecked Sendable {
         return allowed ? .allow() : .drop()
     }
 
-    private static func rule(_ endpoint: GuardEndpoint) -> NEFilterRule {
-        let proto: NENetworkRule.`Protocol` = endpoint.protocolNumber == 17 ? .UDP : .TCP
-        let prefix = endpoint.address.contains(":") ? 128 : 32
+    private static func endpoint(for socket: NEFilterSocketFlow) -> GuardEndpoint? {
+        guard let proto = UInt8(exactly: socket.socketProtocol) else { return nil }
+        if #available(macOS 15, *) {
+            guard case .hostPort(let host, let port) = socket.remoteFlowEndpoint,
+                  let address = IPAddress(String(describing: host)) else { return nil }
+            return GuardEndpoint(address: socketAddress(address), port: port.rawValue, protocolNumber: proto)
+        }
+        guard let host = socket.__remoteEndpoint as? __NWHostEndpoint,
+              let address = IPAddress(host.hostname), let port = UInt16(host.port) else { return nil }
+        return GuardEndpoint(address: socketAddress(address), port: port, protocolNumber: proto)
+    }
+
+    private static func socketAddress(_ address: IPAddress) -> String {
+        if !address.isIPv4, address.bytes.prefix(10).allSatisfy({ $0 == 0 }),
+           address.bytes[10] == 255, address.bytes[11] == 255 {
+            return IPAddress(bytes: address.bytes.suffix(4)).description
+        }
+        return address.description
+    }
+
+    private static func rule(_ address: String) -> NEFilterRule {
+        let prefix = address.contains(":") ? 128 : 32
         let network: NENetworkRule
         if #available(macOS 15.0, *) {
-            let host = NWEndpoint.hostPort(host: NWEndpoint.Host(endpoint.address), port: NWEndpoint.Port(rawValue: endpoint.port)!)
+            let host = NWEndpoint.hostPort(host: NWEndpoint.Host(address), port: .any)
             network = NENetworkRule(remoteNetworkEndpoint: host, remotePrefix: prefix, localNetworkEndpoint: nil, localPrefix: 0,
-                                    protocol: proto, direction: .outbound)
+                                    protocol: .any, direction: .outbound)
         } else {
-            let host = __NWHostEndpoint(hostname: endpoint.address, port: String(endpoint.port))
+            let host = __NWHostEndpoint(hostname: address, port: "0")
             network = NENetworkRule(__remoteNetwork: host, remotePrefix: prefix, localNetwork: nil, localPrefix: 0,
-                                    protocol: proto, direction: .outbound)
+                                    protocol: .any, direction: .outbound)
         }
         return NEFilterRule(networkRule: network, action: .filterData)
     }

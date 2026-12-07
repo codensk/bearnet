@@ -31,6 +31,8 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let policy: GuardPolicy
         let store: GuardStore
         var dns: DNSRoutingTable
+        let dnsSource: IPAddress?
+        var initialDNSDeadline: DispatchTime?
         var mappings: [DNSRoutingTable.Mapping] = []
         var routeAddresses: [String] = []
         var readyToStart = false
@@ -64,6 +66,8 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             dns = DNSRoutingTable(domains: policy.routing.domains, resolvers: policy.resolvers, retained: retained)
             mappings = dns.mappings(at: .now)
             routeAddresses = mappings.map(\.address)
+            let resolverFamily = policy.resolvers.first.flatMap(IPAddress.init)?.isIPv4
+            dnsSource = metadata.tunnelIPs.compactMap(IPAddress.init).first { $0.isIPv4 == resolverFamily }
             mtu = metadata.mtu
             guard let portSeparator = metadata.udpEndpoint.lastIndex(of: ":") else { throw Failure.invalidSettings }
             address = metadata.udpEndpoint.prefix(upTo: portSeparator).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
@@ -94,22 +98,34 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
             }
             let dnsRoutes = Set(resolvers.map { IPPrefix($0) })
-            if routing.mode == .only {
-                v4.includedRoutes = ipv4Routes(prefixes.union(dnsRoutes))
-                v6.includedRoutes = ipv6Routes(prefixes.union(dnsRoutes))
+            if routing.isSplit {
+                // Keep the encrypted transport on the uplink, including after reconnects.
+                // The socket filter still restricts access to the configured endpoint ports.
+                let outerHosts = Set(policy.endpoints.compactMap { IPPrefix($0.address) }).subtracting(dnsRoutes)
+                let included: Set<IPPrefix>
+                let exclusions: Set<IPPrefix>
+                if routing.mode == .only {
+                    let outer = Array(outerHosts)
+                    included = Set(prefixes.union(dnsRoutes).flatMap { $0.excluding(outer) })
+                    exclusions = outerHosts
+                } else {
+                    // Scoped sockets can still select an overlapping tunnel route even
+                    // when the system routing table shows a direct route to the host.
+                    let resolverPrefixes = Array(dnsRoutes)
+                    exclusions = Set(prefixes.flatMap { $0.excluding(resolverPrefixes) }).union(outerHosts)
+                    let internet = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"].compactMap(IPPrefix.init)
+                    let excluded = Array(exclusions)
+                    included = Set(internet.flatMap { $0.excluding(excluded) })
+                }
+                v4.includedRoutes = ipv4Routes(included)
+                v6.includedRoutes = ipv6Routes(included)
+                v4.excludedRoutes = ipv4Routes(exclusions)
+                v6.excludedRoutes = ipv6Routes(exclusions)
             } else {
-                // With enforceRoutes, split tunnel flows need explicit prefixes.
-                // A default route alone leaves ordinary IPv4 sockets unreachable.
-                let ipv4Internet = routing.isSplit ? [
-                    NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
-                    NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")
-                ] : [.default()]
-                v4.includedRoutes = ipv4Internet + ipv4Routes(dnsRoutes)
+                v4.includedRoutes = [.default()] + ipv4Routes(dnsRoutes)
                 // Explicit halves also install routes when the physical uplink has only IPv4.
                 v6.includedRoutes = [.default(), NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
                                      NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)] + ipv6Routes(dnsRoutes)
-                v4.excludedRoutes = ipv4Routes(prefixes.subtracting(dnsRoutes))
-                v6.excludedRoutes = ipv6Routes(prefixes.subtracting(dnsRoutes))
             }
             settings.ipv4Settings = v4
             settings.ipv6Settings = v6
@@ -226,8 +242,11 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         current.monitor.pathUpdateHandler = { [weak self, weak current] path in
             guard let self, let current, self.session === current else { return }
             let interfaces = path.availableInterfaces.filter { !$0.name.hasPrefix("utun") }.map(\.name)
-            let key = "\(path.status):\(interfaces.joined(separator: ","))"
+            // Installing NetworkExtension policy can change the generic path's
+            // status even when the underlying network has stayed the same.
+            let key = Set(interfaces).sorted().joined(separator: ",")
             if let previous = current.path, previous != key {
+                self.logger.info("Physical path changed from \(previous, privacy: .public) to \(key, privacy: .public)")
                 try? current.client.networkChanged()
             }
             current.path = key
@@ -299,13 +318,15 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         installRoutesIfNeeded(current)
                     }
                 case .packet(let packet):
-                    guard current.completion == nil, current.status.transport != nil,
+                    guard current.status.transport != nil,
                           let version = packet.first.map({ $0 >> 4 }) else { continue }
                     guard version == 4 && current.allowsIPv4 || version == 6 && current.allowsIPv6 else { continue }
+                    let answer = current.dns.observeAnswer(packet, now: .now)
+                    if answer != .unrelated { current.nextRouteCheck = .now() }
+                    guard current.completion == nil, answer != .internalReply else { continue }
                     let object = NEPacket(data: packet, protocolFamily: sa_family_t(version == 4 ? AF_INET : AF_INET6))
-                    if current.dns.observeAnswer(packet, now: .now) {
+                    if answer == .waitForRoutes {
                         if current.pendingPackets.count < 64 { current.pendingPackets.append(object) }
-                        current.nextRouteCheck = .now()
                     } else {
                         packets.append(object)
                     }
@@ -316,9 +337,11 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         if !packets.isEmpty { _ = packetFlow.writePacketObjects(packets) }
+        if current.initialDNSDeadline != nil { installRoutesIfNeeded(current) }
         if current.completion == nil, current.status.transport != nil, !current.applyingSettings,
            current.nextRouteCheck <= .now() {
             current.nextRouteCheck = .now() + .milliseconds(250)
+            sendRuleLookups(current)
             let mappings = current.dns.mappings(at: .now)
             if mappings != current.mappings {
                 reconcileRoutes(current, mappings: mappings)
@@ -341,7 +364,16 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private func installRoutesIfNeeded(_ current: Session) {
         // A handshake can succeed without an active server forwarding session.
         // Wait for an authenticated path pong before installing network settings.
-        guard current.completion != nil, !current.applyingSettings else { return }
+        guard current.completion != nil, current.status.transport != nil, !current.applyingSettings else { return }
+        if current.initialDNSDeadline == nil {
+            sendRuleLookups(current)
+            current.initialDNSDeadline = .now() + .milliseconds(1500)
+        }
+        if let deadline = current.initialDNSDeadline, deadline > .now(), current.dns.hasPendingLookups { return }
+
+        current.initialDNSDeadline = nil
+        current.mappings = current.dns.mappings(at: .now)
+        current.routeAddresses = current.mappings.map(\.address)
         current.applyingSettings = true
         setTunnelNetworkSettings(current.settings(mappings: current.mappings)) { [weak self, weak current] error in
             guard let self, let current else { return }
@@ -362,6 +394,12 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private func sendRuleLookups(_ current: Session) {
+        guard let source = current.dnsSource else { return }
+        let queries = current.dns.lookupPackets(source: source, now: .now)
+        for query in queries { try? current.client.write(query) }
     }
 
     private func reconcileRoutes(_ current: Session, mappings: [DNSRoutingTable.Mapping]) {

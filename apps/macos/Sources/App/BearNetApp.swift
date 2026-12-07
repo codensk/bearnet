@@ -8,7 +8,7 @@ struct BearNetApp: App {
     var body: some Scene {
         Window("BearNet", id: "main") {
             ActivationView(activator: activator)
-                .frame(minWidth: 820, minHeight: activator.allActive ? 430 : 560)
+                .frame(minWidth: 820, minHeight: 490)
                 .preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)

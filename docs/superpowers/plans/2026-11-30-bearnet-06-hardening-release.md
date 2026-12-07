@@ -15,9 +15,16 @@
 
 - Seven local fuzz targets completed 60 seconds each with AddressSanitizer. The Rust integration suite includes replay-window and authenticated rekey properties.
 - RustSec findings in Snow, Curve25519 and bundled SQLite were addressed by dependency updates. Source and artifact checks, dependency SBOMs and entitlement checks are available from `scripts/security`.
-- An isolated Linux ARM64 UDP smoke run completed with 100 profiles. The reference UDP/HTTPS benchmarks and the 24-hour soak remain `UNVERIFIED`.
+- An isolated Linux ARM64 UDP smoke run completed with 100 profiles.
 - The development macOS build 20 contains separate arm64 and x86_64 slices and passes the artifact content scan. Developer ID signing, notarization and a live Intel run remain open.
 - See the [verification report](../../security/verification-report.md) for commands, results and release blockers.
+
+## Acceptance scope for 7 December 2026
+
+- Defer reference UDP/HTTPS benchmarks and other scenarios that require a new reference test stand. Keep the reference targets for future verification.
+- Run a one-hour soak on the existing isolated Linux environment. Record the scenarios exercised and any checks that still require a separate stand or release artifacts.
+- The reported Yandex Internetometer result with the VPN is approximately 80 Mbit/s. The cause remains unverified.
+- The local 100-profile UDP run completed an hour of traffic. Automated report acceptance stays `UNVERIFIED` because one receiver's final interval exceeded the allowed sampling window. A separate UDP E2E verified recovery after link interruption and server restart. See the [soak results](../../testing/soak.md).
 
 ## Global Constraints
 
@@ -152,7 +159,7 @@ git add tests/probe tests/load docs/testing/performance.md
 git commit -m "test: measure BearNet reference performance"
 ```
 
-### Task 4: Twenty-four-hour churn, restart and compatibility soak
+### Task 4: One-hour soak, churn, restart and compatibility
 
 **Files:**
 - Create: `tests/soak/run-soak.sh`, `tests/soak/churn.sh`, `tests/soak/check-invariants.sh`, `tests/soak/config.example.toml`, `docs/testing/soak.md`
@@ -166,18 +173,17 @@ git commit -m "test: measure BearNet reference performance"
 
 Use a short fixture to prove detection of memory/fd growth beyond declared budgets, dropped quota counters, persistent session without refresh, stale revoked profile, source IP in history, duplicate IP allocation and direct traffic during transition.
 
-- [ ] **Step 2: Run short soak to validate the detector**
+- [x] **Step 2: Validate the detector and run a short baseline**
 
-Run: `tests/soak/run-soak.sh --duration 5m --clients 10 --self-test`
-Expected: self-test catches injected violations; real run FAILs if any implementation invariant is broken.
+Run `python3 tests/soak/check-invariants.py --self-test` for injected violations and run the 15-second UDP smoke with 100 profiles to verify the isolated environment.
 
 - [ ] **Step 3: Implement network/service churn and previous-version compatibility**
 
 Cycle Wi-Fi-like client paths, UDP blockage, Caddy/gateway/server/control restarts, host sleep where supported, certificate renewal simulation and profile revocation. Perform a rolling upgrade from previous beta while preserving server identity, users and quotas, then rollback.
 
-- [ ] **Step 4: Execute 24-hour soak and regression**
+- [ ] **Step 4: Execute one-hour soak and regression**
 
-Run: `tests/soak/run-soak.sh --duration 24h --clients 100 && cargo nextest run --workspace`
+Run the commands in [the soak guide](../../testing/soak.md) and run the Linux regression suite.
 Expected: no crash, unbounded resource growth, leaked direct traffic, quota reset or stale authorization; sanitized hourly evidence is stored. A missing real stand is `UNVERIFIED`, not a pass.
 
 - [ ] **Step 5: Commit harness and sanitized report**

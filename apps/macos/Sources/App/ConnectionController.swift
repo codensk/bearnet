@@ -155,7 +155,10 @@ final class ConnectionController {
             configuration.serverAddress = profile.udpEndpoint
             configuration.providerConfiguration = ["profileID": profile.id.uuidString]
             configuration.includeAllNetworks = !policy.isSplit
-            configuration.enforceRoutes = policy.isSplit
+            // In bypass mode, enforceRoutes can scope browser sockets to the
+            // tunnel's default route even for destinations excluded on the uplink.
+            // The packet filter still blocks unlisted traffic on the uplink.
+            configuration.enforceRoutes = policy.mode == .only
             configuration.excludeLocalNetworks = false
             configuration.excludeAPNs = false
             configuration.excludeCellularServices = false

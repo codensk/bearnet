@@ -1,6 +1,6 @@
 import Foundation
 
-struct GuardEndpoint: Codable, Equatable, Sendable {
+struct GuardEndpoint: Codable, Hashable, Sendable {
     let address: String
     let port: UInt16
     let protocolNumber: UInt8

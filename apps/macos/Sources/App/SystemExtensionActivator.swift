@@ -56,7 +56,7 @@ enum ActivationFailure: Equatable, Sendable {
 }
 
 enum SystemExtensionState: Equatable, Sendable {
-    case unknown, uninstalled, activating, needsApproval, active, deactivating, needsRestart
+    case unknown, uninstalled, disabled, activating, needsApproval, active, deactivating, needsRestart
     case failed(ActivationFailure)
 }
 
@@ -82,6 +82,7 @@ final class SystemExtensionActivator {
     private let submitter: any SystemExtensionSubmitting
     private var states: [BearNetExtension: SystemExtensionState] = [:]
     private var pending: [BearNetExtension: UUID] = [:]
+    private var didHandleStartupCheck = false
 
     init(availability: ActivationAvailability, submitter: any SystemExtensionSubmitting) {
         self.availability = availability
@@ -98,8 +99,27 @@ final class SystemExtensionActivator {
 
     var allActive: Bool { BearNetExtension.allCases.allSatisfy { state(for: $0) == .active } }
     var isBusy: Bool { !pending.isEmpty }
-    var needsApproval: Bool { states.values.contains(.needsApproval) }
+    var needsSystemSettings: Bool {
+        states.values.contains(.needsApproval) || states.values.contains(.disabled) ||
+            states.values.contains(.failed(.permission))
+    }
     var needsRestart: Bool { states.values.contains(.needsRestart) }
+
+    var startupCheckResolved: Bool {
+        // macOS may wait for approval of one extension before finishing the next request.
+        availability != .available || needsSystemSettings || BearNetExtension.allCases.allSatisfy {
+            switch state(for: $0) {
+            case .unknown, .activating, .deactivating: false
+            default: true
+            }
+        }
+    }
+
+    func takeStartupWarning() -> Bool {
+        guard startupCheckResolved, !didHandleStartupCheck else { return false }
+        didHandleStartupCheck = true
+        return availability != .preview && !allActive
+    }
 
     func refresh(activateIfNeeded: Bool = false) {
         for component in BearNetExtension.allCases where state(for: component) != .needsRestart {
@@ -220,6 +240,8 @@ final class AppleSystemExtensionSubmitter: NSObject, SystemExtensionSubmitting,
             state = .active
         } else if properties.contains(where: { $0.isAwaitingUserApproval && $0.bundleVersion == inspection.version }) {
             state = .needsApproval
+        } else if properties.contains(where: { !$0.isUninstalling && $0.bundleVersion == inspection.version }) {
+            state = .disabled
         } else if !enabled.isEmpty {
             state = .uninstalled
         } else if properties.contains(where: { $0.isUninstalling && $0.bundleVersion == inspection.version }) {

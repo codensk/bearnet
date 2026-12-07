@@ -55,6 +55,38 @@ struct IPPacket {
         return Data(bytes[(start + 8)..<end])
     }
 
+    // Build an IP/UDP packet addressed to the tunnel's DNS resolver.
+    static func udp(source: IPAddress, destination: IPAddress, sourcePort: UInt16, payload: [UInt8]) -> Data {
+        let length = UInt16(8 + payload.count)
+        var udp = wireWord(sourcePort) + [0, 53] + wireWord(length) + [0, 0] + payload
+        let addresses = source.bytes + destination.bytes
+        if source.isIPv4 {
+            var header: [UInt8] = [0x45, 0] + wireWord(length + 20) + [0, 0, 0x40, 0, 64, 17, 0, 0] + addresses
+            header.replaceSubrange(10..<12, with: wireWord(checksum(header)))
+            // UDP checksums are optional on IPv4.
+            return Data(header + udp)
+        }
+        let pseudoHeader = addresses + [0, 0] + wireWord(length) + [0, 0, 0, 17]
+        let udpChecksum = checksum(pseudoHeader + udp)
+        udp.replaceSubrange(6..<8, with: wireWord(udpChecksum == 0 ? .max : udpChecksum))
+        let header: [UInt8] = [0x60, 0, 0, 0] + wireWord(length) + [17, 64] + addresses
+        return Data(header + udp)
+    }
+
+    static func wireWord(_ value: UInt16) -> [UInt8] {
+        [UInt8(value >> 8), UInt8(truncatingIfNeeded: value)]
+    }
+
+    private static func checksum(_ bytes: [UInt8]) -> UInt16 {
+        var sum: UInt32 = 0
+        for index in stride(from: 0, to: bytes.count, by: 2) {
+            let low = index + 1 < bytes.count ? UInt32(bytes[index + 1]) : 0
+            sum += (UInt32(bytes[index]) << 8) | low
+        }
+        while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
+        return ~UInt16(sum)
+    }
+
     static func word(_ bytes: UnsafeRawBufferPointer, _ index: Int) -> UInt16 {
         UInt16(bytes[index]) << 8 | UInt16(bytes[index + 1])
     }

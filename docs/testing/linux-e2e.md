@@ -13,7 +13,7 @@ The test performs the following checks:
 - Cleartext detection rejects HTTP request/response markers in captured payloads. A marked negative control must produce the dedicated detection status, and detector/read failures never count as a pass.
 - A short, rate-limited direct iperf3 run proves that the exact leak filter sees direct client packets before any zero-leak assertion. A separate direct-routed 10-second IPv4 baseline is then recorded, and its temporary `/32` route is removed before tunnel traffic.
 - The harness sources `tests/e2e/.runtime/env` and runs `iperf3 -c "$BEARNET_TEST_ENDPOINT" -t 10` in the client namespace, then repeats it with `--reverse`.
-- A fresh, ready leak capture is established before killing the server. Both protected routes still select TUN, no default route exists, ping and HTTP fail, and the capture contains zero direct client-to-Internet packets. Failed `ip` or capture commands always fail the test.
+- A fresh leak capture runs through an interruption of the client's outer link and a stop and restart of the server. During server downtime both protected routes still select TUN, the client has no default route, and ping and HTTP fail. The same client must recover IPv4 and IPv6 HTTP after each interruption. The capture must contain zero direct client-to-Internet packets throughout.
 - Predictable private DER/config/profile URLs must return HTTP 404; the document root contains only `index.html`.
 
 The baseline and tunnel numbers describe only this disposable namespace topology. They are not a production throughput result and do not verify the later 100-profile, 1 Gbit/s, 15-minute target. The measured forward/reverse diagnosis, subsequent baseline, and reproducible load harness are documented in `performance.md`.

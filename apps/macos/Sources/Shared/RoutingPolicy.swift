@@ -69,6 +69,18 @@ struct IPPrefix: Hashable, Sendable, CustomStringConvertible {
         return address.bytes[wholeBytes] >> (8 - remainder) == other.bytes[wholeBytes] >> (8 - remainder)
     }
 
+    func excluding(_ prefixes: [IPPrefix]) -> [IPPrefix] {
+        let overlaps = prefixes.filter { contains($0.address) || $0.contains(address) }
+        guard !overlaps.isEmpty else { return [self] }
+        guard !overlaps.contains(where: { $0.length <= length }) else { return [] }
+
+        var upper = address.bytes
+        upper[length / 8] |= 0x80 >> (length % 8)
+        let lowerHalf = IPPrefix(address, length: length + 1)
+        let upperHalf = IPPrefix(IPAddress(bytes: upper[...]), length: length + 1)
+        return lowerHalf.excluding(overlaps) + upperHalf.excluding(overlaps)
+    }
+
     private static func mask(bytes: Int, length: Int) -> [UInt8] {
         (0..<bytes).map { index in
             let bits = min(8, max(0, length - 8 * index))

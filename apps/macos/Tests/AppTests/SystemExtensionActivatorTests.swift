@@ -15,6 +15,11 @@ final class SystemExtensionActivatorTests: XCTestCase {
         XCTAssertEqual(submitter.requests.map(\.operation), [.inspect, .inspect, .activate])
         XCTAssertEqual(submitter.requests.last?.component, .guardFilter)
         XCTAssertEqual(activator.state(for: .guardFilter), .activating)
+        XCTAssertFalse(activator.startupCheckResolved)
+        XCTAssertFalse(activator.takeStartupWarning())
+        submitter.update(.finished(.active), for: .guardFilter)
+        XCTAssertTrue(activator.startupCheckResolved)
+        XCTAssertFalse(activator.takeStartupWarning())
     }
 
     func testBothExtensionsMustActivate() {
@@ -37,7 +42,9 @@ final class SystemExtensionActivatorTests: XCTestCase {
 
         activator.activate()
         submitter.update(.approvalRequired, for: .tunnel)
-        XCTAssertTrue(activator.needsApproval)
+        XCTAssertTrue(activator.needsSystemSettings)
+        XCTAssertTrue(activator.takeStartupWarning())
+        XCTAssertFalse(activator.takeStartupWarning())
         activator.refresh()
         activator.activate()
         XCTAssertEqual(submitter.requests.count, 2)
@@ -45,7 +52,7 @@ final class SystemExtensionActivatorTests: XCTestCase {
         submitter.update(.finished(.failed(.permission)), for: .tunnel)
         submitter.update(.finished(.active), for: .guardFilter)
         XCTAssertEqual(activator.state(for: .tunnel), .failed(.permission))
-        XCTAssertFalse(activator.needsApproval)
+        XCTAssertTrue(activator.needsSystemSettings)
         activator.activate()
         XCTAssertEqual(submitter.requests.count, 3)
         XCTAssertEqual(submitter.requests.last?.component, .tunnel)
@@ -90,6 +97,25 @@ final class SystemExtensionActivatorTests: XCTestCase {
         activator.refresh()
         submitter.update(.finished(.uninstalled), for: .tunnel)
         XCTAssertFalse(activator.allActive)
+    }
+
+    func testDisabledExtensionNeedsSettingsAndWarnsOnceAfterLaunch() {
+        let submitter = ExtensionSubmitterStub()
+        let activator = SystemExtensionActivator(availability: .available, submitter: submitter)
+
+        activator.refresh(activateIfNeeded: true)
+        XCTAssertFalse(activator.takeStartupWarning())
+        submitter.update(.finished(.active), for: .tunnel)
+        submitter.update(.finished(.disabled), for: .guardFilter)
+        XCTAssertEqual(submitter.requests.map(\.operation), [.inspect, .inspect])
+        XCTAssertTrue(activator.needsSystemSettings)
+        XCTAssertTrue(activator.takeStartupWarning())
+        XCTAssertFalse(activator.takeStartupWarning())
+
+        activator.refresh()
+        submitter.update(.finished(.active), for: .guardFilter)
+        XCTAssertTrue(activator.allActive)
+        XCTAssertFalse(activator.needsSystemSettings)
     }
 
     func testDeactivatesOnlyRegisteredExtension() {

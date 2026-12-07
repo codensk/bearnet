@@ -154,6 +154,33 @@ assert_http() {
     fi
 }
 
+start_server() {
+    ip netns exec "$SERVER_NS" "$SERVER_BIN" run --config "$SERVER_CONFIG" \
+        >>"$RUNTIME_DIR/server.log" 2>&1 &
+    SERVER_PID=$!
+    PIDS+=("$SERVER_PID")
+    wait_for_link "$SERVER_NS" "$SERVER_TUN" "$SERVER_PID"
+    in_ns "$SERVER_NS" ip addr add "$SERVER_TUN_IPV4/32" dev "$SERVER_TUN"
+    in_ns "$SERVER_NS" ip -6 addr add "$SERVER_TUN_IPV6/128" dev "$SERVER_TUN" nodad
+    in_ns "$SERVER_NS" ip link set dev "$SERVER_TUN" up
+    in_ns "$SERVER_NS" ip route add "$CLIENT_TUN_IPV4/32" dev "$SERVER_TUN"
+    in_ns "$SERVER_NS" ip -6 route add "$CLIENT_TUN_IPV6/128" dev "$SERVER_TUN"
+}
+
+wait_for_recovery() {
+    local timeout_seconds=$1
+    local deadline=$((SECONDS + timeout_seconds))
+    while ((SECONDS < deadline)); do
+        if assert_http "http://$INTERNET_IPV4:$HTTP_PORT/" 2>/dev/null &&
+           assert_http "http://[$INTERNET_IPV6]:$HTTP_PORT/" 2>/dev/null; then
+            return
+        fi
+        sleep 1
+    done
+    netns_error "HTTP through the tunnel did not recover"
+    return 1
+}
+
 assert_no_direct_test_route() {
     local route
     if ! route=$(in_ns "$CLIENT_NS" ip route show exact "$INTERNET_IPV4/32" 2>&1); then
@@ -348,16 +375,8 @@ start_capture "$CLIENT_NS" "$CLIENT_OUTER" "$RUNTIME_DIR/outer.pcap" \
     "$RUNTIME_DIR/tcpdump-outer.log" 'ip or ip6'
 OUTER_CAPTURE_PID=$CAPTURE_PID
 PIDS+=("$OUTER_CAPTURE_PID")
-ip netns exec "$SERVER_NS" "$SERVER_BIN" run --config "$SERVER_CONFIG" \
-    >"$RUNTIME_DIR/server.log" 2>&1 &
-SERVER_PID=$!
-PIDS+=("$SERVER_PID")
-wait_for_link "$SERVER_NS" "$SERVER_TUN" "$SERVER_PID"
-in_ns "$SERVER_NS" ip addr add "$SERVER_TUN_IPV4/32" dev "$SERVER_TUN"
-in_ns "$SERVER_NS" ip -6 addr add "$SERVER_TUN_IPV6/128" dev "$SERVER_TUN" nodad
-in_ns "$SERVER_NS" ip link set dev "$SERVER_TUN" up
-in_ns "$SERVER_NS" ip route add "$CLIENT_TUN_IPV4/32" dev "$SERVER_TUN"
-in_ns "$SERVER_NS" ip -6 route add "$CLIENT_TUN_IPV6/128" dev "$SERVER_TUN"
+: >"$RUNTIME_DIR/server.log"
+start_server
 
 ip netns exec "$CLIENT_NS" "$CLI_BIN" connect --profile "$CLIENT_PROFILE" --tun "$CLIENT_TUN" \
     >"$RUNTIME_DIR/client.log" 2>&1 &
@@ -422,11 +441,22 @@ log "running required iperf3 command through the live harness"
 run_iperf "$RUNTIME_DIR/iperf3-tunnel.log"
 run_iperf "$RUNTIME_DIR/iperf3-tunnel-reverse.log" --reverse
 
-log "killing the server and checking that test traffic cannot bypass the tunnel"
+log "checking link interruption, server restart, and direct traffic during recovery"
 start_capture "$CLIENT_NS" "$CLIENT_OUTER" "$RUNTIME_DIR/leak.pcap" \
     "$RUNTIME_DIR/tcpdump-leak.log" "$LEAK_FILTER"
 LEAK_CAPTURE_PID=$CAPTURE_PID
 PIDS+=("$LEAK_CAPTURE_PID")
+in_ns "$CLIENT_NS" ip link set dev "$CLIENT_OUTER" down
+if in_ns "$CLIENT_NS" curl --noproxy '*' --fail --silent --max-time 2 \
+    "http://$INTERNET_IPV4:$HTTP_PORT/" >/dev/null 2>&1; then
+    netns_error "HTTP test traffic succeeded while the outer link was down"
+    exit 1
+fi
+in_ns "$CLIENT_NS" ip link set dev "$CLIENT_OUTER" up
+wait_for_recovery 30
+log "HTTP recovered on the same client after restoring the link"
+
+restart_started=$SECONDS
 stop_process "$SERVER_PID"
 assert_tunnel_route -4 "$INTERNET_IPV4"
 assert_tunnel_route -6 "$INTERNET_IPV6"
@@ -444,11 +474,15 @@ if in_ns "$CLIENT_NS" curl --noproxy '*' --fail --silent --max-time 2 \
     netns_error "HTTP test traffic succeeded after the server died"
     exit 1
 fi
+start_server
+# The old UDP session can remain active until its 120-second authenticated idle timeout.
+wait_for_recovery 135
+log "HTTP recovered on the same client $((SECONDS - restart_started)) seconds after stopping the server"
 stop_capture "$LEAK_CAPTURE_PID" "$RUNTIME_DIR/tcpdump-leak.log"
 LEAK_PACKETS=$(count_capture_packets "$RUNTIME_DIR/leak.pcap" "$LEAK_FILTER")
 if [[ $LEAK_PACKETS -ne 0 ]]; then
-    netns_error "direct client-to-Internet packets appeared after server failure"
+    netns_error "direct client-to-Internet packets appeared during interruption or recovery"
     exit 1
 fi
-log "failure check passed: no direct route and zero direct leak packets"
+log "recovery check passed: no direct route and zero direct leak packets"
 log "PASS: real IPv4/IPv6 tunnel, HTTP, ciphertext capture, iperf3, and leak checks"

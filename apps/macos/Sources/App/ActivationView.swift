@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import NetworkExtension
+import ServiceManagement
 import SwiftUI
 
 enum BearNetPalette {
@@ -21,7 +22,10 @@ struct ActivationView: View {
     @State private var showingProfiles = false
     @State private var showingDiagnostics = false
     @State private var showingSettings = false
+    @State private var showingExtensionWarning = false
     @State private var confirmUnprotected = false
+    @State private var suppressDisconnectWarning = false
+    @AppStorage("skipDisconnectWarning") private var skipDisconnectWarning = false
     @State private var didAppear = false
     @State private var connection = ConnectionController()
     @State private var transport: ProfileTransport?
@@ -36,10 +40,6 @@ struct ActivationView: View {
                 header
                 routePanel
                 connectionControls
-                if !activator.allActive {
-                    components
-                    footer
-                }
             }
             .frame(maxWidth: 940)
             .padding(.horizontal, 32)
@@ -47,6 +47,7 @@ struct ActivationView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity)
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) { extensionStatusBar }
         .background(BearNetPalette.background.ignoresSafeArea())
         .foregroundStyle(BearNetPalette.primary)
         .tint(BearNetPalette.accent)
@@ -66,16 +67,46 @@ struct ActivationView: View {
         .onChange(of: controlActiveState) { _, state in
             if state == .key { activator.refresh() }
         }
-        .confirmationDialog("Выключить VPN и защиту?", isPresented: $confirmUnprotected, titleVisibility: .visible) {
-            Button("Выключить защиту", role: .destructive) { Task { await connection.disconnect() } }
-        } message: {
-            Text("macOS снова сможет отправлять трафик напрямую.")
+        .onChange(of: activator.startupCheckResolved, initial: true) { _, resolved in
+            if resolved { showingExtensionWarning = activator.takeStartupWarning() }
         }
+        .onChange(of: activator.allActive) { _, allActive in
+            if allActive { showingExtensionWarning = false }
+        }
+        .alert("Расширения BearNet не готовы", isPresented: $showingExtensionWarning) {
+            if activator.needsSystemSettings {
+                Button("Открыть Системные настройки", action: openSystemSettings)
+            } else if activator.availability == .available && !activator.needsRestart {
+                Button("Включить расширения", action: activator.activate)
+            }
+            Button("Закрыть", role: .cancel) {}
+        } message: {
+            Text(footerDetail)
+        }
+        .confirmationDialog("Выключить VPN и защиту?", isPresented: $confirmUnprotected, titleVisibility: .visible) {
+            Button("Выключить защиту", role: .destructive) {
+                skipDisconnectWarning = suppressDisconnectWarning
+                Task { await connection.disconnect() }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Ваше устройство снова будет отправлять трафик напрямую")
+        }
+        .dialogSuppressionToggle("Больше не предупреждать", isSuppressed: $suppressDisconnectWarning)
         .sheet(isPresented: $showingHelp) { helpSheet }
         .sheet(isPresented: $showingDiagnostics) { DiagnosticsView(connection: connection, activator: activator) }
         .sheet(isPresented: $showingSettings) { SettingsView(connection: connection) }
         .sheet(isPresented: $showingProfiles, onDismiss: connection.reloadProfiles) {
             ProfilesView(store: connection.store, connection: connection, protectedProfileID: connection.active ? connection.profileID : nil)
+        }
+    }
+
+    private func requestDisconnect() {
+        if skipDisconnectWarning {
+            Task { await connection.disconnect() }
+        } else {
+            suppressDisconnectWarning = false
+            confirmUnprotected = true
         }
     }
 
@@ -208,11 +239,11 @@ struct ActivationView: View {
                         Button("Отменить") { Task { await connection.disconnect() } }
                             .disabled(connection.status == .disconnecting || connection.startupStage == .cancelling)
                     } else if connection.active {
-                        Button("Отключить") { confirmUnprotected = true }
+                        Button("Отключить", action: requestDisconnect)
                             .disabled(connection.status == .disconnecting || connection.busy)
                     } else {
                         if connection.guarded {
-                            Button("Выключить защиту") { confirmUnprotected = true }
+                            Button("Выключить защиту", action: requestDisconnect)
                                 .disabled(connection.busy)
                         }
                         if let profile = connection.selectedProfile {
@@ -301,13 +332,17 @@ struct ActivationView: View {
         }
     }
 
-    private var components: some View {
+    private var extensionStatusBar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 16) {
                 Text("Системные расширения")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(BearNetPalette.secondary)
                     .accessibilityAddTraits(.isHeader)
-                Spacer()
+                componentStatus("Туннель", state: tunnelState)
+                componentStatus("Сетевой фильтр", state: guardState)
+                Spacer(minLength: 8)
+                footerAction
                 if activator.availability == .available {
                     Button(action: { activator.refresh() }) {
                         Label("Проверить состояние", systemImage: "arrow.clockwise")
@@ -318,106 +353,63 @@ struct ActivationView: View {
                     .disabled(activator.isBusy)
                 }
             }
-            VStack(spacing: 0) {
-                componentRow(.tunnel, name: "Туннель", symbol: "point.topleft.down.to.point.bottomright.curvepath", detail: "Обработка IP-пакетов VPN")
-                Rectangle().fill(BearNetPalette.line).frame(height: 1).padding(.leading, 60)
-                componentRow(.guardFilter, name: "Сетевой фильтр", symbol: "line.3.horizontal.decrease", detail: "Разрешение на загрузку расширения")
-            }
-            .background(BearNetPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(BearNetPalette.line) }
-        }
-    }
-
-    private func componentRow(_ component: BearNetExtension, name: String, symbol: String, detail: String) -> some View {
-        let state = activator.state(for: component)
-        return HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(BearNetPalette.secondary)
-                .frame(width: 32, height: 32)
-                .background(BearNetPalette.raised, in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(name).font(.system(size: 14, weight: .medium))
-                Text(detail).font(.system(size: 12)).foregroundStyle(BearNetPalette.muted)
-            }
-            Spacer(minLength: 16)
-            HStack(spacing: 8) {
-                Image(systemName: state.symbol)
-                    .accessibilityHidden(true)
-                Text(state.title)
-            }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(state == .active ? BearNetPalette.accent : BearNetPalette.secondary)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(state.hint)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(name), \(detail), \(state.title)")
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(minHeight: 60)
-    }
-
-    private var footer: some View {
-        HStack(alignment: .center, spacing: 20) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(footerTitle).font(.system(size: 13, weight: .semibold))
-                Text(footerDetail)
-                    .font(.system(size: 12))
+            if activator.startupCheckResolved && !activator.allActive {
+                Label(footerDetail, systemImage: "info.circle")
+                    .font(.caption)
                     .foregroundStyle(BearNetPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 16)
-            footerAction
         }
-        .padding(.top, 2)
+        .frame(maxWidth: 940, alignment: .leading)
+        .padding(.horizontal, 32)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background(BearNetPalette.surface)
+        .overlay(alignment: .top) { Rectangle().fill(BearNetPalette.line).frame(height: 1) }
+    }
+
+    private func componentStatus(_ name: String, state: SystemExtensionState) -> some View {
+        Label {
+            Text("\(name): \(state.title)")
+        } icon: {
+            Image(systemName: state.symbol)
+                .foregroundStyle(state == .active ? BearNetPalette.accent : BearNetPalette.secondary)
+        }
+        .font(.caption)
+        .foregroundStyle(BearNetPalette.secondary)
+        .help(state.hint)
     }
 
     @ViewBuilder private var footerAction: some View {
-        if activator.needsApproval && activator.availability == .available {
-            Button("Открыть Системные настройки", action: openSystemSettings)
+        if activator.needsSystemSettings {
+            Button("Открыть настройки…", systemImage: "arrow.up.right", action: openSystemSettings)
                 .buttonStyle(.borderedProminent)
                 .tint(BearNetPalette.accent)
-                .controlSize(.large)
+                .help("Открыть Системные настройки macOS")
                 .fixedSize()
         } else if activator.availability == .available && !activator.allActive && !activator.needsRestart {
-            Button("Активировать расширения", action: activator.activate)
+            Button("Включить расширения", action: activator.activate)
                 .buttonStyle(.borderedProminent)
                 .tint(BearNetPalette.accent)
-                .controlSize(.large)
                 .disabled(activator.isBusy)
                 .fixedSize()
         } else if activator.availability != .available {
             Button("Как активировать") { showingHelp = true }
                 .buttonStyle(.bordered)
-                .controlSize(.large)
                 .fixedSize()
         }
-    }
-
-    private var footerTitle: String {
-        switch activator.availability {
-        case .preview: return "Локальная сборка"
-        case .outsideApplications: return "Переместите BearNet в «Программы»"
-        case .missingExtensions: return "Неполная сборка"
-        case .available: break
-        }
-        if activator.needsApproval { return "Требуется разрешение macOS" }
-        if activator.needsRestart { return "Перезагрузите Mac" }
-        return failure?.title ?? "Первый запуск"
     }
 
     private var footerDetail: String {
         switch activator.availability {
         case .preview: return "Для активации нужна подписанная сборка BearNet."
-        case .outsideApplications: return "Откройте приложение снова из папки «Программы»."
+        case .outsideApplications: return "Переместите BearNet в «Программы» и откройте его снова."
         case .missingExtensions: return "Установите сборку, в которую включены оба расширения BearNet."
         case .available: break
         }
-        if activator.needsApproval { return approvalInstructions }
-        if activator.needsRestart { return "После перезагрузки откройте BearNet и проверьте состояние расширений." }
-        return failure?.detail ?? "macOS может запросить подтверждение для каждого расширения."
+        if activator.needsSystemSettings { return approvalInstructions }
+        if activator.needsRestart { return "Перезагрузите Mac и снова откройте BearNet." }
+        return failure?.detail ?? "Включите туннель и сетевой фильтр для подключения к VPN."
     }
 
     private var failure: ActivationFailure? {
@@ -435,13 +427,9 @@ struct ActivationView: View {
     }
 
     private func openSystemSettings() {
-        let pane: String
         if #available(macOS 15, *) {
-            pane = "com.apple.LoginItems-Settings.extension"
-        } else {
-            pane = "com.apple.preference.security?General"
-        }
-        if let url = URL(string: "x-apple.systempreferences:\(pane)") {
+            SMAppService.openSystemSettingsLoginItems()
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?General") {
             NSWorkspace.shared.open(url)
         }
     }
@@ -451,7 +439,7 @@ struct ActivationView: View {
             Text("Активация в macOS")
                 .font(.title2.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
-            Text("Откройте подписанную сборку BearNet из папки «Программы» и нажмите «Активировать расширения».")
+            Text("Откройте подписанную сборку BearNet из папки «Программы» и нажмите «Включить расширения».")
             Text(approvalInstructions)
                 .foregroundStyle(BearNetPalette.secondary)
             Button("Готово") { showingHelp = false }
@@ -468,6 +456,7 @@ extension SystemExtensionState {
         switch self {
         case .unknown: "Не проверено"
         case .uninstalled: "Не установлено"
+        case .disabled: "Выключено"
         case .activating: "Активация"
         case .needsApproval: "Ожидает разрешения"
         case .active: "Активно"
@@ -487,6 +476,7 @@ extension SystemExtensionState {
         case .active: "checkmark.circle.fill"
         case .activating, .deactivating, .needsApproval, .needsRestart: "clock"
         case .failed: "exclamationmark.circle"
+        case .disabled: "minus.circle"
         case .unknown, .uninstalled: "circle.dashed"
         }
     }

@@ -6,6 +6,10 @@ struct DNSRoutingTable {
         let expiresAt: Date
     }
 
+    enum Answer: Equatable {
+        case unrelated, waitForRoutes, internalReply
+    }
+
     private struct Key: Hashable {
         let client: IPAddress
         let resolver: IPAddress
@@ -21,18 +25,23 @@ struct DNSRoutingTable {
     private struct Query {
         let question: Question
         let deadline: Date
+        let internalLookup: Bool
     }
 
     private let domains: [DomainRule]
-    private let resolvers: Set<IPAddress>
+    private let resolvers: [IPAddress]
     private var pending: [Key: Query] = [:]
     private var answers: [Question: [Mapping]] = [:]
     private let retained: [Mapping]
+    private var retryAt: [Question: Date] = [:]
+    private var resolverIndex = 0
+
+    var hasPendingLookups: Bool { pending.values.contains(where: \.internalLookup) }
 
     init(domains: [DomainRule], resolvers: [String], retained: [Mapping] = []) {
         self.domains = domains
         self.retained = domains.isEmpty ? [] : retained
-        self.resolvers = Set(resolvers.compactMap(IPAddress.init))
+        self.resolvers = resolvers.compactMap(IPAddress.init)
     }
 
     mutating func observeQuery(_ data: Data, now: Date) {
@@ -45,32 +54,80 @@ struct DNSRoutingTable {
             if pending.count >= 256 { pending = pending.filter { $0.value.deadline > now } }
             guard pending.count < 256 else { return }
             let key = Key(client: ip.source, resolver: ip.destination, port: ports.source, id: dns.id)
-            pending[key] = Query(question: dns.question, deadline: now.addingTimeInterval(10))
+            guard pending[key]?.internalLookup != true else { return }
+            pending[key] = Query(question: dns.question, deadline: now.addingTimeInterval(10), internalLookup: false)
         }
     }
 
-    /// Returns true for a matched reply that must wait for the corresponding routes.
-    mutating func observeAnswer(_ data: Data, now: Date) -> Bool {
-        guard !domains.isEmpty else { return false }
+    // Resolve the explicitly listed names even when the browser reuses a cached
+    // address or uses its own DNS. Wildcards are still learned from DNS traffic.
+    mutating func lookupPackets(source: IPAddress, now: Date) -> [Data] {
+        let available = resolvers.filter { $0.isIPv4 == source.isIPv4 }
+        guard !domains.isEmpty, !available.isEmpty else { return [] }
+        let resolver = available[resolverIndex]
+        pending = pending.filter { $0.value.deadline > now }
+        var packets: [Data] = []
+        for name in Set(domains.map(\.name)).sorted() {
+            for type: UInt16 in [1, 28] {
+                let question = Question(name: name, type: type)
+                if let retry = retryAt[question], retry > now { continue }
+                if let expiry = answers[question]?.map(\.expiresAt).min(),
+                   expiry > now.addingTimeInterval(5) { continue }
+                guard pending.count < 256 else { return packets }
+                let port = UInt16.random(in: 49_152...65_535)
+                let id = UInt16.random(in: .min ... .max)
+                let key = Key(client: source, resolver: resolver, port: port, id: id)
+                guard pending[key] == nil else { continue }
+                pending[key] = Query(question: question, deadline: now.addingTimeInterval(10), internalLookup: true)
+                retryAt[question] = now.addingTimeInterval(30)
+                var dns: [UInt8] = IPPacket.wireWord(id) + [1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+                for label in name.split(separator: ".") {
+                    dns.append(UInt8(label.utf8.count))
+                    dns.append(contentsOf: label.utf8)
+                }
+                dns.append(contentsOf: [0] + IPPacket.wireWord(type) + [0, 1])
+                packets.append(IPPacket.udp(source: source, destination: resolver, sourcePort: port, payload: dns))
+            }
+        }
+        if !packets.isEmpty { resolverIndex = (resolverIndex + 1) % available.count }
+        return packets
+    }
+
+    mutating func observeAnswer(_ data: Data, now: Date) -> Answer {
+        guard !domains.isEmpty else { return .unrelated }
         return data.withUnsafeBytes { packet in
             guard let ip = IPPacket(packet), resolvers.contains(ip.source),
                   let ports = ip.ports(packet), ports.source == 53,
-                  let dns = ip.udpPayload(packet).flatMap(DNSMessage.init), dns.isReply else { return false }
+                  let dns = ip.udpPayload(packet).flatMap(DNSMessage.init), dns.isReply else { return .unrelated }
             let key = Key(client: ip.destination, resolver: ip.source, port: ports.destination, id: dns.id)
-            guard let query = pending[key], query.deadline >= now, query.question == dns.question else { return false }
+            guard let query = pending[key], query.deadline >= now, query.question == dns.question else { return .unrelated }
             pending.removeValue(forKey: key)
-            guard !dns.truncated, dns.responseCode == 0 || dns.responseCode == 3 else { return false }
+            let unchanged: Answer = query.internalLookup ? .internalReply : .unrelated
+            guard !dns.truncated, dns.responseCode == 0 || dns.responseCode == 3 else { return unchanged }
 
             answers = answers.mapValues { $0.filter { $0.expiresAt > now } }.filter { !$0.value.isEmpty }
             if answers.count >= 128, answers[dns.question] == nil {
                 // Preserve already installed routes when the mapping table is full.
-                return false
+                return unchanged
             }
             let records = dns.addresses().map {
                 Mapping(address: $0.address.description, expiresAt: now.addingTimeInterval(TimeInterval($0.ttl)))
             }
+            if query.internalLookup {
+                // Keep any still-valid answers. A new resolver can return a
+                // different address while a browser still caches the old one.
+                if !records.isEmpty {
+                    let previous = answers[dns.question] ?? []
+                    let latest = Dictionary(grouping: previous + records, by: \.address)
+                    answers[dns.question] = latest.values.compactMap { $0.max { $0.expiresAt < $1.expiresAt } }
+                    if let ttl = records.map({ $0.expiresAt.timeIntervalSince(now) }).min() {
+                        retryAt[dns.question] = now.addingTimeInterval(max(0.25, ttl - min(5, ttl / 2)))
+                    }
+                }
+                return .internalReply
+            }
             answers[dns.question] = records.isEmpty ? nil : records
-            return true
+            return .waitForRoutes
         }
     }
 

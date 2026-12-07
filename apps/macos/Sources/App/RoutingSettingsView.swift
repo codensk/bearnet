@@ -26,7 +26,7 @@ struct RoutingSettingsView: View {
                     .frame(height: 104)
                     .border(.secondary.opacity(0.3))
                     .accessibilityLabel("Правила маршрутизации")
-                Text("Доменные правила зависят от системного DNS. Общие IP у CDN могут затронуть другие сайты. Для приложений со своим DoH добавляйте IP или CIDR.")
+                Text("BearNet обновляет IP указанных доменов через DNS туннеля. Для других адресов, полученных браузером через свой DNS, добавьте IP или CIDR. У сайтов на одном IP будет общий маршрут.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {

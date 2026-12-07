@@ -383,16 +383,23 @@ tunnel_pid_alive() {
     local pid=$1 stat
     [[ $pid =~ ^[0-9]+$ ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
-    stat=$(ps -o stat= -p "$pid") || return 1
-    [[ $stat != *Z* && $stat != *X* ]]
+    read -r stat 2>/dev/null <"/proc/$pid/stat" || return 1
+    stat=${stat##*) }
+    [[ ${stat:0:1} != [ZXx] ]]
 }
 
 monitor_tunnel_pids() {
     local output=$1 limit=$2
-    local elapsed=0 index pid alive_csv server_alive
+    local elapsed=0 index pid alive_csv server_alive remaining_us sleep_seconds next_sample
+    next_sample=${EPOCHREALTIME//./}
     : >"$output"
     while ((limit == 0 || elapsed < limit)); do
-        sleep 1
+        next_sample=$((next_sample + 1000000))
+        remaining_us=$((next_sample - ${EPOCHREALTIME//./}))
+        if ((remaining_us > 0)); then
+            printf -v sleep_seconds '%d.%06d' "$((remaining_us / 1000000))" "$((remaining_us % 1000000))"
+            sleep "$sleep_seconds"
+        fi
         elapsed=$((elapsed + 1))
         alive_csv=""
         for index in "${!CLIENT_PIDS[@]}"; do
