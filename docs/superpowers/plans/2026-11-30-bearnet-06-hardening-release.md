@@ -238,12 +238,12 @@ git commit -m "docs: add BearNet installation and security guides"
 - Consumes: green security checks, signed artifacts and sanitized verification reports.
 - Produces: private `github.com/codensk/bearnet`, public `github.com/codensk/bearnet-releases`, and a signed beta tag/release with no source publication.
 
-- [ ] **Step 1: Verify identity, repository names and clean inputs**
+- [x] **Step 1: Verify identity, repository names and clean inputs**
 
 Run: `gh auth status --hostname github.com && git status --short && scripts/security/artifact-scan.sh`
 Expected: active account is `codensk`; no unintended files/secrets; both target repository names are either absent or explicitly recognized without overwriting existing content.
 
-- [ ] **Step 2: Create the private source repository and push the reviewed branch**
+- [x] **Step 2: Create the private source repository and push the reviewed branch**
 
 ```bash
 git remote add origin git@github.com:codensk/bearnet.git
@@ -261,6 +261,8 @@ scripts/release/publish-public.sh --channel beta --version <verified-version>
 ```
 
 Expected: public tree contains only allowlisted installer/release files; OpenPGP fingerprint matches the installer; beta notes include unaudited status and every unverified platform/performance limitation.
+
+Both repositories have been created with the requested visibility. The signed Linux candidate and its bootstrap passed local staging checks and were uploaded to a draft release. VM acceptance and public publication are tracked in the [verification report](../../security/verification-report.md).
 
 - [ ] **Step 4: Verify the public one-command path from clean VMs**
 

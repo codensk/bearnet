@@ -1,33 +1,34 @@
-# BearNet public releases
+# BearNet
 
-BearNet releases are **beta and unaudited**. The installation command requires a published beta and its generated, versioned bootstrap.
+BearNet подключает Mac к VPN-серверу, который вы устанавливаете на своём VPS. Сервер выпускает файлы `.bearnet` для подключения. Проект готовится к бете без независимого аудита.
 
-## Linux installation
+## 1. Подготовьте VPS
 
-The initial release supports Ubuntu 24.04 LTS and Debian 13 stable on `x86_64` and `arm64`. The server requires a public IPv4 address, outbound HTTPS over IPv4, access to APT repositories, systemd, and root or sudo. IPv6 can be configured alongside IPv4.
+- Выберите Ubuntu 24.04 LTS или Debian 13 на x86_64 или arm64. Нужны публичный IPv4, доступ к APT, systemd и пользователь с правом `sudo`.
+- В сетевых правилах хостинга откройте входящие UDP/51820 для VPN и TCP/443 для подключения через HTTPS. TCP/9443 нужен для панели управления. Если можно, ограничьте доступ к панели своим IP.
+- Домен необязателен. Если хотите его использовать, направьте запись A домена на IPv4 сервера и откройте TCP/80 для выпуска сертификата. Запись AAAA нужна, если вы также включаете IPv6.
 
-Once the public channel opens, run the bootstrap from an interactive Linux SSH session:
+## 2. Установите сервер
 
-```sh
+Когда бета появится в разделе релизов, войдите на VPS по SSH. Если на VPS нет `curl`, сначала выполните `sudo apt update && sudo apt install curl`. Затем запустите установщик в том же SSH-сеансе. [Релизы BearNet](https://github.com/codensk/bearnet-releases/releases)
+
+```bash
 bash -o pipefail -c 'curl -fsSL --proto "=https" --proto-redir "=https" https://raw.githubusercontent.com/codensk/bearnet-releases/main/install.sh | sudo bash'
 ```
 
-The published entry point must be generated for the signed release with the pinned production fingerprint and public URL. It keeps the terminal available for installer questions and verifies the signed Linux manifest before any binary runs. The installer asks for the VPN and admin ports, public IP addresses, optional domain and an HTTPS decoy URL. Without a domain, compare the entire SHA-256 certificate fingerprint displayed in SSH with the certificate presented by the panel before logging in.
+Примите предложенные порты клавишей Enter, если они свободны. Введите публичный IPv4 из панели хостинга. Поля IPv6 и домена можно оставить пустыми. Для сайта-прикрытия укажите доступный с VPS HTTPS-адрес.
 
-## Public/private boundary
+Откройте `https://ВАШ-ДОМЕН:9443/` или `https://IP-ВАШЕГО-VPS:9443/`. Если вы выбрали другой порт панели, подставьте его. При установке без домена браузер предупредит о самоподписанном сертификате. Перед входом сравните его полный отпечаток SHA‑256 со значением `BEARNET_CERTIFICATE_SHA256` из SSH-сеанса. Продолжайте, если отпечатки совпали.
 
-A release staging directory may contain only:
+## 3. Выпустите профиль и подключите Mac
 
-- `install.sh` and this README;
-- `manifest.json` and `manifest.json.asc`;
-- `SHA256SUMS` and `SHA256SUMS.asc`;
-- the intended Linux `x86_64`/`arm64` archives and the separately packaged universal macOS archive;
-- `keys/bearnet-release-public.asc` when a signing identity is provisioned.
+1. Выполните в SSH `sudo cat /root/bearnet-bootstrap`. Добавьте `totp_secret` в приложение-аутентификатор. Храните эти данные как пароль.
+2. Запустите `sudo bearnetctl confirm-bootstrap`. Задайте пароль администратора и введите текущий шестизначный код. Если срок первичных данных истёк, выполните `sudo bearnetctl reissue-bootstrap` и добавьте в аутентификатор новый ключ.
+3. Войдите в панель как `admin`. В разделе «Пользователи» создайте пользователя. В разделе «Профили» нажмите «Выдать профиль», выберите этого пользователя и скачайте `.bearnet`.
+4. В BearNet на Mac разрешите два сетевых расширения, импортируйте `.bearnet` и нажмите «Подключить». Клиент требует macOS 14 или новее. Версия для прямой установки на любой Mac ожидает подписи Developer ID и нотаризации. Проверка на Intel отложена.
 
-The Linux manifest contains only the two Linux artifacts. The signed `SHA256SUMS` file separately covers the universal macOS archive and public files; macOS is not added to the Linux manifest schema.
+Если установка прервалась или панель не открывается, выполните на VPS `sudo bearnetctl doctor`. Статус служб покажет `sudo bearnetctl status`, журнал — `sudo bearnetctl logs`.
 
-Cargo configuration, Rust/private source, private profiles, CI logs, upload tokens, signing passphrases, private keys, and unrelated repository content must never enter this directory. CI uses the secret names `RELEASE_UPLOAD_TOKEN`, `RELEASE_SIGNING_KEY`, and `RELEASE_SIGNING_PASSPHRASE`; their values are never stored in the repository or public staging.
+## Подпись файлов
 
-`publish-public.sh --dry-run` creates only a local fake release tree. It does not create a repository, upload artifacts, or publish a release. A previous `current` symlink remains unchanged if staging, verification, copying, or finalization fails.
-
-Release engineering stages files locally. Public availability depends on the public repository, production keys and a published, verified release.
+Установщик проверяет подпись манифеста и SHA‑256 Linux-архива перед запуском бинарников. Публичный ключ, подписанные контрольные суммы и файлы обеих архитектур будут доступны на странице релиза. [Релизы BearNet](https://github.com/codensk/bearnet-releases/releases)
