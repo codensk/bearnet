@@ -42,11 +42,6 @@ private struct ProfilesScreen: View {
                         .font(.headline)
                         .foregroundStyle(vpn.status == .connected ? Color.green : Color.primary)
                         .accessibilityIdentifier("vpnStatus")
-                    if !VPNController.available {
-                        Text("В этой сборке доступны импорт профилей и проверка связи с сервером.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
                     if let selectedID = vpn.selectedID, !vpn.isIdle,
                        let profile = profiles.first(where: { $0.id == selectedID }) {
                         Text(profile.name).font(.footnote).foregroundStyle(.secondary)
