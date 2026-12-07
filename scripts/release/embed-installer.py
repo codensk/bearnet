@@ -39,7 +39,8 @@ def build(version: str, signer: str) -> str:
     files = [
         "installer/install.sh", "installer/bearnetctl.sh",
         "installer/manifest.schema.json", key.relative_to(ROOT).as_posix(),
-        "scripts/check-decoy.sh", "scripts/render-caddyfile.sh",
+        "scripts/check-decoy.sh", "scripts/check_decoy_resources.py",
+        "scripts/render-caddyfile.sh",
         "deploy/Caddyfile.template",
     ]
     files += [p.relative_to(ROOT).as_posix() for p in (ROOT / "installer/lib").glob("*.sh")]

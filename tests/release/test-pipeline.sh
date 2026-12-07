@@ -679,6 +679,7 @@ with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
     assert "installer/bearnetctl.sh" in files
     assert "deploy/systemd/bearnet-recovery.service" in files
     assert "scripts/render-caddyfile.sh" in files
+    assert "scripts/check_decoy_resources.py" in files
     assert all(not name.startswith(("crates/", "installer/tests/", "scripts/release/")) for name in files)
 subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 PY_BUNDLE

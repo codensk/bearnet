@@ -19,12 +19,14 @@
 
 ```bash
 curl -fL --proto '=https' --proto-redir '=https' \
-  -o bearnet-install.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install.sh &&
-  printf '%s  %s\n' '71ae878bde396905dbca91ba3cfc12b8fa7feb8583b73de9057b966d7a1b1e3b' bearnet-install.sh | sha256sum --check &&
+  -o bearnet-install.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install-r2.sh &&
+  printf '%s  %s\n' 'ac3f106c4ee0d63e29beff8725fff3ebaf506d15a668b2db1dea1d80dc4be45f' bearnet-install.sh | sha256sum --check &&
   sudo bash bearnet-install.sh
 ```
 
 Команда сверяет SHA-256 установщика перед запуском. Установщик сам выбирает архив для вашей архитектуры, проверяет подпись манифеста OpenPGP и сверяет размер и SHA-256 архива.
+
+Если предыдущий запуск остановился на проверке HTTPS-адреса с ошибкой `check_decoy_resources.py`, нажмите Ctrl+C и выполните команду выше для загрузки исправленного установщика.
 
 Установщик предложит три порта, публичный IPv4, дополнительный IPv6, домен и HTTPS-адрес сайта-прикрытия. Если стандартные порты свободны, примите их клавишей Enter. IPv4 возьмите в панели хостинга. IPv6 и домен можно оставить пустыми. Для сайта-прикрытия укажите доступный с VPS HTTPS-адрес.
 
