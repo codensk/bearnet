@@ -10,7 +10,19 @@ User=bearnet-server
 Group=bearnet-server
 ExecStartPre=+/usr/sbin/nft -f /etc/nftables.d/bearnet.nft
 ExecStart=/opt/bearnet/bin/bearnet-server run --config /etc/bearnet/server.toml
-ExecStartPost=+/bin/sh -c 'for attempt in $(seq 1 100); do ip link show bearnet0 >/dev/null 2>&1 && break; sleep 0.05; done; ip addr replace 10.10.0.1/16 dev bearnet0; ip -6 addr replace fd00:10::1/64 dev bearnet0 nodad; ip link set dev bearnet0 up; ip route replace 10.10.0.0/16 dev bearnet0; ip -6 route replace fd00:10::/64 dev bearnet0'
+ExecStartPost=+/bin/sh -ec '\
+    for attempt in $(seq 1 100); do \
+        ip link show dev bearnet0 >/dev/null 2>&1 && break; \
+        sleep 0.05; \
+    done; \
+    ip addr replace 10.10.0.1/16 dev bearnet0; \
+    ip link set dev bearnet0 up; \
+    ip route replace 10.10.0.0/16 dev bearnet0; \
+    ipv6=/proc/sys/net/ipv6/conf/bearnet0/disable_ipv6; \
+    if [ -r "$$ipv6" ] && [ "$(cat "$$ipv6")" = 0 ]; then \
+        ip -6 addr replace fd00:10::1/64 dev bearnet0 nodad; \
+        ip -6 route replace fd00:10::/64 dev bearnet0; \
+    fi'
 Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=yes

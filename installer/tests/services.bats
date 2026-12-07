@@ -110,6 +110,43 @@ for name in ("bearnet-server", "bearnet-gateway"):
 PY
 }
 
+@test "server configures IPv4 when IPv6 is disabled on the TUN interface" {
+    local unit="$BATS_TEST_DIRNAME/../../deploy/systemd/bearnet-server.service"
+    local ipv6_flag="$BATS_TEST_TMPDIR/disable_ipv6"
+    local configure_tun
+    configure_tun=$(python3 - "$unit" "$ipv6_flag" <<'PY'
+import shlex
+import sys
+from pathlib import Path
+
+unit = Path(sys.argv[1]).read_text().replace("\\\n", " ")
+line = next(line for line in unit.splitlines() if line.startswith("ExecStartPost="))
+command = shlex.split(line.split("=", 1)[1])[-1]
+print(command.replace("$$", "$").replace(
+    "/proc/sys/net/ipv6/conf/bearnet0/disable_ipv6", sys.argv[2]))
+PY
+    )
+    export IP_LOG="$BATS_TEST_TMPDIR/ip.log"
+    export PATH="$BATS_TEST_TMPDIR:$PATH"
+    cat >"$BATS_TEST_TMPDIR/ip" <<'SCRIPT'
+#!/bin/sh
+printf '%s\n' "$*" >>"$IP_LOG"
+SCRIPT
+    chmod +x "$BATS_TEST_TMPDIR/ip"
+
+    echo 1 >"$ipv6_flag"
+    run /bin/sh -ec "$configure_tun"
+    [ "$status" -eq 0 ]
+    assert_file_contains "$IP_LOG" 'route replace 10.10.0.0/16 dev bearnet0'
+    ! grep -q '^\-6 ' "$IP_LOG"
+
+    echo 0 >"$ipv6_flag"
+    run /bin/sh -ec "$configure_tun"
+    [ "$status" -eq 0 ]
+    assert_file_contains "$IP_LOG" '-6 addr replace fd00:10::1/64 dev bearnet0 nodad'
+    assert_file_contains "$IP_LOG" '-6 route replace fd00:10::/64 dev bearnet0'
+}
+
 @test "service activation uses fixed units and never disables the existing firewall" {
     make_services_script <<'SCRIPT'
 verify_install_https() { :; }

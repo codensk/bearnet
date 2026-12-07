@@ -6,7 +6,7 @@
 
 - **ОС** — Ubuntu 24.04 LTS или Debian 13 stable.
 - **Архитектура** — `x86_64` или `arm64`.
-- **Сеть** — публичный IPv4 для входящих подключений и исходящий HTTPS по IPv4 для APT и загрузки артефактов. IPv6 можно настроить дополнительно. Поддержку серверов только с IPv6 рассмотрим при появлении такой потребности.
+- **Сеть** — публичный IPv4 для входящих подключений и исходящий HTTPS по IPv4 для APT и загрузки артефактов. Для установки по IPv4 системный IPv6 можно оставить отключённым. IPv6 можно настроить дополнительно.
 - **Доступ** — root или sudo и работающий systemd.
 
 Все четыре пары ОС и архитектуры входят в [матрицу установки](../../tests/vm/README.md).
@@ -19,14 +19,14 @@
 
 ```bash
 curl -fL --proto '=https' --proto-redir '=https' \
-  -o bearnet-install.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install-r2.sh &&
-  printf '%s  %s\n' 'ac3f106c4ee0d63e29beff8725fff3ebaf506d15a668b2db1dea1d80dc4be45f' bearnet-install.sh | sha256sum --check &&
+  -o bearnet-install.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install-r3.sh &&
+  printf '%s  %s\n' '88e0e1c07fdae98fe0f2b27719f1156f878df76c4dd6cc6e097303847b9158aa' bearnet-install.sh | sha256sum --check &&
   sudo bash bearnet-install.sh
 ```
 
 Команда сверяет SHA-256 установщика перед запуском. Установщик сам выбирает архив для вашей архитектуры, проверяет подпись манифеста OpenPGP и сверяет размер и SHA-256 архива.
 
-Если предыдущий запуск остановился на проверке HTTPS-адреса с ошибкой `check_decoy_resources.py`, нажмите Ctrl+C и выполните команду выше для загрузки исправленного установщика.
+Если старый установщик остановился с ошибкой `check_decoy_resources.py` или журнал `bearnet-server.service` показывает `IPv6 is disabled on this device`, прервите старый сеанс установки и запустите команду выше.
 
 Установщик предложит три порта, публичный IPv4, дополнительный IPv6, домен и HTTPS-адрес сайта-прикрытия. Если стандартные порты свободны, примите их клавишей Enter. IPv4 возьмите в панели хостинга. IPv6 и домен можно оставить пустыми. Для сайта-прикрытия укажите доступный с VPS HTTPS-адрес.
 
