@@ -23,7 +23,7 @@ SCRIPT
     run_script
     [ "$status" -ne 0 ]
     [[ $output == *"ответ"* || $output == *"ввод"* ]]
-    [[ $output =~ [А-Яа-я] ]]
+    [[ $output == *"Ошибка:"* ]]
 }
 
 @test "prompt defaults are deterministic when input reaches EOF" {
@@ -74,7 +74,7 @@ ask_secret "Введите пароль" < /dev/null
 SCRIPT
     run_script
     [ "$status" -ne 0 ]
-    [[ $output =~ [А-Яа-я] ]]
+    [[ $output == *"Ошибка:"* ]]
 }
 
 @test "ask_yes_no accepts Russian and English answers and uses status for no" {
@@ -103,14 +103,14 @@ SCRIPT
     printf 'возможно\n' > "$BATS_TEST_TMPDIR/input"
     run_script
     [ "$status" -ne 0 ]
-    [[ $output =~ [А-Яа-я] ]]
+    [[ $output == *"Ошибка:"* ]]
 
     make_script <<'SCRIPT'
 ask_yes_no "Продолжить" < /dev/null
 SCRIPT
     run_script
     [ "$status" -ne 0 ]
-    [[ $output =~ [А-Яа-я] ]]
+    [[ $output == *"Ошибка:"* ]]
 }
 
 @test "ask_port accepts an in-range port and normalizes leading zeroes" {
@@ -132,7 +132,7 @@ SCRIPT
         printf '%s\n' "$answer" > "$BATS_TEST_TMPDIR/input"
         run_script
         [ "$status" -ne 0 ]
-        [[ $output =~ [А-Яа-я] ]]
+        [[ $output == *"Ошибка:"* ]]
     done
     [ ! -e "$BATS_TEST_TMPDIR/port-pwned" ]
 }

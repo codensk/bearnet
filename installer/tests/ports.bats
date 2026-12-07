@@ -21,7 +21,7 @@ SCRIPT
         read -r udp https admin <<<"$ports"
         check_ports_fixture "$udp" "$https" "$admin" 1.1.1.10 ''
         [ "$status" -ne 0 ]
-        [[ $output =~ [А-Яа-я] ]]
+        [[ $output == *"Ошибка:"* ]]
     done
 }
 

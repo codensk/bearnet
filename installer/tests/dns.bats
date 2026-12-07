@@ -34,7 +34,7 @@ SCRIPT
     [ "$status" -ne 0 ]
     [[ $output == *"1.1.1.10"* ]]
     [[ $output == *"2606:4700:4700::10"* ]]
-    [[ $output =~ [А-Яа-я] ]]
+    [[ $output == *"Ошибка:"* ]]
     [ "$(<"$DNS_ZONE_FILE")" = "$zone" ]
 }
 

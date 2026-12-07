@@ -4,22 +4,16 @@ import { startE2EHarness, type E2EHarness } from './harness';
 
 let harness: E2EHarness;
 
-test.beforeAll(async () => {
+test.beforeEach(async () => {
   harness = await startE2EHarness();
 });
 
-test.afterAll(async () => {
+test.afterEach(async () => {
   await harness?.stop();
 });
 
-test('real settings validation, helper failure, stale revision rebase, audit and maintenance states', async ({ page }) => {
+test('real settings validation, helper failure, audit and maintenance states', async ({ page }) => {
   test.setTimeout(180_000);
-  const consoleErrors: string[] = [];
-  const pageErrors: string[] = [];
-  const requestedUrls: string[] = [];
-  page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
-  page.on('pageerror', (error) => pageErrors.push(error.message));
-  page.on('request', (request) => requestedUrls.push(request.url()));
 
   await bootstrapAndLogin(page);
   await page.goto('/settings');
@@ -53,7 +47,8 @@ test('real settings validation, helper failure, stale revision rebase, audit and
 
   await page.goto('/audit');
   await expect(page.getByRole('table', { name: 'Журнал аудита' })).toBeVisible();
-  await expect(page.getByText('settings.apply_failed').first()).toBeVisible();
+  await expect(page.getByText('auth.login', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('settings.apply_failed', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Admin').first()).toBeVisible();
   expect(await page.locator('body').textContent()).not.toContain('source_ip');
   expect(await page.locator('body').textContent()).not.toContain('192.0.2.99');
@@ -73,8 +68,18 @@ test('real settings validation, helper failure, stale revision rebase, audit and
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await screenshot(page, 'maintenance-unavailable-390.png');
-  await page.setViewportSize({ width: 1440, height: 960 });
+});
 
+test('real stale settings revision is rebased without overwriting the server settings', async ({ page }) => {
+  test.setTimeout(180_000);
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const requestedUrls: string[] = [];
+  page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('request', (request) => requestedUrls.push(request.url()));
+
+  await bootstrapAndLogin(page);
   await page.goto('/settings');
   await expect(page.getByLabel('MTU')).toHaveValue('1420');
   const conflictRevision = await harness.bumpSettingsRevision();

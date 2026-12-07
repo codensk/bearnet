@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -87,6 +87,13 @@ async function terminate(child: ChildProcess | undefined): Promise<void> {
 }
 
 export async function startE2EHarness(): Promise<E2EHarness> {
+  const maintenanceSocket = '/run/bearnet/helper.sock';
+  try {
+    await lstat(maintenanceSocket);
+    throw new Error('Run the browser tests on a machine without the BearNet maintenance helper');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   const directory = await mkdtemp(path.join(tmpdir(), 'bearnet-control-panel-e2e-'));
   let backend: ChildProcess | undefined;
   let caddy: ChildProcess | undefined;
@@ -117,7 +124,7 @@ database_path = ${JSON.stringify(path.join(directory, 'control.db'))}
 runtime_path = ${JSON.stringify(runtimePath)}
 service_token = ${JSON.stringify(serviceToken)}
 server_identity_private_key = "${'11'.repeat(32)}"
-maintenance_socket = "/run/bearnet/helper.sock"
+maintenance_socket = ${JSON.stringify(maintenanceSocket)}
 
 [settings]
 admin_port = ${backendPort}

@@ -136,7 +136,7 @@ assert_previous_configuration() {
     TEST_ACME_TIMEOUT=2
     run_caddy_transaction "$directory/Caddyfile"
     [ "$status" -ne 0 ]
-    [[ $output =~ [А-Яа-я] ]]
+    [[ $output == *"Ошибка:"* ]]
     assert_previous_configuration
 }
 

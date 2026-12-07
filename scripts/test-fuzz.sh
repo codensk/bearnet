@@ -29,6 +29,7 @@ for target in client_hello server_hello data_frame noise_handshake websocket_mes
         -max_total_time="$duration" -timeout=5 -rss_limit_mb=1024 \
         -malloc_limit_mb=16 -max_len="$max_len" \
         >"fuzz/artifacts/$target/run.log" 2>&1 || {
+        tail -n 35 "fuzz/artifacts/$target/run.log" >&2
         echo "Fuzz run failed, see fuzz/artifacts/$target/run.log" >&2
         exit 1
     }

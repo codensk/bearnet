@@ -101,12 +101,12 @@ start_acme_fixture() {
         default_ipv4=
     fi
     export ACME_DNS_PORT="$(free_port)"
-    env pebble-challtestsrv -dnsserver "127.0.0.1:$ACME_DNS_PORT" \
+    env pebble-challtestsrv -dns01 "127.0.0.1:$ACME_DNS_PORT" \
         -defaultIPv4 "$default_ipv4" -defaultIPv6 "$default_ipv6" \
-        -http01 '' -https01 '' -tlsalpn01 '' -management '' \
+        -http01 '' -https01 '' -doh '' -tlsalpn01 '' -management '' \
         >"$BATS_TEST_TMPDIR/challenge-dns.log" 2>&1 &
     TASK4_PIDS+=("$!")
-    python3 - "$ACME_DNS_PORT" <<'PY'
+    if ! python3 - "$ACME_DNS_PORT" <<'PY'
 import socket
 import sys
 import time
@@ -118,6 +118,10 @@ for _ in range(100):
         time.sleep(0.05)
 raise SystemExit(1)
 PY
+    then
+        cat "$BATS_TEST_TMPDIR/challenge-dns.log" >&2
+        return 1
+    fi
     export PEBBLE_PORT="$(free_port)"
     export PEBBLE_MANAGEMENT_PORT="$(free_port)"
     export PEBBLE_CONFIG="$BATS_TEST_TMPDIR/pebble-config.json"
