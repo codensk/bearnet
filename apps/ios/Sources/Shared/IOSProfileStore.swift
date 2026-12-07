@@ -16,3 +16,13 @@ enum IOSProfileStore {
         return KeychainProfileStore(bundleIdentifier: appID, accessGroup: group)
     }
 }
+
+extension ProfileTransport {
+    var displayName: String {
+        switch self {
+        case .auto: "Авто"
+        case .udpOnly: "UDP"
+        case .httpsOnly: "HTTPS"
+        }
+    }
+}

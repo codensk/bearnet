@@ -2,13 +2,15 @@ import BearNetCore
 import Foundation
 import Network
 import NetworkExtension
+import OSLog
 
 final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.codensk.bearnet.ios.tunnel")
+    private let logger = Logger(subsystem: "com.codensk.bearnet.ios", category: "tunnel")
     private var session: Session?
 
     private enum Failure: Int, Error {
-        case missingProfile = 1, stopped, timeout, engineClosed
+        case missingProfile = 1, stopped, timeout
     }
 
     private final class Session: @unchecked Sendable {
@@ -23,7 +25,8 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         var buffer = [UInt8](repeating: 0, count: CoreClient.packetCapacity)
         var completion: (@Sendable (Error?) -> Void)?
         var ready = false
-        var active = false
+        var transport: ProfileTransport?
+        var active: Bool { transport != nil }
         var installingRoutes = false
         var interfaces: Set<String>?
 
@@ -79,6 +82,8 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             completionHandler(Failure.missingProfile)
             return
         }
+        let transport = (configuration?.providerConfiguration?[TunnelStatus.transportOption] as? String)
+            .flatMap(ProfileTransport.init(rawValue:))
         queue.async {
             do {
                 if let current = self.session { self.finish(current, error: Failure.stopped) }
@@ -86,11 +91,14 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 var profile = try store.secretMaterial(for: profileID)
                 defer { profile.resetBytes(in: 0..<profile.count) }
                 let metadata = try ProfileParser.validatedMetadata(profile)
-                let configuration = try metadata.httpsEndpoint.map { _ in
-                    try JSONDecoder().decode(NativeHTTPSTransport.Configuration.self, from: profile)
+                let configuration = try IOSHTTPSRelay.configuration(for: profile, metadata: metadata)
+                let mode = switch transport {
+                case .udpOnly: BEARNET_MODE_UDP_ONLY
+                case .httpsOnly: BEARNET_MODE_HTTPS_ONLY
+                case .auto: BEARNET_MODE_AUTO
+                case nil: BEARNET_MODE_PROFILE
                 }
-                let mode = BEARNET_MODE_PROFILE | (configuration == nil ? 0 : BEARNET_NATIVE_HTTPS)
-                let client = try CoreClient(profile: profile, mode: mode)
+                let client = try CoreClient(profile: profile, mode: mode | (configuration == nil ? 0 : BEARNET_NATIVE_HTTPS))
                 let https = configuration.map { IOSHTTPSRelay(client: client, configuration: $0, queue: self.queue) }
                 try client.start()
                 let session = Session(client: client, metadata: metadata, https: https, queue: self.queue,
@@ -108,6 +116,16 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         queue.async {
             if let session = self.session { self.finish(session, error: Failure.stopped) }
             completionHandler()
+        }
+    }
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)?) {
+        queue.async {
+            guard messageData == TunnelStatus.request, let session = self.session else {
+                completionHandler?(nil)
+                return
+            }
+            completionHandler?(try? JSONEncoder().encode(TunnelStatus(transport: session.transport)))
         }
     }
 
@@ -147,11 +165,16 @@ final class TunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             for _ in 0..<64 {
                 guard let event = try session.client.readEvent(into: &session.buffer) else { break }
                 switch event {
-                case .state(.closed, _):
-                    fail(session, error: Failure.engineClosed)
+                case .state(.closed, let code):
+                    logger.error("Tunnel engine stopped, status \(code, privacy: .public)")
+                    fail(session, error: CoreClient.CoreError(code: code))
                     return
                 case .state(let state, _):
-                    session.active = state == .udpActive || state == .httpsActive
+                    session.transport = switch state {
+                    case .udpActive: .udpOnly
+                    case .httpsActive: .httpsOnly
+                    default: nil
+                    }
                     if !session.active { incoming.removeAll(keepingCapacity: true) }
                     if session.ready { reasserting = !session.active }
                 case .metrics(let metrics):

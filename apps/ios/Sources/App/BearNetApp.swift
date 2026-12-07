@@ -17,6 +17,8 @@ private struct ProfilesScreen: View {
     @State private var editing: ProfileSummary?
     @State private var renaming = false
     @State private var name = ""
+    @State private var transportChoices: TransportChoices?
+    @State private var transports: [UUID: ProfileTransport] = [:]
     @State private var errorMessage: String?
     @State private var probe: LatencyProbe?
     @State private var probeID: UUID?
@@ -93,6 +95,21 @@ private struct ProfilesScreen: View {
                 reloadProfiles()
             } catch { showProfileError(error) }
         }
+        .sheet(item: $transportChoices) { choices in
+            NavigationStack {
+                List {
+                    transportOption("Из профиля", value: nil, for: choices.profile)
+                    transportOption("UDP", value: .udpOnly, for: choices.profile)
+                    if choices.supportsHTTPS {
+                        transportOption("Авто", value: .auto, for: choices.profile)
+                        transportOption("HTTPS", value: .httpsOnly, for: choices.profile)
+                    }
+                }
+                .navigationTitle("Транспорт")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .presentationDetents([.medium, .large])
+        }
         .alert("Переименовать профиль", isPresented: $renaming) {
             TextField("Имя", text: $name)
             Button("Сохранить") {
@@ -119,9 +136,13 @@ private struct ProfilesScreen: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(profile.name).font(.headline)
-                    Text(profile.transport == .auto ? "Авто" : profile.transport == .udpOnly ? "UDP" : "HTTPS")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Button((transports[profile.id] ?? profile.transport).displayName, systemImage: "chevron.down") {
+                        chooseTransport(for: profile)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                    .disabled(!vpn.isIdle || probe == .checking || isExpired(profile))
+                    .accessibilityLabel("Транспорт: \((transports[profile.id] ?? profile.transport).displayName)")
                 }
                 Spacer()
                 Menu {
@@ -133,6 +154,7 @@ private struct ProfilesScreen: View {
                     Button("Удалить", systemImage: "trash", role: .destructive) {
                         do {
                             try requireStore().delete(id: profile.id)
+                            setTransport(nil, for: profile)
                             if probeID == profile.id {
                                 probeTask?.cancel()
                                 probeID = nil
@@ -150,7 +172,7 @@ private struct ProfilesScreen: View {
             if VPNController.available {
                 Button("Подключить") {
                     Task {
-                        do { try await vpn.connect(profile) }
+                        do { try await vpn.connect(profile, transport: transports[profile.id]) }
                         catch { errorMessage = "Не удалось запустить VPN. Проверьте профиль и разрешение iOS." }
                     }
                 }
@@ -174,6 +196,49 @@ private struct ProfilesScreen: View {
         .padding(.vertical, 6)
     }
 
+    private struct TransportChoices: Identifiable {
+        let profile: ProfileSummary
+        let supportsHTTPS: Bool
+        var id: UUID { profile.id }
+    }
+
+    private func chooseTransport(for profile: ProfileSummary) {
+        do {
+            var bytes = try requireStore().secretMaterial(for: profile.id)
+            defer { bytes.resetBytes(in: 0..<bytes.count) }
+            let metadata = try ProfileParser.validatedMetadata(bytes)
+            transportChoices = TransportChoices(profile: profile, supportsHTTPS: metadata.httpsEndpoint != nil)
+        } catch { showProfileError(error) }
+    }
+
+    private func transportOption(_ title: String, value: ProfileTransport?, for profile: ProfileSummary) -> some View {
+        Button {
+            setTransport(value, for: profile)
+            transportChoices = nil
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                if transports[profile.id] == value {
+                    Image(systemName: "checkmark").accessibilityLabel("Выбрано")
+                }
+            }
+        }
+    }
+
+    private func setTransport(_ value: ProfileTransport?, for profile: ProfileSummary) {
+        transports[profile.id] = value
+        UserDefaults.standard.set(value?.rawValue, forKey: transportKey(for: profile))
+        if probeID == profile.id {
+            probeID = nil
+            probe = nil
+        }
+    }
+
+    private func transportKey(for profile: ProfileSummary) -> String {
+        "bearnet.ios.transport.\(profile.id.uuidString)"
+    }
+
     private func isExpired(_ profile: ProfileSummary) -> Bool {
         profile.expiresAt.map { $0 <= .now } ?? false
     }
@@ -186,7 +251,7 @@ private struct ProfilesScreen: View {
             do {
                 var contents = try requireStore().secretMaterial(for: profile.id)
                 defer { contents.resetBytes(in: 0..<contents.count) }
-                let result = try await LatencyProbe.measure(contents, transport: nil)
+                let result = try await LatencyProbe.measure(contents, transport: transports[profile.id])
                 try Task.checkCancellation()
                 probe = result
             } catch is CancellationError {
@@ -204,8 +269,13 @@ private struct ProfilesScreen: View {
     }
 
     private func reloadProfiles() {
-        do { profiles = try requireStore().list() }
-        catch { showProfileError(error) }
+        do {
+            profiles = try requireStore().list()
+            transports = Dictionary(uniqueKeysWithValues: profiles.compactMap { profile in
+                UserDefaults.standard.string(forKey: transportKey(for: profile))
+                    .flatMap(ProfileTransport.init(rawValue:)).map { (profile.id, $0) }
+            })
+        } catch { showProfileError(error) }
     }
 
     private func requireStore() throws -> KeychainProfileStore {

@@ -15,6 +15,15 @@ final class IOSHTTPSRelay: @unchecked Sendable {
         self.queue = queue
     }
 
+    static func configuration(for profile: Data, metadata: ProfileParser.Metadata)
+        throws -> NativeHTTPSTransport.Configuration? {
+        guard metadata.httpsEndpoint != nil else { return nil }
+        let configuration = try JSONDecoder().decode(NativeHTTPSTransport.Configuration.self, from: profile)
+        // Use the core's exact leaf verification for pinned endpoints. Unpinned
+        // HTTPS delegates certificate validation to the iOS trust store.
+        return configuration.pin == nil ? configuration : nil
+    }
+
     func poll() throws {
         socket?.tick()
         for _ in 0..<64 {

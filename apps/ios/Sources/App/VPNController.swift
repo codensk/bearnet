@@ -47,7 +47,7 @@ final class VPNController {
         return wasConnecting && !stopRequested && status == .disconnected
     }
 
-    func connect(_ profile: ProfileSummary) async throws {
+    func connect(_ profile: ProfileSummary, transport: ProfileTransport? = nil) async throws {
         guard Self.available, isIdle else { return }
         stopRequested = false
         isConfiguring = true
@@ -68,7 +68,9 @@ final class VPNController {
         let configuration = NETunnelProviderProtocol()
         configuration.providerBundleIdentifier = bundleID + IOSProfileStore.extensionSuffix
         configuration.serverAddress = profile.udpEndpoint
-        configuration.providerConfiguration = [IOSProfileStore.profileIDKey: profile.id.uuidString]
+        var settings = [IOSProfileStore.profileIDKey: profile.id.uuidString]
+        if let transport { settings[TunnelStatus.transportOption] = transport.rawValue }
+        configuration.providerConfiguration = settings
         configuration.includeAllNetworks = true
         manager.protocolConfiguration = configuration
         manager.localizedDescription = "BearNet"

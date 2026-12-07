@@ -30,9 +30,7 @@ enum LatencyProbe: Equatable, Sendable {
         }
         #if os(iOS)
         let queue = DispatchQueue(label: "com.codensk.bearnet.ios.probe")
-        let configuration = try metadata.httpsEndpoint.map { _ in
-            try JSONDecoder().decode(NativeHTTPSTransport.Configuration.self, from: bytes)
-        }
+        let configuration = try IOSHTTPSRelay.configuration(for: bytes, metadata: metadata)
         let client = try CoreClient(profile: bytes, mode: mode | (configuration == nil ? 0 : BEARNET_NATIVE_HTTPS))
         let relay = configuration.map { IOSHTTPSRelay(client: client, configuration: $0, queue: queue) }
         defer { queue.sync { relay?.cancel() } }
