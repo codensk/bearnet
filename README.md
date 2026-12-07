@@ -5,7 +5,7 @@ BearNet — VPN для подключения macOS-клиента к собст
 BearNet готовится к бете без независимого аудита. Публичные установочные артефакты пока недоступны. Для Linux-сервера требуется публичный IPv4. Для macOS-клиента требуется macOS 14 или новее. Apple Silicon проверен на сборке для разработки. Проверка Intel отложена.
 
 - [Установка сервера на свой VPS](docs/install/linux.md)
-- [Первый вход и выпуск профиля](docs/install/first-admin.md)
+- [Вход в веб-панель и выпуск профиля](docs/install/first-admin.md)
 - [Работа с профилями в macOS](docs/install/macos.md)
 - [Управление сервером](docs/guide/admin.md)
 - [Диагностика](docs/operations/troubleshooting.md)

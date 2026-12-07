@@ -262,7 +262,7 @@ scripts/release/publish-public.sh --channel beta --version <verified-version>
 
 Expected: public tree contains only allowlisted installer/release files; OpenPGP fingerprint matches the installer; beta notes include unaudited status and every unverified platform/performance limitation.
 
-Both repositories have been created with the requested visibility. The signed Linux candidate and its bootstrap passed local staging checks and were uploaded to a draft release. VM acceptance and public publication are tracked in the [verification report](../../security/verification-report.md).
+Both repositories exist. The artifact repository is temporarily private at the owner's request. The signed Linux candidate and its bootstrap passed local staging checks and were uploaded to a draft release. VM acceptance and release status are tracked in the [verification report](../../security/verification-report.md).
 
 - [ ] **Step 4: Verify the public one-command path from clean VMs**
 
