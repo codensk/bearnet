@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 
+detect_public_ipv4() {
+    local address
+    address=$(ip -4 -j route get 1.1.1.1 2>/dev/null |
+        python3 -c 'import json, sys; print((json.load(sys.stdin) or [{}])[0].get("prefsrc", ""))' 2>/dev/null) ||
+        return 1
+    dns_normalize_ip "$address" 4
+}
+
 collect_configuration() {
     declare -gA InstallAnswers=()
     local udp https admin ipv4 ipv6 domain decoy normalized port_status
@@ -20,18 +28,28 @@ collect_configuration() {
         fi
         break
     done
+    local default_ipv4=${BEARNET_PUBLIC_IPV4:-} ipv4_prompt
+    if [[ -z $default_ipv4 ]]; then
+        default_ipv4=$(detect_public_ipv4) || default_ipv4=''
+    fi
+    if [[ -n $default_ipv4 ]]; then
+        ipv4_prompt="Публичный IPv4 сервера [$default_ipv4] (Enter — принять, другой адрес — ввести, '-' — пропустить): "
+    else
+        ipv4_prompt='Публичный IPv4 сервера (пусто, если не используется): '
+    fi
     while true; do
-        if ! ipv4=$(ask_string 'Публичный IPv4 сервера (пусто, если не используется): ' "${BEARNET_PUBLIC_IPV4:-}"); then
+        if ! ipv4=$(ask_string "$ipv4_prompt" "$default_ipv4"); then
             return 2
         fi
-        if [[ -z $ipv4 ]]; then
+        if [[ -z $ipv4 || $ipv4 == - ]]; then
+            ipv4=''
             break
         fi
         if normalized=$(dns_normalize_ip "$ipv4" 4); then
             ipv4=$normalized
             break
         fi
-        printf 'Ошибка: введите корректный публичный IPv4 или оставьте поле пустым.\n' >&2
+        printf 'Ошибка: введите корректный публичный IPv4 или «-», чтобы пропустить.\n' >&2
     done
     while true; do
         if ! ipv6=$(ask_string 'Публичный IPv6 сервера (пусто, если не используется): ' "${BEARNET_PUBLIC_IPV6:-}"); then
@@ -121,18 +139,18 @@ collect_configuration() {
             printf '  AAAA %s → %s\n' "$domain" "$ipv6" >&2
         fi
         printf 'Для ACME HTTP-01 и TLS-ALPN-01 должны быть доступны TCP/80 и TCP/443; открытый HTTP для панели не создаётся.\n' >&2
-        if ! ask_yes_no 'DNS-записи настроены и порты 80/443 доступны для ACME? [да/нет]: '; then
+        if ! ask_yes_no 'DNS-записи настроены и порты 80/443 доступны для ACME? [y/n]: '; then
             return 1
         fi
         while ! check_domain "$domain" "$ipv4" "$ipv6"; do
             printf 'Исправьте DNS у провайдера. Порты и остальные ответы повторно запрашиваться не будут.\n' >&2
-            if ! ask_yes_no 'Повторить проверку DNS после исправления? [да/нет]: '; then
+            if ! ask_yes_no 'Повторить проверку DNS после исправления? [y/n]: '; then
                 return 1
             fi
         done
     else
         printf 'Внимание: без домена используется самоподписанный HTTPS. Доверенной ACME-маскировки не будет; проверка SHA-256 отпечатка обязательна. Открытый HTTP для панели не поддерживается.\n' >&2
-        if ! ask_yes_no 'Подтверждаете ослабление HTTPS-маскировки и продолжение без домена? [да/нет]: '; then
+        if ! ask_yes_no 'Продолжить установку без домена? [y/n]: '; then
             InstallAnswers[no_domain_ack]=no
             return 1
         fi

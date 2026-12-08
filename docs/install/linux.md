@@ -19,16 +19,16 @@
 
 ```bash
 curl -fL --proto '=https' --proto-redir '=https' \
-  -o bearnet-install-r4.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install-r4.sh &&
-  printf '%s  %s\n' '90c97e659de43618d3d20cff6582a238367d19e9bad6aebbef85e8acad166daa' bearnet-install-r4.sh | sha256sum --check &&
-  sudo bash bearnet-install-r4.sh
+  -o bearnet-install-r5.sh https://github.com/codensk/bearnet/releases/download/0.1.0-beta.1/install-r5.sh &&
+  printf '%s  %s\n' '0d929fd5bdee36b80e67c17feaccdb630e3d62ac564ed311bb12083768331901' bearnet-install-r5.sh | sha256sum --check &&
+  sudo bash bearnet-install-r5.sh
 ```
 
 Команда сверяет SHA-256 установщика перед запуском. Установщик сам выбирает архив для вашей архитектуры, проверяет подпись манифеста OpenPGP и сверяет размер и SHA-256 архива.
 
 Если старый установщик остановился с ошибкой `check_decoy_resources.py` или журнал `bearnet-server.service` показывает `IPv6 is disabled on this device`, прервите старый сеанс установки и запустите команду выше.
 
-Установщик предложит три порта, публичный IPv4, дополнительный IPv6, домен и HTTPS-адрес сайта-прикрытия. Если стандартные порты свободны, примите их клавишей Enter. IPv4 возьмите в панели хостинга. IPv6 и домен можно оставить пустыми. Для сайта-прикрытия укажите доступный с VPS HTTPS-адрес.
+Установщик предложит три порта, публичный IPv4, дополнительный IPv6, домен и HTTPS-адрес сайта-прикрытия. Если стандартные порты свободны, примите их клавишей Enter. Если IPv4 показан в квадратных скобках, нажмите Enter или введите другой адрес из панели хостинга. Если адрес не определился, введите его вручную. IPv6 и домен можно оставить пустыми. Для сайта-прикрытия укажите доступный с VPS HTTPS-адрес. Для подтверждения введите `y`, для отказа — `n`.
 
 ### С доменом
 
@@ -61,3 +61,9 @@ openssl s_client -connect 'IP_СЕРВЕРА:9443' -servername localhost </dev/n
 В разделе **Пользователи** создайте пользователя. Затем в разделе **Профили** нажмите **Выдать профиль** и скачайте его файл `.bearnet`. Передайте пользователю этот файл и ссылку на каталог клиентов. [Первый вход и выпуск профиля](first-admin.md) · [Клиенты BearNet](https://github.com/codensk/bearnet-releases)
 
 Если панель не открывается, проверьте службы командой `sudo bearnetctl doctor`. [Диагностика сервера](troubleshooting.md)
+
+## Удаление сервера
+
+Выполните `sudo bearnetctl uninstall` и подтвердите удаление клавишей `y`, затем Enter. Если сервер установлен через `install.sh` или `install-r2.sh`–`install-r4.sh`, выполните команды из раздела [«Установка по SSH»](#установка-по-ssh) с последней строкой `sudo bash bearnet-install-r5.sh --uninstall`.
+
+Службы BearNet остановятся, VPN и веб-панель станут недоступны. База, настройки и журналы сохранятся в `/var/lib/bearnet`, `/etc/bearnet` и `/var/log/bearnet`. Если Caddy был запущен, он перезапустится с обычной конфигурацией сервера. Удаление убирает правила BearNet из nftables и его файл sysctl. Действующие параметры IP forwarding сохраняются до перезагрузки, поскольку их могут использовать другие службы.

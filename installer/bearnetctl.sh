@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 CTL_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)
-for ctl_lib in common redact log state os download services firewall bootstrap rollback update doctor; do
+for ctl_lib in common redact log state os download services firewall bootstrap rollback update doctor ui uninstall; do
     # shellcheck source=/dev/null
     source "$CTL_DIR/lib/$ctl_lib.sh"
 done
@@ -17,6 +17,7 @@ Usage: bearnetctl status | logs | doctor
        bearnetctl restore <archive.age> [--yes]
        bearnetctl update --version <version> [--yes]
        bearnetctl rollback [--restore-snapshot] [--yes]
+       bearnetctl uninstall [--yes]
        bearnetctl confirm-bootstrap | reissue-bootstrap
        bearnetctl rerun-stage verify|firewall|services
 USAGE
@@ -107,6 +108,10 @@ ctl_main() {
         backup)
             [[ $# -eq 1 ]] || { ctl_usage; return 2; }
             ;;
+        uninstall)
+            [[ $# -eq 0 || ( $# -eq 1 && $1 == --yes ) ]] || { ctl_usage; return 2; }
+            confirmation=${1:-}
+            ;;
         restore)
             [[ $# -eq 1 || ( $# -eq 2 && $2 == --yes ) ]] || { ctl_usage; return 2; }
             confirmation=${2:-}
@@ -137,6 +142,7 @@ ctl_main() {
             return
             ;;
         doctor) maintenance_health; return ;;
+        uninstall) uninstall_bearnet "$confirmation"; return ;;
         __recover-boot)
             maintenance_read_state || return 1
             [[ $MAINTENANCE_PENDING != - ]] || return 0

@@ -89,7 +89,7 @@ ask_yes_no() {
             return 1
             ;;
         *)
-            printf 'Ошибка: ответьте «да» или «нет».\n' >&2
+            printf 'Ошибка: ответьте y или n.\n' >&2
             return 2
             ;;
     esac

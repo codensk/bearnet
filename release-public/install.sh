@@ -11,8 +11,8 @@ main() (
         printf 'Ошибка: публичная установка BearNet beta недоступна: расположение релиза и production trust еще не настроены (unprovisioned/unavailable).\n' >&2
         return 1
     fi
-    if [[ $# -ne 0 || $(id -u) -ne 0 || $(uname -s) != Linux ]]; then
-        printf 'Запустите установщик без аргументов через sudo на Linux.\n' >&2
+    if [[ ( $# -ne 0 && ( $# -ne 1 || $1 != --uninstall ) ) || $(id -u) -ne 0 || $(uname -s) != Linux ]]; then
+        printf 'Запустите установщик на Linux через sudo. Для удаления добавьте --uninstall.\n' >&2
         return 2
     fi
     local directory tty_fd
@@ -28,9 +28,15 @@ main() (
     installer_payload | base64 --decode >"$directory/installer.tar.gz"
     printf '%s  %s\n' "$INSTALLER_SHA256" "$directory/installer.tar.gz" | sha256sum --check --status
     tar -xzf "$directory/installer.tar.gz" -C "$directory" --no-same-owner
+    local entrypoint="$directory/installer/install.sh"
+    local -a arguments=()
+    if [[ ${1:-} == --uninstall ]]; then
+        entrypoint="$directory/installer/bearnetctl.sh"
+        arguments=(uninstall)
+    fi
     env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM="${TERM:-dumb}" \
         BEARNET_RELEASE_VERSION="$RELEASE_VERSION" BEARNET_RELEASE_BASE_URL="$RELEASE_BASE_URL" \
-        /bin/bash "$directory/installer/install.sh" <&"$tty_fd"
+        /bin/bash "$entrypoint" "${arguments[@]}" <&"$tty_fd"
 )
 
 installer_payload() {

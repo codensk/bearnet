@@ -5,13 +5,14 @@ load task4_helper
 
 run_collect() {
     make_task4_script <<'SCRIPT'
+ip() { printf '[{"prefsrc":"%s"}]\n' "${TEST_ROUTE_SOURCE:-192.168.1.2}"; }
 collect_configuration < "$BATS_TEST_TMPDIR/input" > "$BATS_TEST_TMPDIR/answers" 2> "$BATS_TEST_TMPDIR/prompts"
 SCRIPT
     run_script
 }
 
 @test "no-domain flow requires acknowledgement and stores all install answers" {
-    printf '51820\n18443\n19443\n1.1.1.10\n2606:4700:4700::10\n\nда\n%s/\n' "$FIXTURE_URL" >"$BATS_TEST_TMPDIR/input"
+    printf '51820\n18443\n19443\n1.1.1.10\n2606:4700:4700::10\n\ny\n%s/\n' "$FIXTURE_URL" >"$BATS_TEST_TMPDIR/input"
     run_collect
     [ "$status" -eq 0 ]
     assert_file_contains "$BATS_TEST_TMPDIR/answers" 'udp_port=51820'
@@ -23,13 +24,33 @@ SCRIPT
     assert_file_contains "$BATS_TEST_TMPDIR/answers" 'no_domain_ack=yes'
     assert_file_contains "$BATS_TEST_TMPDIR/prompts" 'самоподпис'
     assert_file_contains "$BATS_TEST_TMPDIR/prompts" 'маскиров'
+    assert_file_contains "$BATS_TEST_TMPDIR/prompts" '[y/n]'
+    assert_file_not_contains "$BATS_TEST_TMPDIR/prompts" '192.168.1.2'
 }
 
 @test "declining the no-domain warning aborts before asking for a decoy" {
-    printf '51820\n18443\n19443\n1.1.1.10\n\n\nнет\n' >"$BATS_TEST_TMPDIR/input"
+    printf '51820\n18443\n19443\n1.1.1.10\n\n\nn\n' >"$BATS_TEST_TMPDIR/input"
     run_collect
     [ "$status" -ne 0 ]
     assert_file_not_contains "$BATS_TEST_TMPDIR/prompts" 'сайт'
+}
+
+@test "the discovered public IPv4 is displayed and accepted with Enter" {
+    export TEST_ROUTE_SOURCE=1.1.1.10
+    printf '51820\n18443\n19443\n\n\n\ny\n%s/\n' "$FIXTURE_URL" >"$BATS_TEST_TMPDIR/input"
+    run_collect
+    [ "$status" -eq 0 ]
+    assert_file_contains "$BATS_TEST_TMPDIR/prompts" '[1.1.1.10]'
+    assert_file_contains "$BATS_TEST_TMPDIR/answers" 'ipv4=1.1.1.10'
+}
+
+@test "the entered public IPv4 overrides the suggested address" {
+    export TEST_ROUTE_SOURCE=1.1.1.10
+    printf '51820\n18443\n19443\n1.1.1.20\n\n\ny\n%s/\n' "$FIXTURE_URL" >"$BATS_TEST_TMPDIR/input"
+    run_collect
+    [ "$status" -eq 0 ]
+    assert_file_contains "$BATS_TEST_TMPDIR/prompts" '[1.1.1.10]'
+    assert_file_contains "$BATS_TEST_TMPDIR/answers" 'ipv4=1.1.1.20'
 }
 
 @test "incorrect DNS is corrected by retrying only the domain stage" {
